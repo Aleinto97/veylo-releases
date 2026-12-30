@@ -173,7 +173,7 @@ fn idents_cache() -> &'static Mutex<HashMap<String, bool>> {
         let map = BACKEND
             .get()
             .and_then(|b| std::fs::read_to_string(b.data_dir.join(IDENTS_CACHE_FILE)).ok())
-            .and_then(|t| serde_json::from_str::<HashMap<String, bool>>(&t).ok())
+            .and_then(|t| veylo_base::json::from_str::<HashMap<String, bool>>(&t).ok())
             .unwrap_or_default();
         Mutex::new(map)
     })
@@ -229,7 +229,7 @@ pub async fn idents(studios: Vec<Studio>) -> Vec<Studio> {
                 }
             }
             if changed {
-                snapshot = serde_json::to_string(&*c).ok();
+                snapshot = Some(veylo_base::json::to_string(&*c));
             }
         }
         if let Some(text) = snapshot {

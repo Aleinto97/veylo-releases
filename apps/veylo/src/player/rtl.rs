@@ -3,7 +3,7 @@
 //! breaks a line only after that, its end first. So each word is handed over by itself, in the
 //! order the words stand on the screen, in lines that are broken already.
 use egui::text::{LayoutJob, TextFormat};
-use unicode_bidi::{BidiInfo, Level};
+use veylo_base::letters::bidi;
 
 /// A letter that is read from the right.
 fn from_right(c: char) -> bool {
@@ -41,35 +41,30 @@ fn mirrored(c: char) -> char {
 /// from the right.
 fn as_seen<T: Copy + PartialEq>(row: &[(char, T)], rtl: bool) -> Vec<Vec<(char, T)>> {
     let text: String = row.iter().map(|(c, _)| *c).collect();
-    let level = if rtl { Level::rtl() } else { Level::ltr() };
-    let info = BidiInfo::new(&text, Some(level));
     let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
     let mut out: Vec<Vec<(char, T)>> = Vec::new();
-    for para in &info.paragraphs {
-        let (levels, runs) = info.visual_runs(para, para.range.clone());
-        for run in runs {
-            let first = starts.partition_point(|at| *at < run.start);
-            let last = starts.partition_point(|at| *at < run.end);
-            let letters = &row[first..last];
-            if levels[run.start].is_ltr() {
-                out.push(letters.to_vec());
-                continue;
-            }
-            // Its words, the last first; what stands between them sign by sign.
-            let mut words: Vec<Vec<(char, T)>> = Vec::new();
-            let mut in_word = false;
-            for (c, carried) in letters {
-                let joins = from_right(*c) || in_word && is_mark(*c);
-                match words.last_mut() {
-                    Some(word) if joins && in_word && word[0].1 == *carried => {
-                        word.push((*c, *carried));
-                    }
-                    _ => words.push(vec![(mirrored(*c), *carried)]),
-                }
-                in_word = joins;
-            }
-            out.extend(words.into_iter().rev());
+    for (part, turned) in bidi::as_seen(&text, rtl) {
+        let first = starts.partition_point(|at| *at < part.start);
+        let last = starts.partition_point(|at| *at < part.end);
+        let letters = &row[first..last];
+        if !turned {
+            out.push(letters.to_vec());
+            continue;
         }
+        // Its words, the last first; what stands between them sign by sign.
+        let mut words: Vec<Vec<(char, T)>> = Vec::new();
+        let mut in_word = false;
+        for (c, carried) in letters {
+            let joins = from_right(*c) || in_word && is_mark(*c);
+            match words.last_mut() {
+                Some(word) if joins && in_word && word[0].1 == *carried => {
+                    word.push((*c, *carried));
+                }
+                _ => words.push(vec![(mirrored(*c), *carried)]),
+            }
+            in_word = joins;
+        }
+        out.extend(words.into_iter().rev());
     }
     out
 }

@@ -1,8 +1,8 @@
 //! How long the store takes for what the app asks most. Only told, never judged: see the core's README.
 use super::{change, Data};
 use crate::store::Title;
-use serde_json::json;
 use std::{hint::black_box, time::Instant};
+use veylo_base::json;
 
 #[tokio::test]
 #[ignore = "tells times; run it by name with --ignored --nocapture"]

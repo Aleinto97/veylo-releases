@@ -1,5 +1,6 @@
 //! Cleaning the text of titles before the model reads it (`gist.rs`).
 use std::sync::OnceLock;
+use veylo_base::pattern::{Found, Pattern};
 
 /// Remove markup and decode common named/numeric entities.
 /// Entities are decoded in a single pass, so "&amp;#39;" stays the text "&#39;" and is never
@@ -30,13 +31,12 @@ pub fn clean(input: &str, max_chars: usize) -> String {
         plain.push(c);
         i += 1;
     }
-    static ENTITY: OnceLock<regex::Regex> = OnceLock::new();
+    static ENTITY: OnceLock<Pattern> = OnceLock::new();
     let entity = ENTITY.get_or_init(|| {
-        regex::Regex::new(r"&(?:#([xX][0-9a-fA-F]{1,8}|[0-9]{1,10})|(nbsp|quot|apos|lt|gt|amp));")
-            .expect("entity regex")
+        Pattern::new(r"&(?:#([xX][0-9a-fA-F]{1,8}|[0-9]{1,10})|(nbsp|quot|apos|lt|gt|amp));")
     });
-    let decoded = entity.replace_all(&plain, |caps: &regex::Captures| -> String {
-        if let Some(digits) = caps.get(1).map(|d| d.as_str()) {
+    let decoded = entity.replace_all(&plain, |caps: &Found| -> String {
+        if let Some(digits) = caps.get(1) {
             let number = match digits.strip_prefix(['x', 'X']) {
                 Some(hex) => u32::from_str_radix(hex, 16).ok(),
                 None => digits.parse::<u32>().ok(),

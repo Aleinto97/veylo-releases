@@ -18,7 +18,7 @@
 //! interface's thread (between egui's own draws).
 
 use super::{
-    collect_probe, has_word, lib_fn, render_err, EglApi, EglConfig, EglContext, EglDisplay,
+    collect_probe, has_word, render_err, EglApi, EglConfig, EglContext, EglDisplay,
     EglDmaBufRenderer, EglInt, EglSurface, HeadlessPlatform, OwnedContext, EGL_DRAW,
     EGL_EXTENSIONS, EGL_FALSE, EGL_HEIGHT, EGL_NONE, EGL_NO_CONTEXT, EGL_NO_DISPLAY,
     EGL_NO_SURFACE, EGL_OPENGL_ES3_BIT, EGL_READ, EGL_RENDERABLE_TYPE, EGL_SURFACE_TYPE, EGL_WIDTH,
@@ -26,9 +26,9 @@ use super::{
 use crate::engine::EngineFrame;
 use crate::render::{DrawInfo, HdrToneMapMode, VideoRenderSettings};
 use crate::{ColorSpace, FitMode, HdrMetadata, Result, TransferFunction};
-use libloading::Library;
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use veylo_base::{library::Library, log};
 
 const EGL_WINDOW_BIT: EglInt = 0x0004;
 const EGL_RED_SIZE: EglInt = 0x3024;
@@ -151,36 +151,26 @@ struct WindowApi {
     set_geometry: PfnSetBuffersGeometry,
     window_acquire: PfnWindowRef,
     window_release: PfnWindowRef,
-    _egl: Library,
-    _nativewindow: Library,
 }
 
 impl WindowApi {
     fn load() -> std::result::Result<Self, String> {
         // SAFETY: libEGL and libnativewindow are plain C system libraries.
         unsafe {
-            let egl = Library::new("libEGL.so").map_err(|e| format!("libEGL.so: {e}"))?;
-            let nw = Library::new("libnativewindow.so")
-                .or_else(|_| Library::new("libandroid.so"))
-                .map_err(|e| format!("libnativewindow.so: {e}"))?;
-            macro_rules! need {
-                ($lib:expr, $name:literal) => {
-                    lib_fn(&$lib, $name).ok_or_else(|| format!("no {}", $name))?
-                };
-            }
+            let egl = Library::open("libEGL.so")?;
+            let nw =
+                Library::open("libnativewindow.so").or_else(|_| Library::open("libandroid.so"))?;
             Ok(Self {
-                get_config_attrib: need!(egl, "eglGetConfigAttrib"),
-                create_window_surface: need!(egl, "eglCreateWindowSurface"),
-                destroy_surface: need!(egl, "eglDestroySurface"),
-                swap_buffers: need!(egl, "eglSwapBuffers"),
-                query_surface: need!(egl, "eglQuerySurface"),
-                surface_attrib: need!(egl, "eglSurfaceAttrib"),
-                set_data_space: lib_fn(&nw, "ANativeWindow_setBuffersDataSpace"),
-                set_geometry: need!(nw, "ANativeWindow_setBuffersGeometry"),
-                window_acquire: need!(nw, "ANativeWindow_acquire"),
-                window_release: need!(nw, "ANativeWindow_release"),
-                _egl: egl,
-                _nativewindow: nw,
+                get_config_attrib: egl.get("eglGetConfigAttrib")?,
+                create_window_surface: egl.get("eglCreateWindowSurface")?,
+                destroy_surface: egl.get("eglDestroySurface")?,
+                swap_buffers: egl.get("eglSwapBuffers")?,
+                query_surface: egl.get("eglQuerySurface")?,
+                surface_attrib: egl.get("eglSurfaceAttrib")?,
+                set_data_space: nw.get("ANativeWindow_setBuffersDataSpace").ok(),
+                set_geometry: nw.get("ANativeWindow_setBuffersGeometry")?,
+                window_acquire: nw.get("ANativeWindow_acquire")?,
+                window_release: nw.get("ANativeWindow_release")?,
             })
         }
     }

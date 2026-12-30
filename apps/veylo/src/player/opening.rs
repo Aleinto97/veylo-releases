@@ -34,7 +34,7 @@ impl std::fmt::Display for Notice {
 impl std::error::Error for Notice {}
 
 /// Why a source did not open, where its service said so.
-pub fn reason(failure: &anyhow::Error) -> Option<&'static str> {
+pub fn reason(failure: &veylo_base::error::Error) -> Option<&'static str> {
     let notice = failure.downcast_ref::<Notice>()?;
     if notice.0 == "short" {
         return Some(tr!(
@@ -65,9 +65,9 @@ pub fn is_the_film(secs: f64, known: f64) -> bool {
 pub fn open_when_ready<T>(
     ticket: &OpenTicket,
     pause: Duration,
-    mut open: impl FnMut(CancelToken) -> anyhow::Result<T>,
+    mut open: impl FnMut(CancelToken) -> veylo_base::error::Result<T>,
     waiting: impl FnOnce(),
-) -> anyhow::Result<T> {
+) -> veylo_base::error::Result<T> {
     let mut waiting = Some(waiting);
     for asked in 0..ASKED_AGAIN {
         let failure = match ticket.open(&mut open) {
@@ -105,10 +105,10 @@ pub fn open_first<T>(
     sources: &mut SourceChoices,
     effort: &Effort,
     ticket: &OpenTicket,
-    mut open: impl FnMut(&Source, CancelToken) -> anyhow::Result<T>,
+    mut open: impl FnMut(&Source, CancelToken) -> veylo_base::error::Result<T>,
     tracks: impl Fn(&T) -> Vec<AudioTrackInfo>,
     mut trying: impl FnMut(),
-) -> anyhow::Result<T> {
+) -> veylo_base::error::Result<T> {
     let started = Instant::now();
     let limit = if effort.unchecked {
         KEEP_TRYING_UNCHECKED
@@ -120,7 +120,7 @@ pub fn open_first<T>(
     let mut at = sources.current().unwrap_or(0);
     // The first file that opened without the language: better than nothing.
     let mut without: Option<usize> = None;
-    let mut failure = anyhow::anyhow!("no source");
+    let mut failure = veylo_base::error!("no source");
     for turn in 0..MOST_OPENS {
         let Some(choice) = sources.get(at) else { break };
         if turn > 0 {
@@ -278,7 +278,7 @@ mod tests {
         sources: &mut SourceChoices,
         effort: &Effort,
         files: &[(&str, &[&str])],
-    ) -> (anyhow::Result<String>, Vec<String>, usize) {
+    ) -> (veylo_base::error::Result<String>, Vec<String>, usize) {
         let asked = RefCell::new(Vec::new());
         let mut announced = 0;
         let opened = open_first(
@@ -288,7 +288,7 @@ mod tests {
             |s, _| {
                 let name = s.url.rsplit('/').next().unwrap().to_owned();
                 asked.borrow_mut().push(name.clone());
-                anyhow::ensure!(files.iter().any(|(n, _)| *n == name), "refused");
+                veylo_base::ensure!(files.iter().any(|(n, _)| *n == name), "refused");
                 Ok(name)
             },
             |name| {
@@ -383,7 +383,7 @@ mod tests {
         let (gone, asked, told) = open(99, 0, "failed");
         assert!(gone.unwrap_err().unwrap().contains("could not provide"));
         assert_eq!((asked, told), (1, 0));
-        assert_eq!(reason(&anyhow::anyhow!("no such host")), None);
+        assert_eq!(reason(&veylo_base::error!("no such host")), None);
     }
 
     #[test]
@@ -394,10 +394,10 @@ mod tests {
             &mut choices(&[("a", ""), ("b", "")]),
             &Effort::default(),
             &ticket,
-            |_, _| -> anyhow::Result<()> {
+            |_, _| -> veylo_base::error::Result<()> {
                 asked += 1;
                 ticket.cancel();
-                anyhow::bail!("cancelled")
+                veylo_base::bail!("cancelled")
             },
             |_| vec![],
             || panic!("nothing else is tried"),

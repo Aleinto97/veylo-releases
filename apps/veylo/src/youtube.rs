@@ -12,13 +12,14 @@
 //! Stream links carry signed per-session parameters: they are never logged, and
 //! errors leave the URL out.
 
-use anyhow::{anyhow, ensure, Result};
-use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use veylo_base::error::{ensure, error, Result};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const VISITOR_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
@@ -41,7 +42,7 @@ static CLIENT: LazyLock<reqwest::Result<reqwest::Client>> = LazyLock::new(|| {
 
 fn client() -> Result<&'static reqwest::Client> {
     CLIENT.as_ref().map_err(|e| {
-        anyhow!(
+        error!(
             "YouTube client unavailable: {}",
             crate::backend::redact_diagnostic(&e.to_string())
         )
@@ -49,8 +50,8 @@ fn client() -> Result<&'static reqwest::Client> {
 }
 
 /// A reqwest error without its URL: YouTube stream URLs carry signed, per-session parameters.
-fn net(e: reqwest::Error) -> anyhow::Error {
-    anyhow::Error::new(e.without_url())
+fn net(e: reqwest::Error) -> veylo_base::error::Error {
+    veylo_base::error::Error::new(e.without_url())
 }
 
 /// Read one HTTP request head (through the blank line), bounded in time and size.
@@ -139,7 +140,7 @@ async fn ensure_hls_server() -> Result<u16> {
 async fn register_trimmed_hls(m3u8: String) -> Result<String> {
     let port = ensure_hls_server().await?;
     let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).map_err(|e| anyhow!("random token failed: {e}"))?;
+    crate::secrets::fill(&mut raw).map_err(|e| error!("random token failed: {e}"))?;
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     if let Ok(mut map) = hls_store().lock() {
         map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3600));
@@ -472,7 +473,7 @@ fn resolved(id: String, body: &Value, hls: Option<Stream>) -> Result<Resolved> {
 
 async fn json_body(resp: reqwest::Response) -> Result<Value> {
     let bytes = resp.bytes().await.map_err(net)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(json::from_slice(&bytes)?)
 }
 
 async fn visitor_data(client: &reqwest::Client) -> Option<String> {
@@ -577,11 +578,11 @@ async fn hls_from(client: &reqwest::Client, body: &Value) -> Option<Stream> {
 /// Resolve a YouTube video id (or link) to streams Veylo's player opens natively. Must run on
 /// a Tokio runtime (the loopback playlist server is spawned on it).
 pub async fn resolve(id_or_url: &str) -> Result<Resolved> {
-    let id = extract_id(id_or_url).ok_or_else(|| anyhow!("Invalid YouTube video id"))?;
+    let id = extract_id(id_or_url).ok_or_else(|| error!("Invalid YouTube video id"))?;
     let client = client()?;
     let visitor = visitor_data(client)
         .await
-        .ok_or_else(|| anyhow!(tr!("YouTube could not be reached")))?;
+        .ok_or_else(|| error!(tr!("YouTube could not be reached")))?;
     let body = fetch_visionos(client, &id, &visitor).await?;
     let hls = hls_from(client, &body).await;
     resolved(id, &body, hls)

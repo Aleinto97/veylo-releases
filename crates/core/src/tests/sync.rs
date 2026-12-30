@@ -1,7 +1,8 @@
 //! Sync between a person's devices: two isolated stores trading `sync_changes` / `sync_apply`.
 use super::{change, each, rows, shift, Data};
 use crate::Core;
-use serde_json::{json, Value};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 

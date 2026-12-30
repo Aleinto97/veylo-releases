@@ -1,5 +1,5 @@
-use anyhow::{anyhow, bail, ensure, Result};
 use std::time::{Duration, Instant};
+use veylo_base::error::{bail, ensure, error, Result};
 use veylo_player::engine::{EngineConfig, PlayerEngine};
 
 pub fn run(require_hardware: bool) -> Result<()> {
@@ -10,7 +10,7 @@ pub fn run(require_hardware: bool) -> Result<()> {
             include_bytes!("../assets/selftest-hdr.mp4").as_slice(),
         ),
     ] {
-        let dir = tempfile::tempdir()?;
+        let dir = veylo_base::temp::folder()?;
         let path = dir.path().join("clip.mp4");
         std::fs::write(&path, bytes)?;
         let mut cfg = EngineConfig::new(path.to_string_lossy());
@@ -95,7 +95,7 @@ pub(crate) fn profile_stream() -> Result<()> {
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
-        .map_err(|_| anyhow!("profile: could not read the source from stdin"))?;
+        .map_err(|_| error!("profile: could not read the source from stdin"))?;
     let source = line.trim().to_owned();
     drop(line);
     if !source_allowed(&source) {
@@ -130,7 +130,7 @@ pub(crate) fn profile_stream() -> Result<()> {
     let start_lead = cfg.start_lead_secs;
     let started = Instant::now();
     let (handle, frames, _states) = PlayerEngine::start(cfg)
-        .map_err(|_| anyhow!("profile: the engine could not open the source"))?;
+        .map_err(|_| error!("profile: the engine could not open the source"))?;
     let _ = handle.send(veylo_player::engine::EngineCommand::SetMuted(true));
 
     let window_target = Duration::from_secs_f64(settings.window_secs);
@@ -470,7 +470,7 @@ impl ProfileSettings {
                 .parse::<f64>()
                 .ok()
                 .filter(|n| n.is_finite())
-                .ok_or_else(|| anyhow!("profile: {name} must be a finite number"))
+                .ok_or_else(|| error!("profile: {name} must be a finite number"))
         };
         let start_secs = match start {
             None => 0.0,
@@ -670,7 +670,7 @@ mod tests {
         assert!(!source_allowed("ftp://x/y"));
         assert!(!source_allowed("https://a\nb"));
         assert!(!source_allowed("/definitely/not/here.mkv"));
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = veylo_base::temp::file("").unwrap();
         assert!(source_allowed(&file.path().to_string_lossy()));
     }
 

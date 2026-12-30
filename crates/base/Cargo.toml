@@ -1,0 +1,12 @@
+[package]
+name = "veylo-base"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "What every part of Veylo needs and the standard library does not have"
+
+[lints]
+workspace = true
+
+[dependencies]

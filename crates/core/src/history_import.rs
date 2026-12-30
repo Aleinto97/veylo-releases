@@ -1,8 +1,9 @@
 //! Titles from a backup or another service, added to what this device already has.
 use crate::db;
 use crate::store::{Change, Store, Video};
-use anyhow::{ensure, Result};
-use serde_json::{json, Value};
+use veylo_base::error::{ensure, Result};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const MAX_TITLES: usize = 20_000;
 const MAX_VIDEOS: usize = 5_000;
@@ -70,7 +71,7 @@ fn import_title(
     let addon = known.map_or(fallback, |(_, title)| &title.addon).to_owned();
     let key = db::identity(kind, id, &addon);
     let known = db::media_item(tx, &key);
-    let mut meta = serde_json::Map::new();
+    let mut meta = json::Map::new();
     for (field, value) in [("name", &item["name"]), ("releaseInfo", &item["year"])] {
         let has = known
             .as_ref()

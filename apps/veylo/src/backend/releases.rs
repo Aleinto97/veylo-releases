@@ -72,7 +72,7 @@ pub(crate) fn bp_etag_has_quality(
 fn read_quality(path: &std::path::Path) -> HashMap<String, (i64, bool)> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| veylo_base::json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
@@ -151,9 +151,8 @@ fn schedule_quality_probe(runtime: &Runtime, imdb: String) -> QualityProbe {
             if let Some(verdict) = verdict {
                 if let Ok(mut cache) = quality_cache().lock() {
                     cache_insert(&mut cache, 600, imdb.clone(), (now_secs(), verdict));
-                    if let Ok(text) = serde_json::to_string(&*cache) {
-                        write_soon(backend().data_dir.join(QUALITY_CACHE_FILE), text);
-                    }
+                    let text = veylo_base::json::to_string(&*cache);
+                    write_soon(backend().data_dir.join(QUALITY_CACHE_FILE), text);
                 }
             }
             sender.send_replace(verdict);
@@ -282,7 +281,7 @@ fn read_disk_feed(max_age: Duration) -> Option<Vec<Media>> {
     if meta.modified().ok()?.elapsed().ok()? >= max_age {
         return None;
     }
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let v: Value = veylo_base::json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let list: Vec<Media> = v
         .as_array()?
         .iter()
@@ -293,9 +292,8 @@ fn read_disk_feed(max_age: Duration) -> Option<Vec<Media>> {
 
 fn write_disk_feed(items: &[Media]) {
     let payload: Vec<&Value> = items.iter().map(|m| &m.raw).collect();
-    if let Ok(text) = serde_json::to_string(&payload) {
-        let _ = write_private_file(&backend().data_dir.join(FEED_CACHE_FILE), text.as_bytes());
-    }
+    let text = veylo_base::json::to_string(&payload);
+    let _ = write_private_file(&backend().data_dir.join(FEED_CACHE_FILE), text.as_bytes());
 }
 
 /// Filter a list of catalog movies to recent releases (current or prior year), deduplicated.
@@ -486,7 +484,7 @@ mod tests {
 
     #[test]
     fn verdicts_from_an_earlier_day_are_read_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let path = dir.path().join(QUALITY_CACHE_FILE);
         std::fs::write(&path, r#"{"tt1000001":[1000,false]}"#).unwrap();
         assert_eq!(read_quality(&path)["tt1000001"], (1000, false));

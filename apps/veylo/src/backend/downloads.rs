@@ -242,7 +242,7 @@ fn queue_json<'a>(jobs: impl Iterator<Item = &'a ActiveJob>) -> Value {
 
 /// The saved downloads, each with why it had failed (`None`: it was under way).
 fn read_queue(text: &str) -> Vec<(DownloadSpec, Option<String>)> {
-    let Ok(Value::Array(list)) = serde_json::from_str(text) else {
+    let Ok(Value::Array(list)) = veylo_base::json::from_str(text) else {
         return Vec::new();
     };
     list.iter()
@@ -260,7 +260,7 @@ fn read_queue(text: &str) -> Vec<(DownloadSpec, Option<String>)> {
                     title: s(e, "title"),
                     subtitle: s(e, "subtitle"),
                     url,
-                    headers: serde_json::from_value(e["headers"].clone()).unwrap_or_default(),
+                    headers: veylo_base::json::from_value(e["headers"].clone()).unwrap_or_default(),
                     filename: e["filename"].as_str().map(str::to_owned),
                     least: e["least"].as_u64().unwrap_or(0),
                     order: next_order(),
@@ -377,7 +377,7 @@ pub fn streams_only(url: &str) -> bool {
 fn check_space(needs: u64, free: Option<u64>) -> Result<()> {
     let gb = |bytes: u64| format!("{:.1} GB", bytes as f64 / 1e9);
     match free {
-        Some(free) if needs.saturating_add(KEEP_FREE) > free => Err(anyhow!(tr!(
+        Some(free) if needs.saturating_add(KEEP_FREE) > free => Err(error!(tr!(
             "Not enough space: needs {}, {} free",
             gb(needs),
             gb(free)
@@ -407,18 +407,17 @@ fn promised_bytes(but: &str) -> u64 {
 }
 
 /// A failed write of `part`. One that filled the disk goes, or the disk would stay full.
-fn write_failed(e: std::io::Error, part: &std::path::Path) -> anyhow::Error {
+fn write_failed(e: std::io::Error, part: &std::path::Path) -> veylo_base::error::Error {
     if e.kind() == std::io::ErrorKind::StorageFull {
         let _ = std::fs::remove_file(part);
         let _ = std::fs::remove_file(part_meta_path(part));
-        return anyhow!(tr!("Not enough space on this device"));
+        return error!(tr!("Not enough space on this device"));
     }
-    anyhow!(tr!("Couldn\u{2019}t write the file: {e}"))
+    error!(tr!("Couldn\u{2019}t write the file: {e}"))
 }
 
 fn key_hash(key: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(key.as_bytes());
+    let hash = crate::secrets::sha256(key.as_bytes());
     hash.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -444,9 +443,8 @@ fn safe_filename(key: &str, url: &str) -> String {
 /// Bind each `.part` file to both the title key AND source URL so resuming after a mirror/encode
 /// change never appends bytes from a different file onto an incompatible partial download.
 fn part_filename(key: &str, url: &str) -> String {
-    use sha2::{Digest, Sha256};
     let khex = key_hash(key);
-    let uhash = Sha256::digest(url.as_bytes());
+    let uhash = crate::secrets::sha256(url.as_bytes());
     let uhex: String = uhash.iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{khex}-{uhex}.part")
 }
@@ -492,7 +490,7 @@ fn part_meta_path(part_path: &std::path::Path) -> PathBuf {
 
 fn read_part_validator(part_path: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(part_meta_path(part_path)).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
+    let v: Value = veylo_base::json::from_str(&text).ok()?;
     v["validator"]
         .as_str()
         .map(str::trim)
@@ -581,7 +579,7 @@ fn index_sidecar(path: &std::path::Path, suffix: &str) -> PathBuf {
 }
 
 fn parse_index_array(text: &str) -> Option<Vec<Value>> {
-    match serde_json::from_str::<Value>(text).ok()? {
+    match veylo_base::json::from_str::<Value>(text).ok()? {
         Value::Array(a) => Some(a),
         _ => None,
     }
@@ -855,7 +853,7 @@ pub fn retry_download(key: &str) -> Result<Started> {
     let spec = {
         let g = ACTIVE_DOWNLOADS
             .lock()
-            .map_err(|_| anyhow!("download state busy"))?;
+            .map_err(|_| error!("download state busy"))?;
         g.as_ref().and_then(|m| m.get(key)).map(|j| j.spec.clone())
     }
     .context("Download is no longer queued")?;
@@ -957,7 +955,7 @@ fn start_spec(mut spec: DownloadSpec, asked: bool) -> Result<Started> {
     {
         let mut g = ACTIVE_DOWNLOADS
             .lock()
-            .map_err(|_| anyhow!("download state busy"))?;
+            .map_err(|_| error!("download state busy"))?;
         let map = g.get_or_insert_with(HashMap::new);
         let same = |j: &ActiveJob| {
             j.spec.video_id == spec.video_id && is_same_title(&j.spec.media, &spec.media)
@@ -996,7 +994,7 @@ fn start_spec(mut spec: DownloadSpec, asked: bool) -> Result<Started> {
             g = key_lock(&spec.key).lock_owned() => Some(g),
         };
         let res = if key_turn.is_none() {
-            Err(anyhow!(tr!("Cancelled")))
+            Err(error!(tr!("Cancelled")))
         } else {
             for old in &before {
                 take_over(&dir, old, &spec);
@@ -1166,7 +1164,7 @@ async fn until_clear(
         set_state(&spec.key, spec.generation, DownloadState::Held(hold));
         tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
+            _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
             _ = film.changed() => {}
             () = tokio::time::sleep(LOOK_AGAIN) => {}
         }
@@ -1192,7 +1190,7 @@ async fn run_with_retries(
         set_state(&spec.key, spec.generation, DownloadState::Waiting);
         let permit = tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
+            _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
             p = slots.clone().acquire_owned() => p.ok(),
         };
         if held_by(spec).is_some() {
@@ -1233,7 +1231,7 @@ async fn run_with_retries(
         set_state(&spec.key, spec.generation, DownloadState::Waiting);
         tokio::select! {
             biased;
-            _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
+            _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
             () = tokio::time::sleep(*wait) => {}
         }
     }
@@ -1332,11 +1330,11 @@ pub(super) fn is_local_host(url: &url::Url) -> bool {
 /// A redirect goes where the player would follow it, and not from the internet to this device or the
 /// local network.
 fn check_download_redirect(from: &url::Url, next: &url::Url) -> Result<()> {
-    anyhow::ensure!(
+    veylo_base::ensure!(
         matches!(next.scheme(), "http" | "https"),
         tr!("Download redirected to an unsupported address")
     );
-    anyhow::ensure!(
+    veylo_base::ensure!(
         veylo_http::may_lead(from, next),
         tr!("Download redirected to a local address")
     );
@@ -1394,12 +1392,12 @@ async fn send_download_request(
         let bytes = resp.content_length().filter(|b| *b > 0);
         if let Some(notice) = rustmedia_media_proxy::debrid_status_clip(&current, bytes) {
             let why = no_source_message(Some(notice));
-            anyhow::ensure!(notice == "downloading", why);
+            veylo_base::ensure!(notice == "downloading", why);
             return Err(Stop::Interrupted(why.into()).into());
         }
         return Ok(resp);
     }
-    anyhow::bail!(tr!("Too many redirects"))
+    veylo_base::bail!(tr!("Too many redirects"))
 }
 
 /// What a host says to a request for the rest of a file.
@@ -1461,15 +1459,15 @@ fn whole(resp: reqwest::Response) -> Result<Answer> {
             Err(Stop::Interrupted(why).into())
         }
         status if resp.status().is_client_error() => {
-            anyhow::bail!(tr!("Download failed (HTTP {status})"))
+            veylo_base::bail!(tr!("Download failed (HTTP {status})"))
         }
-        status => anyhow::bail!(tr!(
+        status => veylo_base::bail!(tr!(
             "Download source returned partial or unexpected status (HTTP {status})"
         )),
     }
 }
 /// What a service shows in the place of a film it has yet to fetch: worth another try, later.
-fn not_the_film() -> anyhow::Error {
+fn not_the_film() -> veylo_base::error::Error {
     Stop::Interrupted(no_source_message(Some("downloading")).into()).into()
 }
 
@@ -1510,7 +1508,7 @@ async fn run_download_to(
     };
     let answer = tokio::select! {
         biased;
-        _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
+        _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
         r = ask_for(&spec, existing, stored_validator.as_deref()) => r?,
     };
     let (mut resp, total, resumed) = match answer {
@@ -1541,7 +1539,7 @@ async fn run_download_to(
         while head.len() < 512 {
             let next = tokio::select! {
                 biased;
-                _ = cancel_rx.wait_for(|&c| c) => anyhow::bail!(tr!("Cancelled")),
+                _ = cancel_rx.wait_for(|&c| c) => veylo_base::bail!(tr!("Cancelled")),
                 c = resp.chunk() => c.map_err(|_| Stop::Interrupted(tr!("Connection interrupted").into()))?,
             };
             match next {
@@ -1550,7 +1548,7 @@ async fn run_download_to(
             }
         }
         if let Some(why) = not_a_video(&head) {
-            anyhow::bail!(why);
+            veylo_base::bail!(why);
         }
     }
     say(written, Some(total));
@@ -1597,7 +1595,7 @@ async fn run_download_to(
                 _ = cancel_rx.wait_for(|&c| c) => {
                     drop(file);
                     cleanup_part(&part_path);
-                    anyhow::bail!(tr!("Cancelled"));
+                    veylo_base::bail!(tr!("Cancelled"));
                 }
                 c = resp.chunk() => c.ok(),
             };
@@ -1631,7 +1629,7 @@ async fn run_download_to(
                     // Nothing can go on from it.
                     cleanup_part(&part_path);
                 }
-                anyhow::bail!(tr!("Not enough space on this device"));
+                veylo_base::bail!(tr!("Not enough space on this device"));
             }
         }
     }
@@ -1644,11 +1642,11 @@ async fn run_download_to(
     kept.map_err(|e| write_failed(e, &part_path))?;
     if *cancel_rx.borrow() {
         cleanup_part(&part_path);
-        anyhow::bail!(tr!("Cancelled"));
+        veylo_base::bail!(tr!("Cancelled"));
     }
-    anyhow::ensure!(written > 0, tr!("Download returned no data"));
+    veylo_base::ensure!(written > 0, tr!("Download returned no data"));
     if let Some(expected) = total {
-        anyhow::ensure!(
+        veylo_base::ensure!(
             written == expected,
             tr!("Download size mismatch ({written}/{expected} bytes)")
         );
@@ -1656,7 +1654,7 @@ async fn run_download_to(
         let on_disk = std::fs::metadata(&part_path)?.len();
         if on_disk != expected {
             cleanup_part(&part_path);
-            anyhow::bail!(tr!("Download size mismatch ({on_disk}/{expected} bytes)"));
+            veylo_base::bail!(tr!("Download size mismatch ({on_disk}/{expected} bytes)"));
         }
     } else if written < spec.least {
         cleanup_part(&part_path);
@@ -1664,7 +1662,7 @@ async fn run_download_to(
     }
     if let Some(why) = not_a_video(&read_head(&part_path)?) {
         cleanup_part(&part_path);
-        anyhow::bail!(why);
+        veylo_base::bail!(why);
     }
     publish(dir, index_path, spec, written, &part_path)
 }
@@ -1833,7 +1831,7 @@ mod tests {
             (b"\n<!DOCTYPE html><title>Sorry</title>", "web page"),
             (b"{\"error\":\"not found\"}", "web page"),
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = veylo_base::temp::folder().unwrap();
             let (addr, server) = serve(vec![Box::new(|_: &str| film_answer(body, "", 9999))]);
             let mut spec = spec_for("tt1", format!("http://{addr}/watch"));
             let e = quick(dir.path(), &mut spec, &[]).unwrap_err().to_string();
@@ -1861,7 +1859,7 @@ mod tests {
             Box::new(|_| b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n".to_vec()),
             Box::new(move |r| film_answer(&b, r, usize::MAX)),
         ]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
         let soon = [Duration::from_millis(5); 2];
         let list = quick(dir.path(), &mut spec, &soon).unwrap();
@@ -1894,7 +1892,7 @@ mod tests {
             to("failed_access_v2"),
             clip(),
         ]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
         let soon = [Duration::from_millis(5); 2];
         let list = quick(dir.path(), &mut spec, &soon).unwrap();
@@ -1913,7 +1911,7 @@ mod tests {
             Box::new(|_| b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec()),
             Box::new(move |r| film_answer(&f, r, usize::MAX)),
         ]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let files = dir.path().join("files");
         std::fs::create_dir_all(&files).unwrap();
         // No file name to find it again by: the reason is given at once.
@@ -1940,7 +1938,7 @@ mod tests {
         let (addr, server) = serve(vec![Box::new(|_| {
             b"HTTP/1.1 200 OK\r\nContent-Length: 900000000000000000\r\n\r\nvideo".to_vec()
         })]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
         let e = quick(dir.path(), &mut spec, &[]).unwrap_err().to_string();
         assert!(e.starts_with("Not enough space"), "{e}");
@@ -2338,7 +2336,7 @@ mod tests {
         };
         let page = |_: &str| answers("200 OK", "ETag: \"v2\"\r\n", b"<!doctype html>Sorry");
         let (addr, server) = serve(vec![Box::new(clip), Box::new(page)]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let files = dir.path().join("files");
         std::fs::create_dir_all(&files).unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
@@ -2376,7 +2374,7 @@ mod tests {
         let (addr, first) = serve(vec![Box::new(move |_: &str| {
             answers("302 Found", &to, b"")
         })]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
         spec.headers = [
             ("Referer", "https://shop.example/"),
@@ -2405,7 +2403,7 @@ mod tests {
             )
         };
         let (addr, server) = serve(vec![Box::new(nothing_more)]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let files = dir.path().join("files");
         std::fs::create_dir_all(&files).unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
@@ -2431,7 +2429,7 @@ mod tests {
         let gone = || Box::new(|_: &str| answers("403 Forbidden", "", b"")) as Answer;
         let mb = 1_200_000;
         let (addr, server) = serve(vec![part(mb), gone(), part(mb), gone(), part(usize::MAX)]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let files = dir.path().join("files");
         std::fs::create_dir_all(&files).unwrap();
         let spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
@@ -2468,7 +2466,7 @@ mod tests {
     /// same film was taken, where nobody could see it.
     #[test]
     fn a_new_try_takes_over_what_the_failed_one_left() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let old = spec_for("tt1", "https://a.invalid/film.mkv".into());
         let mut new = spec_for("tt1", "https://b.invalid/film.mkv".into());
         let part = |s: &DownloadSpec| dir.path().join(part_filename(&s.key, &s.url));
@@ -2494,7 +2492,7 @@ mod tests {
     /// Regression: a film the index did not name yet when the power went stayed for good.
     #[test]
     fn films_that_no_entry_names_are_cleared_away() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let files = dir.path().join("files");
         std::fs::create_dir_all(&files).unwrap();
         let idx = dir.path().join("downloads.json");
@@ -2538,7 +2536,7 @@ mod tests {
         let film: Vec<u8> = (0..50_000).map(|i| (i % 251) as u8).collect();
         let f = film.clone();
         let (addr, server) = serve(vec![Box::new(move |r| film_answer(&f, r, usize::MAX))]);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let mut spec = spec_for("tt1", format!("http://{addr}/film.mkv"));
         film_needs_line(true);
         let on = std::thread::spawn(|| {

@@ -394,7 +394,6 @@ mod oracle {
     const APPLICATION_VOIP: c_int = 2048;
 
     pub struct Opus {
-        _lib: libloading::Library,
         enc_create: EncCreate,
         enc_ctl: EncCtl,
         encode: Encode,
@@ -411,16 +410,15 @@ mod oracle {
             unsafe {
                 let lib = ["libopus.so.0", "libopus.0.dylib", "opus.dll"]
                     .iter()
-                    .find_map(|n| libloading::Library::new(*n).ok())?;
-                let enc_create = *lib.get::<EncCreate>(b"opus_encoder_create\0").ok()?;
-                let enc_ctl = *lib.get::<EncCtl>(b"opus_encoder_ctl\0").ok()?;
-                let encode = *lib.get::<Encode>(b"opus_encode\0").ok()?;
-                let enc_destroy = *lib.get::<Destroy>(b"opus_encoder_destroy\0").ok()?;
-                let dec_create = *lib.get::<DecCreate>(b"opus_decoder_create\0").ok()?;
-                let decode = *lib.get::<Decode>(b"opus_decode\0").ok()?;
-                let dec_destroy = *lib.get::<Destroy>(b"opus_decoder_destroy\0").ok()?;
+                    .find_map(|n| veylo_base::library::Library::open(n).ok())?;
+                let enc_create = lib.get::<EncCreate>("opus_encoder_create").ok()?;
+                let enc_ctl = lib.get::<EncCtl>("opus_encoder_ctl").ok()?;
+                let encode = lib.get::<Encode>("opus_encode").ok()?;
+                let enc_destroy = lib.get::<Destroy>("opus_encoder_destroy").ok()?;
+                let dec_create = lib.get::<DecCreate>("opus_decoder_create").ok()?;
+                let decode = lib.get::<Decode>("opus_decode").ok()?;
+                let dec_destroy = lib.get::<Destroy>("opus_decoder_destroy").ok()?;
                 Some(Self {
-                    _lib: lib,
                     enc_create,
                     enc_ctl,
                     encode,

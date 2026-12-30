@@ -1487,7 +1487,7 @@ pub(super) fn scrim(ui: &mut Ui, screen: Rect, name: &'static str) -> Response {
 pub(in crate::app) struct InFull {
     pub title: String,
     pub words: String,
-    pub code: Option<crate::account::QrMatrix>,
+    pub code: Option<veylo_base::qr::Code>,
 }
 impl App {
     /// Opens a page in the browser, or shows its address where there is none.
@@ -1499,7 +1499,7 @@ impl App {
             title: title.to_owned(),
             words: tr!("Point your phone\u{2019}s camera at the code to open this page there.")
                 .into(),
-            code: crate::account::QrMatrix::new(url),
+            code: veylo_base::qr::code(url),
         });
     }
     /// The card with those words; a press anywhere, or Back, closes it.
@@ -2064,7 +2064,7 @@ mod tests {
     #[test]
     fn last_played_line_matches_flutter_copy() {
         let mut movie = Media::from_json(
-            &serde_json::json!({"id": "tt0113277", "type": "movie", "name": "Heat"}),
+            &veylo_base::json!({"id": "tt0113277", "type": "movie", "name": "Heat"}),
             "test",
         )
         .unwrap();
@@ -2083,7 +2083,7 @@ mod tests {
         assert_eq!(last_played_line(&movie), "Watch again");
 
         let mut series = Media::from_json(
-            &serde_json::json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad"}),
+            &veylo_base::json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad"}),
             "test",
         )
         .unwrap();

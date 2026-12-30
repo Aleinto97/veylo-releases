@@ -1317,9 +1317,6 @@ fn a_list_of_episodes_tells_of_every_season() {
 
 #[test]
 fn a_tag_is_found_next_to_any_alphabet() {
-    // (And fast: labels have flags, and with the word boundaries of every alphabet two thousand of
-    // them took a second on a television.)
-    assert!(hdr_any().as_str().contains(r"(?-u:\b)"));
     assert_eq!(find_quality("Дюна1080pБлюрей"), Some("1080p"));
     assert_eq!(find_hdr("Дюна.HDR10+"), Some("HDR10+"));
     assert_eq!(find_quality("Film 21080px 🇮🇹"), None);

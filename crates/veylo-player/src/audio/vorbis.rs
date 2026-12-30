@@ -12,6 +12,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::sync::OnceLock;
+use veylo_base::log;
 
 use super::imdct::Imdct;
 use crate::{AudioFrame, PlayerError, Result};

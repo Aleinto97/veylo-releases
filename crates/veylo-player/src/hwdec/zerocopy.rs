@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use super::dmabuf;
 use super::ffi::VASurfaceID;

@@ -5,6 +5,7 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::OnceLock;
+use veylo_base::{library::Library, log};
 
 /// The library's callback: an event number, a value and a text.
 pub type Callback = unsafe extern "C" fn(c_int, i64, *const c_char, *mut c_void);
@@ -71,26 +72,20 @@ fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(|| {
         // SAFETY: a system library; each symbol is cast to the signature its
-        // mangled name spells out. The handle is never closed.
+        // mangled name spells out.
         unsafe {
-            let lib = libloading::Library::new("libplayerAPIs.so.1").map_err(|e| e.to_string())?;
-            let lib: &'static libloading::Library = Box::leak(Box::new(lib));
-            macro_rules! sym {
-                ($name:literal) => {
-                    *lib.get($name).map_err(|e| e.to_string())?
-                };
-            }
+            let lib = Library::open("libplayerAPIs.so.1")?;
             Ok(Api {
-                construct: sym!(b"_ZN17StarfishMediaAPIsC1EPKc\0"),
-                destroy: sym!(b"_ZN17StarfishMediaAPIsD1Ev\0"),
-                load: sym!(b"_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_\0"),
-                unload: sym!(b"_ZN17StarfishMediaAPIs6UnloadEv\0"),
-                play: sym!(b"_ZN17StarfishMediaAPIs4PlayEv\0"),
-                pause: sym!(b"_ZN17StarfishMediaAPIs5PauseEv\0"),
-                feed: sym!(b"_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc\0"),
-                hdr_info: sym!(b"_ZN17StarfishMediaAPIs10setHdrInfoEPKc\0"),
-                foreground: sym!(b"_ZN17StarfishMediaAPIs16notifyForegroundEv\0"),
-                load_completed: sym!(b"_ZN17StarfishMediaAPIs15isLoadCompletedEv\0"),
+                construct: lib.get("_ZN17StarfishMediaAPIsC1EPKc")?,
+                destroy: lib.get("_ZN17StarfishMediaAPIsD1Ev")?,
+                load: lib.get("_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_")?,
+                unload: lib.get("_ZN17StarfishMediaAPIs6UnloadEv")?,
+                play: lib.get("_ZN17StarfishMediaAPIs4PlayEv")?,
+                pause: lib.get("_ZN17StarfishMediaAPIs5PauseEv")?,
+                feed: lib.get("_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc")?,
+                hdr_info: lib.get("_ZN17StarfishMediaAPIs10setHdrInfoEPKc")?,
+                foreground: lib.get("_ZN17StarfishMediaAPIs16notifyForegroundEv")?,
+                load_completed: lib.get("_ZN17StarfishMediaAPIs15isLoadCompletedEv")?,
             })
         }
     })

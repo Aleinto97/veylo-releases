@@ -52,6 +52,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use veylo_base::log;
 
 use self::sound::{Cutter, Format, Framing};
 use super::{capped_len, shared, Access};

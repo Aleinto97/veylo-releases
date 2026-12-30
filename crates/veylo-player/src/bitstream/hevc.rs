@@ -5,6 +5,7 @@
 //! *without* the two-byte NAL header (see [`ParsedNal`]).
 
 use std::borrow::Cow;
+use veylo_base::log;
 
 use super::{BitReader, ColorSignal};
 use crate::{ColorRange, ColorSpace, HdrMetadata, PlayerError, Result, TransferFunction};

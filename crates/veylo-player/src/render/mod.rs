@@ -26,9 +26,11 @@
 use std::borrow::Cow;
 #[cfg(feature = "wgpu-window")]
 use std::sync::Arc;
+#[cfg(feature = "wgpu-window")]
+use veylo_base::log;
 
 #[cfg(feature = "wgpu-window")]
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use veylo_base::channel::{self, Receiver, Sender, TryRecvError};
 #[cfg(feature = "wgpu-window")]
 use winit::application::ApplicationHandler;
 #[cfg(feature = "wgpu-window")]
@@ -281,6 +283,26 @@ fn params_slot_stride(alignment: u32) -> u32 {
 #[derive(Debug, Clone, Copy)]
 struct Wake;
 
+/// Waits here until a future is there.
+#[cfg(feature = "wgpu-window")]
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(value) => return value,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
 /// Frames queued between [`forward_to_window`] and the window; the window
 /// keeps only the newest anyway.
 #[cfg(feature = "wgpu-window")]
@@ -302,30 +324,21 @@ fn forward_to_window(
     let mut frames = Some(frame_rx);
     let mut status = status_rx;
     while frames.is_some() || status.is_some() {
-        let mut select = crossbeam_channel::Select::new();
-        let frame_index = frames.as_ref().map(|rx| select.recv(rx));
-        let status_index = status.as_ref().map(|rx| select.recv(rx));
-        let op = select.select();
-        let index = Some(op.index());
-        let delivered = if index == frame_index {
-            match frames.as_ref().map(|rx| op.recv(rx)) {
-                Some(Ok(frame)) => frame_tx.send(frame).is_ok(),
-                _ => {
-                    frames = None;
-                    true
-                }
-            }
-        } else if index == status_index {
-            match status.as_ref().map(|rx| op.recv(rx)) {
-                Some(Ok(line)) => status_tx.send(line).is_ok(),
-                _ => {
-                    status = None;
-                    true
-                }
-            }
-        } else {
-            true
-        };
+        let open: Vec<&dyn channel::Awaited> = (status.iter().map(|rx| rx as _))
+            .chain(frames.iter().map(|rx| rx as _))
+            .collect();
+        channel::first(&open, None);
+        let mut delivered = true;
+        match status.as_ref().map(Receiver::try_recv) {
+            Some(Ok(line)) => delivered &= status_tx.send(line).is_ok(),
+            Some(Err(TryRecvError::Disconnected)) => status = None,
+            _ => {}
+        }
+        match frames.as_ref().map(Receiver::try_recv) {
+            Some(Ok(frame)) => delivered &= frame_tx.send(frame).is_ok(),
+            Some(Err(TryRecvError::Disconnected)) => frames = None,
+            _ => {}
+        }
         if !delivered || proxy.send_event(Wake).is_err() {
             return;
         }
@@ -866,7 +879,6 @@ impl P010Path {
 /// ([`dmabuf_egl`]); the wgpu presenters tone-map to the static peak.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "wgpu-render", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct RenderParams {
     pub scale_x: f32,
     pub scale_y: f32,
@@ -924,6 +936,19 @@ pub struct RenderParams {
     pub tone_dst_pq: f32,
     /// Keep the struct a multiple of 16 bytes.
     pub reserved: [u32; 2],
+}
+
+// (28 fields of four bytes: there are no gaps between them.)
+const _: () = assert!(std::mem::size_of::<RenderParams>() == 28 * 4);
+#[cfg(feature = "wgpu-render")]
+impl RenderParams {
+    /// As a shader reads it.
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: all of a plain `repr(C)` struct, in which no byte belongs to none of its fields.
+        unsafe {
+            std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), std::mem::size_of::<Self>())
+        }
+    }
 }
 
 impl Default for RenderParams {
@@ -2352,8 +2377,9 @@ impl RenderCore {
                     std::sync::Arc::ptr_eq(old, d) || old.gpu_data() == d.gpu_data()
                 }) => {}
             Some(d) => {
-                self.queue
-                    .write_buffer(&self.dovi_buffer, 0, bytemuck::cast_slice(d.gpu_data()));
+                let numbers = d.gpu_data().as_flattened().iter();
+                let bytes: Vec<u8> = numbers.flat_map(|v| v.to_ne_bytes()).collect();
+                self.queue.write_buffer(&self.dovi_buffer, 0, &bytes);
                 self.dovi = Some(std::sync::Arc::clone(d));
             }
             None => self.dovi = None,
@@ -2412,11 +2438,8 @@ impl RenderCore {
         let slot = self.params_next.get();
         self.params_next.set((slot + 1) % PARAMS_SLOTS);
         let offset = slot * self.params_stride;
-        self.queue.write_buffer(
-            &self.params_buffer,
-            u64::from(offset),
-            bytemuck::bytes_of(params),
-        );
+        self.queue
+            .write_buffer(&self.params_buffer, u64::from(offset), params.bytes());
         self.params_offset.set(offset);
         offset
     }
@@ -2606,7 +2629,7 @@ pub struct WgpuRenderer {
 impl WgpuRenderer {
     /// Creates the GPU device and surface for `window`.
     pub fn new(window: Arc<Window>, fit: FitMode) -> Result<Self> {
-        pollster::block_on(Self::new_async(window, fit))
+        block_on(Self::new_async(window, fit))
     }
 
     async fn new_async(window: Arc<Window>, fit: FitMode) -> Result<Self> {
@@ -2824,7 +2847,7 @@ impl OffscreenRenderer {
 
     /// Like [`new`](Self::new), forcing the P010 path when `path` is set.
     pub fn with_p010_path(width: u32, height: u32, path: Option<P010Path>) -> Result<Self> {
-        pollster::block_on(Self::new_async(width, height, path))
+        block_on(Self::new_async(width, height, path))
     }
 
     async fn new_async(width: u32, height: u32, path: Option<P010Path>) -> Result<Self> {
@@ -2979,14 +3002,14 @@ impl OffscreenRenderer {
             },
         );
         self.core.queue.submit(Some(encoder.finish()));
-        let validation = pollster::block_on(scope.pop());
+        let validation = block_on(scope.pop());
         uploaded?;
         if let Some(e) = validation {
             return Err(render_err("offscreen render", &e));
         }
 
         let slice = self.readback.slice(..);
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = channel::bounded(1);
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
@@ -3249,8 +3272,8 @@ fn run_app(
         .build()
         .map_err(|e| PlayerError::Render(format!("event loop: {e}")))?;
     let proxy = event_loop.create_proxy();
-    let (frame_tx, window_frames) = crossbeam_channel::bounded(WINDOW_FRAME_QUEUE);
-    let (status_tx, window_status) = crossbeam_channel::unbounded();
+    let (frame_tx, window_frames) = channel::bounded(WINDOW_FRAME_QUEUE);
+    let (status_tx, window_status) = channel::unbounded();
     let window_status = status_rx.is_some().then_some(window_status);
     std::thread::Builder::new()
         .name("veylo-window-feed".into())
@@ -5416,7 +5439,7 @@ mod tests {
 
         // Byte layout seen by the GPU.
         let uniform = pq.with_p010_path(P010Path::Uint16);
-        let bytes = bytemuck::bytes_of(&uniform);
+        let bytes = uniform.bytes();
         assert_eq!(bytes.len(), 112);
         let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         assert_eq!([word(4), word(5), word(6), word(7)], [2, 2, 1, 1]);
@@ -5835,7 +5858,7 @@ mod tests {
                 embedded.draw(&mut pass, (64, 48), FitMode::Fit);
             }
             queue.submit(Some(encoder.finish()));
-            let error = pollster::block_on(scope.pop());
+            let error = block_on(scope.pop());
             assert!(error.is_none(), "{:?}: {error:?}", host.p010_path());
         }
     }

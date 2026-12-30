@@ -15,6 +15,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::mem::{align_of, offset_of, size_of};
+use veylo_base::library::Library;
 
 pub type VADisplay = *mut c_void;
 pub type VAStatus = c_int;
@@ -1081,8 +1082,6 @@ const _: () = {
 
 /// Function table resolved from `libva.so.2` / `libva-drm.so.2`.
 pub struct VaApi {
-    _libva: libloading::Library,
-    _libva_drm: libloading::Library,
     pub vaGetDisplayDRM: unsafe extern "C" fn(fd: c_int) -> VADisplay,
     pub vaInitialize: unsafe extern "C" fn(VADisplay, *mut c_int, *mut c_int) -> VAStatus,
     pub vaTerminate: unsafe extern "C" fn(VADisplay) -> VAStatus,
@@ -1186,16 +1185,12 @@ impl VaApi {
     /// # Safety
     /// Loading a shared library runs its initialisers; libva's are benign.
     pub unsafe fn load() -> Result<Self, String> {
-        let libva = libloading::Library::new("libva.so.2")
-            .map_err(|e| format!("cannot load libva.so.2: {e}"))?;
-        let libva_drm = libloading::Library::new("libva-drm.so.2")
-            .map_err(|e| format!("cannot load libva-drm.so.2: {e}"))?;
+        let libva = Library::open("libva.so.2")?;
+        let libva_drm = Library::open("libva-drm.so.2")?;
         macro_rules! sym {
-            ($lib:expr, $name:literal) => {{
-                *$lib
-                    .get(concat!($name, "\0").as_bytes())
-                    .map_err(|e| format!("libva symbol {} missing: {e}", $name))?
-            }};
+            ($lib:expr, $name:literal) => {
+                $lib.get($name)?
+            };
         }
         Ok(Self {
             vaGetDisplayDRM: sym!(libva_drm, "vaGetDisplayDRM"),
@@ -1231,8 +1226,6 @@ impl VaApi {
             vaMaxNumImageFormats: sym!(libva, "vaMaxNumImageFormats"),
             vaQueryImageFormats: sym!(libva, "vaQueryImageFormats"),
             vaExportSurfaceHandle: sym!(libva, "vaExportSurfaceHandle"),
-            _libva: libva,
-            _libva_drm: libva_drm,
         })
     }
 }

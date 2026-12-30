@@ -144,7 +144,7 @@ mod tests {
     use super::*;
 
     /// A subtitle file with a line at each of these times.
-    fn file(lines: impl Iterator<Item = f64>) -> tempfile::NamedTempFile {
+    fn file(lines: impl Iterator<Item = f64>) -> veylo_base::temp::Named {
         let clock = |t: f64| {
             let ms = (t * 1000.).round() as u64;
             let (s, ms) = (ms / 1000, ms % 1000);
@@ -152,7 +152,7 @@ mod tests {
         };
         let lines = lines.map(|t| format!("{} --> {}\nHello\n\n", clock(t), clock(t + 1.)));
         let text = format!("WEBVTT\n\n{}", lines.collect::<String>());
-        let mut file = tempfile::Builder::new().suffix(".vtt").tempfile().unwrap();
+        let mut file = veylo_base::temp::file(".vtt").unwrap();
         std::io::Write::write_all(&mut file, text.as_bytes()).unwrap();
         file
     }
@@ -204,7 +204,7 @@ mod tests {
         assert!(validated_path("").is_none());
         assert!(validated_path("https://subs.example.invalid/a.srt").is_none());
         assert!(validated_path("file:///etc/hostname").is_none());
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         assert!(validated_path(&dir.path().to_string_lossy()).is_none());
         assert!(validated_path(&dir.path().join("missing.vtt").to_string_lossy()).is_none());
     }

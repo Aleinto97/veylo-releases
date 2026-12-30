@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use veylo_base::channel::{self, Receiver, Sender};
 
 use super::Reserve;
 use crate::io::CancelToken;
@@ -195,7 +195,7 @@ impl ReadAhead {
         cancel: CancelToken,
         most: Most,
     ) -> Box<dyn Demuxer> {
-        let (arrived, arrivals) = crossbeam_channel::bounded(1);
+        let (arrived, arrivals) = channel::bounded(1);
         Box::new(Self {
             info: source.info().clone(),
             begins: source.begins_at(),

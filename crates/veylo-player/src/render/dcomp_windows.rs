@@ -21,6 +21,7 @@
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
+use veylo_base::log;
 
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Foundation::HWND;
@@ -29,9 +30,6 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetClassLongPtrW, GCLP_HBRBACKGROUND};
 
 /// `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`: the window already has a
@@ -55,22 +53,10 @@ fn entry() -> Option<&'static Entry> {
             // SAFETY: a Microsoft system DLL from System32 only, kept loaded
             // for the process lifetime; the prototypes are the documented ones.
             unsafe {
-                let lib = LoadLibraryExW(
-                    windows::core::w!("dcomp.dll"),
-                    None,
-                    LOAD_LIBRARY_SEARCH_SYSTEM32,
-                )
-                .ok()?;
-                let get = |name: &[u8]| {
-                    GetProcAddress(lib, windows::core::PCSTR(name.as_ptr())).map(|f| {
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateDeviceFn>(
-                            f,
-                        )
-                    })
-                };
+                let lib = veylo_base::library::Library::open("dcomp.dll").ok()?;
                 let e = Entry {
-                    create2: get(b"DCompositionCreateDevice2\0"),
-                    create: get(b"DCompositionCreateDevice\0"),
+                    create2: lib.get("DCompositionCreateDevice2").ok(),
+                    create: lib.get("DCompositionCreateDevice").ok(),
                 };
                 (e.create2.is_some() || e.create.is_some()).then_some(e)
             }

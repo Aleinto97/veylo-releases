@@ -912,7 +912,7 @@ mod tests {
             .collect()
     }
 
-    fn came(row: usize, file: &tempfile::NamedTempFile) -> Option<Fetched> {
+    fn came(row: usize, file: &veylo_base::temp::Named) -> Option<Fetched> {
         Some(Fetched {
             row,
             file: file.path().to_path_buf().into(),
@@ -920,8 +920,8 @@ mod tests {
         })
     }
 
-    fn local_file() -> tempfile::NamedTempFile {
-        let mut file = tempfile::Builder::new().suffix(".vtt").tempfile().unwrap();
+    fn local_file() -> veylo_base::temp::Named {
+        let mut file = veylo_base::temp::file(".vtt").unwrap();
         std::io::Write::write_all(&mut file, b"WEBVTT\n\n").unwrap();
         file
     }

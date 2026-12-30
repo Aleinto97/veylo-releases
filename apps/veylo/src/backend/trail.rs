@@ -6,13 +6,13 @@
 //! The pictures are JPEG files in a folder of the store, named by a hash of their title; one text
 //! beside them says what they are. The titles seen longest ago go first.
 use super::{store::write_private_file, try_data_dir, write_soon, Media};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Mutex, MutexGuard, OnceLock},
 };
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const FOLDER: &str = "trail";
 const FILE: &str = "trail.json";
@@ -77,7 +77,7 @@ struct Trails {
 
 /// A title's name here: whichever add-on it came from.
 fn name(m: &Media) -> String {
-    let hash = Sha256::digest(format!("{}|{}", m.kind, m.id).as_bytes());
+    let hash = crate::secrets::sha256(format!("{}|{}", m.kind, m.id).as_bytes());
     hash.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 fn file_name(name: &str, file: u32) -> String {
@@ -88,7 +88,7 @@ impl Trails {
     /// (Blocking, but for a few files at most.)
     fn load(dir: PathBuf) -> Self {
         let text = std::fs::read_to_string(dir.join(FILE)).unwrap_or_default();
-        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let v: Value = json::from_str(&text).unwrap_or_default();
         let mut all = HashMap::new();
         if v["version"].as_u64() == Some(VERSION) {
             for (name, t) in v["titles"].as_object().into_iter().flatten() {
@@ -113,7 +113,7 @@ impl Trails {
         }
     }
     fn save(&self) {
-        let titles: serde_json::Map<String, Value> =
+        let titles: json::Map<String, Value> =
             (self.all.iter().map(|(name, t)| (name.clone(), written(t)))).collect();
         let text = json!({"version": VERSION, "titles": titles}).to_string();
         write_soon(self.dir.join(FILE), text);
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_film_leaves_its_last_moments_behind() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let mut t = trails(store.path());
         for minute in (2..=20).step_by(2) {
             // Somebody is there: each time a key was pressed.
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_stretch_nobody_touched_anything_in_stays_whole_in_fewer_pictures() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let mut t = trails(store.path());
         for minute in [2, 4, 6] {
             t.print("s", place("e1", minute, 0), 0.);
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn the_titles_seen_longest_ago_go_first() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let mut t = trails(store.path());
         for i in 0..TITLES as i64 + 3 {
             let name = format!("t{i}");
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_broken_or_strange_file_leaves_nothing() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let dir = store.path().join(FOLDER);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(FILE), "{ not json").unwrap();

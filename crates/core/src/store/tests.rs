@@ -522,7 +522,7 @@ fn a_store_without_room_shows_what_it_had_and_takes_nothing() {
     let refused = change.commit().unwrap_err();
     assert!(refused.to_string().contains("no room"), "{refused}");
     assert_eq!(told(&store), was);
-    let full = anyhow::Error::from(std::io::Error::from(ErrorKind::StorageFull));
+    let full = veylo_base::error::Error::from(std::io::Error::from(ErrorKind::StorageFull));
     assert!(is_no_room(&full) && !is_no_room(&refused));
 }
 

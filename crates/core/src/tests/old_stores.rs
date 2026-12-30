@@ -4,8 +4,9 @@ use super::Data;
 use crate::store::Store;
 use crate::takeover::{take_over, Wanted};
 use crate::Core;
-use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 
@@ -27,6 +28,15 @@ fn files(folder: &Path) -> Vec<(String, Vec<u8>)> {
 fn put(folder: &Path, data: &Data) {
     for (name, all) in files(folder) {
         std::fs::write(data.0.join(name), all).unwrap();
+    }
+}
+/// The same a minute later. (Windows' clock stands still for a sixtieth of a second: the test would be over.)
+fn put_later(folder: &Path, data: &Data) {
+    put(folder, data);
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    for (name, _) in files(folder) {
+        let file = std::fs::File::options().write(true).open(data.0.join(name));
+        file.unwrap().set_modified(later).unwrap();
     }
 }
 async fn ask(core: &Core, request: Value) -> Value {
@@ -53,7 +63,7 @@ async fn an_old_store_is_taken_over_as_it_was() {
             continue;
         };
         seen += 1;
-        let said: Value = serde_json::from_slice(&said).unwrap();
+        let said: Value = json::from_slice(&said).unwrap();
         let data = Data::new();
         put(&folder, &data);
         for round in 0..2 {
@@ -142,7 +152,7 @@ async fn what_an_older_version_did_meanwhile_comes_over() {
         })
         .unwrap();
     }
-    put(&stores().join("went-on/after"), &data);
+    put_later(&stores().join("went-on/after"), &data);
     for _ in 0..2 {
         let core = data.core();
         let library = about(&core, "library").await;
@@ -182,8 +192,7 @@ async fn a_copy_of_the_data_brings_nothing_back() {
     put(&stores().join("went-on/before"), &data);
     let goes = "http://127.0.0.1:47811/goes/manifest.json";
     ask(&data.core(), json!({"op":"remove_addon","url":goes})).await;
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    put(&stores().join("went-on/before"), &data);
+    put_later(&stores().join("went-on/before"), &data);
     let addons = ask(&data.core(), json!({"op":"addons"})).await;
     assert_eq!(addons["addons"].as_array().unwrap().len(), 3);
 }
@@ -218,8 +227,7 @@ async fn what_damage_took_is_looked_for_in_the_old_file() {
 #[tokio::test]
 async fn what_can_be_read_of_a_damaged_old_store_is_taken_over() {
     let folder = stores().join("0.26.0");
-    let said: Value =
-        serde_json::from_slice(&std::fs::read(folder.join("said.json")).unwrap()).unwrap();
+    let said: Value = json::from_slice(&std::fs::read(folder.join("said.json")).unwrap()).unwrap();
     let said = said["library"]["items"].as_array().unwrap();
     let whole = std::fs::read(folder.join("core.sqlite3")).unwrap();
     let (mut some, mut all) = (0, 0);

@@ -17,6 +17,7 @@
 
 use std::fmt;
 use std::sync::OnceLock;
+use veylo_base::log;
 
 use crate::{AudioFrame, Result};
 

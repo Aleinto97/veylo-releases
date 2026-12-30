@@ -221,7 +221,7 @@ pub(super) fn open(bytes: Vec<u8>) -> Option<Answer> {
     if packed::is_overgrown(&text) {
         return None;
     }
-    let said: Value = serde_json::from_slice(&text).ok()?;
+    let said: Value = veylo_base::json::from_slice(&text).ok()?;
     (said.is_object() || said.is_array()).then(|| Arc::new(said))
 }
 async fn ask(url: String, rule: Rule, way: Ask, says: Says) -> Option<Answer> {

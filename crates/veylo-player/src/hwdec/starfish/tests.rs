@@ -475,7 +475,7 @@ mod whole {
     /// The player as the app has it.
     struct Playing {
         handle: PlayerHandle,
-        frames: crossbeam_channel::Receiver<crate::engine::EngineFrame>,
+        frames: veylo_base::channel::Receiver<crate::engine::EngineFrame>,
         line: Arc<Line>,
         revive: Revive,
         /// Where the stream was asked for again.

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use veylo_base::log;
 
 use super::super::bands::{Frame, Shelf};
 use super::super::threads::{Board, Room, Work};

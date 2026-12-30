@@ -39,6 +39,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::ffi::CStr;
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use crate::bitstream::{self, av1, h264, hevc, vp9, ColorSignal, PictureColor, StreamLight};
 use crate::{ColorRange, ColorSpace, PixelFormat, TransferFunction, VideoTrackInfo};

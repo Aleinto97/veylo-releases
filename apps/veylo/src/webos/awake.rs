@@ -7,11 +7,12 @@
 //! until it asks again a few minutes later. An answer counts only on the connection that
 //! registered, so both go through LG's helper library, which keeps one for the app.
 
-use serde_json::{json, Value};
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
+use veylo_base::json;
+use veylo_base::json::Value;
 
 use super::log_line;
 use super::luna::{client, on_answered, send, words_of};

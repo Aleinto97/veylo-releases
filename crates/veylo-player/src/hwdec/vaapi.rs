@@ -1,5 +1,5 @@
 //! VA-API (libva, DRM render node) H.264 decoding. libva is opened at run
-//! time with `libloading`; the bitstream is parsed in Rust
+//! time; the bitstream is parsed in Rust
 //! ([`crate::bitstream`]) and handed to the driver as VA picture, IQ matrix,
 //! slice parameter and slice data buffers. Decoded NV12 surfaces are read
 //! back into [`VideoFrame`]s in presentation order.
@@ -13,6 +13,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use super::ffi::{self, *};
 use super::readback::{Picture, Reader};

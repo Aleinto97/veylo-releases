@@ -1,11 +1,11 @@
 //! The file of the store: pieces one after the other, each of them whole or not there.
 
-use anyhow::{bail, ensure, Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
+use veylo_base::error::{bail, ensure, Context, Result};
 
 use super::tables::{apply, Tables, Text, Texts, NOT_YET};
 use super::words::{check, Words};

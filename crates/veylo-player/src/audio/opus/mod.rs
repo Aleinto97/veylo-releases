@@ -67,6 +67,7 @@ mod stream;
 
 use crate::{AudioFrame, PlayerError, Result};
 use stream::{StreamDecoder, MAX_PACKET_SAMPLES};
+use veylo_base::log;
 
 /// Opus decodes at this rate (every rate it supports divides it).
 pub const OPUS_RATE: u32 = 48_000;

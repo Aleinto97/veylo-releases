@@ -3,8 +3,8 @@
 //! signs, `install.sh` and `install.ps1` check the same signature with `ssh-keygen -Y verify`).
 //!
 //! The signature is OpenSSH's (PROTOCOL.sshsig): Ed25519 over the text's digest, for one purpose.
-use anyhow::{ensure, Context, Result};
-use base64::Engine;
+use veylo_base::base64;
+use veylo_base::error::{ensure, Context, Result};
 
 /// The key's public half, as an `authorized_keys` line has it.
 pub const KEY: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIOJlPi/M2mqe0EfwHYT4I0ZxtJwAeRWs6uQSMTAb3HRZ";
@@ -33,12 +33,10 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Whether `signature` (an armoured one) is `key`'s over `text`.
 pub fn check(text: &[u8], signature: &str, key: &str) -> Result<()> {
-    use sha2::{Digest, Sha512};
-    let decode = |text: &str| base64::engine::general_purpose::STANDARD.decode(text);
     let lines = signature.lines().map(str::trim);
     let body: String = lines.filter(|l| !l.starts_with("-----")).collect();
-    let blob = decode(&body).context("not a signature")?;
-    let key = decode(key).context("not a key")?;
+    let blob = base64::decode(&body).context("not a signature")?;
+    let key = base64::decode(key).context("not a key")?;
     let read = || {
         let mut fields = Fields(&blob);
         let (magic, version) = (fields.take(MAGIC.len())?, fields.take(4)?);
@@ -53,7 +51,7 @@ pub fn check(text: &[u8], signature: &str, key: &str) -> Result<()> {
     ensure!(purpose == PURPOSE.as_bytes(), "signed for something else");
     ensure!(digest == b"sha512", "signed over another digest");
     let mut signed = MAGIC.to_vec();
-    for part in [purpose, b"", digest, &Sha512::digest(text)] {
+    for part in [purpose, b"", digest, &crate::secrets::sha512(text)] {
         field(&mut signed, part);
     }
     let mut key = Fields(&key);

@@ -22,14 +22,14 @@
 //! it, so the same account signing in again finds its data; another account never uses it (the
 //! old one is parked under its own name), and only deleting the account deletes its key.
 use super::*;
-use base64::Engine;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{AcqRel, Acquire},
 };
+use veylo_base::base64;
+use veylo_http::json::{read, tell};
 
 // ---------------------------------------------------------------- configuration
 
@@ -109,10 +109,7 @@ const STATE_FILE: &str = "sync-state.json";
 
 /// Encode a 32-byte E2EE sync key as a human-copyable recovery code (`VEYLO-...`).
 pub fn format_recovery_code(key: &[u8; 32]) -> String {
-    format!(
-        "VEYLO-{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
-    )
+    format!("VEYLO-{}", base64::encode_for_links(key))
 }
 
 /// Parse a `VEYLO-...` (or raw base64url) 256-bit recovery key.
@@ -122,12 +119,11 @@ pub fn parse_recovery_code(raw: &str) -> Result<[u8; 32]> {
         .strip_prefix("VEYLO-")
         .or_else(|| clean.strip_prefix("veylo-"))
         .unwrap_or(&clean);
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(body)
-        .map_err(|_| anyhow!(tr!("That doesn't look like a valid Veylo recovery key.")))?;
+    let bytes = base64::decode_for_links(body)
+        .context(tr!("That doesn't look like a valid Veylo recovery key."))?;
     let key: [u8; 32] = bytes
         .try_into()
-        .map_err(|_| anyhow!(tr!("That recovery key is the wrong length.")))?;
+        .map_err(|_| error!(tr!("That recovery key is the wrong length.")))?;
     Ok(key)
 }
 
@@ -146,7 +142,7 @@ fn read_key_file(path: &Path) -> KeyFile {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return KeyFile::Missing,
         Err(e) => return KeyFile::Unreadable(format!("{:?}", e.kind())),
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    let Ok(v) = veylo_base::json::from_str::<Value>(&text) else {
         return KeyFile::Unreadable("not valid JSON".into());
     };
     match v["key"].as_str().and_then(|k| parse_recovery_code(k).ok()) {
@@ -164,13 +160,13 @@ fn read_key_file(path: &Path) -> KeyFile {
 /// The key and the account it belongs to (files from before accounts were recorded have none:
 /// they belong to whoever was signed in, see `ensure_sync_key_in`).
 fn write_key_file(path: &Path, key: &[u8; 32], uid: &str) -> Result<()> {
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+    let encoded = base64::encode_for_links(key);
     let data = json!({"v": 3, "key": encoded, "uid": uid}).to_string();
     write_private_file(path, data.as_bytes()).context(tr!("Couldn't save the encryption key"))
 }
 
 pub(super) fn uid_tag(uid: &str) -> String {
-    crate::hex(&Sha256::digest(
+    crate::hex(&crate::secrets::sha256(
         format!("veylo-sync-key-owner\0{uid}").as_bytes(),
     ))[..16]
         .to_owned()
@@ -191,7 +187,7 @@ fn previous_key_path(dir: &Path) -> PathBuf {
 fn ensure_sync_key_in(dir: &Path, uid: &str) -> Result<[u8; 32]> {
     let active = dir.join(SYNC_KEY_FILE);
     match read_key_file(&active) {
-        KeyFile::Unreadable(why) => anyhow::bail!(tr!(
+        KeyFile::Unreadable(why) => veylo_base::bail!(tr!(
             "Couldn't read this device's encryption key ({why}). It was left untouched."
         )),
         KeyFile::Found { key, uid: owner } => {
@@ -214,13 +210,14 @@ fn ensure_sync_key_in(dir: &Path, uid: &str) -> Result<[u8; 32]> {
             let _ = std::fs::remove_file(&parked);
             return Ok(key);
         }
-        KeyFile::Unreadable(why) => anyhow::bail!(tr!(
+        KeyFile::Unreadable(why) => veylo_base::bail!(tr!(
             "Couldn't read this account's saved encryption key ({why}). It was left untouched."
         )),
         KeyFile::Missing => {}
     }
     let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|_| anyhow!(tr!("Couldn't generate an encryption key")))?;
+    crate::secrets::fill(&mut key)
+        .map_err(|_| error!(tr!("Couldn't generate an encryption key")))?;
     write_key_file(&active, &key, uid)?;
     Ok(key)
 }
@@ -279,7 +276,7 @@ fn ensure_sync_key(uid: &str) -> Result<[u8; 32]> {
 
 /// Tells one key from another without telling anything of it.
 fn key_tag(key: &[u8; 32]) -> String {
-    let mut told = Sha256::new();
+    let mut told = crate::secrets::Sum::new();
     told.update(b"veylo-sync-key-tag\0");
     told.update(key);
     crate::hex(&told.finalize())[..16].to_owned()
@@ -297,7 +294,8 @@ fn key_to_go_on_with(
         return Ok(old);
     }
     let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|_| anyhow!(tr!("Couldn't generate an encryption key")))?;
+    crate::secrets::fill(&mut key)
+        .map_err(|_| error!(tr!("Couldn't generate an encryption key")))?;
     replace_sync_key_in(dir, &key, uid)?;
     Ok(key)
 }
@@ -333,7 +331,7 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     if let Some(doc) = get_doc(&token, format!("{base}/users/{uid}/config/keys")).await? {
         if matches!(open_keys_payload(&key, &doc["fields"]), KeysOpen::WrongKey) {
-            anyhow::bail!(tr!(
+            veylo_base::bail!(tr!(
                 "That Recovery Key doesn't match this account's encrypted data."
             ));
         }
@@ -343,11 +341,11 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
         .iter()
         .any(|(_, fields)| open_item_fields(fields, &key) == ItemOpen::WrongKey)
     {
-        anyhow::bail!(tr!(
+        veylo_base::bail!(tr!(
             "That Recovery Key doesn't match this account's encrypted data."
         ));
     }
-    anyhow::ensure!(
+    veylo_base::ensure!(
         SESSION_GEN.load(Acquire) == gen,
         tr!("You were signed out.")
     );
@@ -365,7 +363,7 @@ pub async fn set_sync_recovery_code(code: &str) -> Result<(usize, usize)> {
     st.keys_addons = None;
     st.keys_prefs = None;
     st.key_verified = false;
-    anyhow::ensure!(
+    veylo_base::ensure!(
         save_state_checked(&state_path(), gen, &st),
         tr!("You were signed out.")
     );
@@ -376,7 +374,7 @@ fn load_session() {
     LOADED.get_or_init(|| {
         let v: Value = std::fs::read_to_string(session_path())
             .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(|t| veylo_base::json::from_str(&t).ok())
             .unwrap_or_default();
         let refresh = s(&v, "refresh");
         if !refresh.is_empty() && config().is_some() {
@@ -565,12 +563,12 @@ impl std::fmt::Display for Unreached {
     }
 }
 impl std::error::Error for Unreached {}
-fn unreached(e: &reqwest::Error) -> anyhow::Error {
-    anyhow::Error::new(Unreached {
+fn unreached(e: &reqwest::Error) -> veylo_base::error::Error {
+    veylo_base::error::Error::new(Unreached {
         slow: e.is_timeout(),
     })
 }
-fn was_slow(e: &anyhow::Error) -> bool {
+fn was_slow(e: &veylo_base::error::Error) -> bool {
     e.downcast_ref::<Unreached>().is_some_and(|u| u.slow)
 }
 
@@ -578,7 +576,7 @@ fn was_slow(e: &anyhow::Error) -> bool {
 /// its changes by that, or they would lose to older ones made elsewhere (or win over newer).
 fn note_clock(headers: &reqwest::header::HeaderMap) {
     let date = headers.get(reqwest::header::DATE);
-    let date = date.and_then(|d| httpdate::parse_http_date(d.to_str().ok()?).ok());
+    let date = date.and_then(|d| veylo_base::dates::read_from_http(d.to_str().ok()?));
     let secs = date.and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok());
     if let Some(secs) = secs {
         Core::set_server_time(secs.as_secs() as i64);
@@ -603,16 +601,20 @@ async fn post_within(
     limit: Duration,
 ) -> Result<(u16, Value)> {
     on_runtime(async move {
-        let mut req = backend().http.post(url).json(&body).timeout(limit);
+        let mut req = tell(backend().http.post(url), &body).timeout(limit);
         if let Some(t) = token {
             req = req.bearer_auth(t);
         }
         let response = req.send().await.map_err(|e| unreached(&e))?;
         note_clock(response.headers());
         let status = response.status();
-        match response.json().await {
+        match read(response).await {
             Ok(v) => Ok((status.as_u16(), v)),
-            Err(e) if status.is_success() => Err(unreached(&e)),
+            Err(e) if status.is_success() => {
+                let slow = e.downcast_ref::<reqwest::Error>();
+                let slow = slow.is_some_and(reqwest::Error::is_timeout);
+                Err(veylo_base::error::Error::new(Unreached { slow }))
+            }
             Err(_) => Ok((status.as_u16(), Value::Null)),
         }
     })
@@ -623,7 +625,7 @@ fn answer(status: u16, v: Value) -> Result<Value> {
     if (200..300).contains(&status) {
         Ok(v)
     } else {
-        Err(anyhow!(
+        Err(error!(
             "{}",
             v["error"]["message"]
                 .as_str()
@@ -689,13 +691,13 @@ async fn identity(method: &str, body: Value) -> Result<Value> {
         None,
     )
     .await
-    .map_err(|e| anyhow!(auth_error(&e.to_string())))
+    .map_err(|e| error!(auth_error(&e.to_string())))
 }
 
 /// A session from an Authentication answer (sign-up, sign-in or Google).
 fn session_from(v: &Value, provider: &str) -> Result<Session> {
     let refresh = s(v, "refreshToken");
-    anyhow::ensure!(!refresh.is_empty(), auth_error(""));
+    veylo_base::ensure!(!refresh.is_empty(), auth_error(""));
     Ok(Session {
         account: Account {
             uid: s(v, "localId"),
@@ -762,8 +764,8 @@ pub async fn sign_in_google_token(id_token: String) -> Result<Account> {
 
 fn random_text(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
-    let _ = getrandom::fill(&mut b);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    let _ = crate::secrets::fill(&mut b);
+    base64::encode_for_links(b)
 }
 
 /// A fresh ID token for the session (refreshed when it is about to expire).
@@ -803,13 +805,13 @@ async fn id_token() -> Result<(String, String)> {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|_| anyhow!(tr!("Could not reach the account service")))?;
+            .map_err(|_| error!(tr!("Could not reach the account service")))?;
         let ok = response.status().is_success();
-        let v: Value = response.json().await.unwrap_or_default();
+        let v = read(response).await.unwrap_or_default();
         if ok {
             Ok(v)
         } else {
-            Err(anyhow!("{}", v["error"]["message"].as_str().unwrap_or("")))
+            Err(error!("{}", v["error"]["message"].as_str().unwrap_or("")))
         }
     })
     .await?;
@@ -841,7 +843,7 @@ async fn id_token() -> Result<(String, String)> {
                     forget_session_locked();
                 }
             }
-            anyhow::bail!(auth_error(&code));
+            veylo_base::bail!(auth_error(&code));
         }
     };
     let mut next = current.clone();
@@ -878,7 +880,7 @@ async fn id_token() -> Result<(String, String)> {
         }
         still_same
     };
-    anyhow::ensure!(updated, "Not signed in");
+    veylo_base::ensure!(updated, "Not signed in");
     Ok(out)
 }
 
@@ -912,10 +914,8 @@ pub fn sign_out() {
 /// What an ID token says: when its sign-in was made (`auth_time`), when it was issued and ends.
 fn claims(id_token: &str) -> Option<Value> {
     let part = id_token.split('.').nth(1)?.trim_end_matches('=');
-    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(part)
-        .ok()?;
-    serde_json::from_slice(&claims).ok()
+    let claims = base64::decode_for_links(part)?;
+    veylo_base::json::from_slice(&claims).ok()
 }
 /// When the sign-in behind an ID token was made, by the service's clock.
 pub(super) fn signed_in_at(id_token: &str) -> Option<i64> {
@@ -977,7 +977,7 @@ pub async fn end_other_sessions() -> Result<Others> {
     let mut st = state_for(&uid);
     st.send_all_again();
     st.renewing = Some(key_tag(&ensure_sync_key(&uid)?));
-    anyhow::ensure!(
+    veylo_base::ensure!(
         save_state_checked(&state_path(), gen, &st),
         tr!("You were signed out.")
     );
@@ -1035,7 +1035,7 @@ pub async fn delete_account() -> Result<()> {
     let gen = SESSION_GEN.load(Acquire);
     let (token, uid) = id_token().await?;
     // Asked before anything is deleted: refused at the end, the account would stay, emptied.
-    anyhow::ensure!(
+    veylo_base::ensure!(
         sign_in_age(&token, token_expires(), now_secs())
             .is_none_or(|age| age <= DELETE_WITHIN_SECS),
         tr!("For security, sign out and sign in again, then delete the account within a few minutes. Nothing was deleted.")
@@ -1044,7 +1044,7 @@ pub async fn delete_account() -> Result<()> {
     // device's library back in the account: it is still there, and other devices count on it.
     let mut st = state_for(&uid);
     st.send_all_again();
-    anyhow::ensure!(
+    veylo_base::ensure!(
         save_state_checked(&state_path(), gen, &st),
         tr!("You were signed out.")
     );
@@ -1146,7 +1146,7 @@ fn next_batch<'a>(left: impl Iterator<Item = &'a Value>, most: usize) -> usize {
     let room = COMMIT_MAX_BYTES * most / COMMIT_MAX_WRITES;
     let (mut count, mut bytes) = (0, 0);
     for w in left.take(most) {
-        bytes += w.to_string().len();
+        bytes += veylo_base::json::long(w);
         if count > 0 && bytes > room {
             break;
         }
@@ -1297,7 +1297,7 @@ fn sealed_write(base: &str, uid: &str, id: &str, sealed: String) -> Value {
 #[cfg(test)]
 fn item_write(base: &str, uid: &str, id: &str, data: &Value, sync_key: &[u8; 32]) -> Result<Value> {
     let sealed = seal(sync_key, data.to_string().as_bytes())?;
-    anyhow::ensure!(
+    veylo_base::ensure!(
         sealed.len() <= MAX_SEALED_BYTES,
         "A synced row is too large"
     );
@@ -1349,7 +1349,8 @@ fn open_item_fields(fields: &Value, sync_key: &[u8; 32]) -> ItemOpen {
     let Some(sealed) = sealed.filter(|_| version_of(fields).unwrap_or(3) >= 3) else {
         return ItemOpen::Empty;
     };
-    match open_sealed(sync_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+    match open_sealed(sync_key, sealed).and_then(|b| veylo_base::json::from_slice::<Value>(&b).ok())
+    {
         Some(v) => ItemOpen::Ok(v),
         None => ItemOpen::WrongKey,
     }
@@ -1566,7 +1567,7 @@ fn state_json(st: &State, forgotten: &[Value]) -> Value {
     // Only the newest exchanged rows are worth remembering.
     let mut seen: Vec<(&String, &i64)> = st.seen.iter().collect();
     seen.sort_by_key(|(_, t)| std::cmp::Reverse(**t));
-    let seen: serde_json::Map<String, Value> = seen
+    let seen: veylo_base::json::Map<String, Value> = seen
         .into_iter()
         .take(5000)
         .map(|(k, t)| (k.clone(), json!(t)))
@@ -1648,7 +1649,7 @@ fn save_state_checked(path: &Path, gen: u64, st: &State) -> bool {
 
 /// Err if the session changed since `gen`.
 fn still_signed_in(gen: u64) -> Result<()> {
-    anyhow::ensure!(
+    veylo_base::ensure!(
         SESSION_GEN.load(Acquire) == gen,
         tr!("You were signed out.")
     );
@@ -1657,7 +1658,7 @@ fn still_signed_in(gen: u64) -> Result<()> {
 
 /// The fields of a title's metadata worth syncing (the rest comes back from its add-on).
 fn slim_meta(meta: &Value) -> Value {
-    let mut out = serde_json::Map::new();
+    let mut out = veylo_base::json::Map::new();
     for k in [
         "name",
         "poster",
@@ -1761,7 +1762,7 @@ pub async fn sync_now() -> Result<(usize, usize)> {
     let done = sync_now_locked().await;
     if let Err(e) = &done {
         if e.downcast_ref::<Unreached>().is_none() && was_ended().await {
-            anyhow::bail!(auth_error("TOKEN_EXPIRED"));
+            veylo_base::bail!(auth_error("TOKEN_EXPIRED"));
         }
     }
     done
@@ -1982,7 +1983,7 @@ struct Pass {
 impl Pass {
     /// Keep the progress, unless the session ended meanwhile.
     fn save(&self, st: &State) -> Result<()> {
-        anyhow::ensure!(
+        veylo_base::ensure!(
             save_state_checked(&state_path(), self.gen, st),
             tr!("You were signed out.")
         );
@@ -1998,7 +1999,7 @@ impl Pass {
         };
         if open_keys_payload(&self.sync_key, &doc["fields"]) == KeysOpen::WrongKey {
             SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-            anyhow::bail!(wrong_key_words());
+            veylo_base::bail!(wrong_key_words());
         }
         Ok(())
     }
@@ -2032,7 +2033,7 @@ impl Pass {
             let page = open_page(&docs, &self.sync_key, horizon, st);
             if page.wrong_key {
                 SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-                anyhow::bail!(wrong_key_words());
+                veylo_base::bail!(wrong_key_words());
             }
             still_signed_in(self.gen)?;
             if !page.media.is_empty() || !page.playback.is_empty() {
@@ -2205,7 +2206,7 @@ fn wrong_key_words() -> &'static str {
 }
 
 async fn sync_now_locked() -> Result<(usize, usize)> {
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !library_question(),
         tr!("First say what becomes of the library on this device.")
     );
@@ -2458,15 +2459,15 @@ async fn get_raw(token: String, path: String) -> Result<(reqwest::StatusCode, Op
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| anyhow!(tr!("Could not reach the sync service")))?;
+            .map_err(|_| error!(tr!("Could not reach the sync service")))?;
         let status = r.status();
         if !status.is_success() {
             return Ok((status, None));
         }
-        r.json::<Value>()
+        read(r)
             .await
             .map(|v| (status, Some(v)))
-            .map_err(|_| anyhow!(tr!("Sync service returned an unreadable response")))
+            .map_err(|_| error!(tr!("Sync service returned an unreadable response")))
     })
     .await?
 }
@@ -2483,12 +2484,12 @@ async fn get_doc(token: &str, path: String) -> Result<Option<Value>> {
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    anyhow::ensure!(status.is_success(), "Firestore answered {status}");
+    veylo_base::ensure!(status.is_success(), "Firestore answered {status}");
     Ok(doc)
 }
 
 fn keys_digest(payload: &Value) -> String {
-    crate::hex(&Sha256::digest(payload.to_string().as_bytes()))
+    crate::hex(&crate::secrets::sha256(payload.to_string().as_bytes()))
 }
 
 fn has_any_sync_config(payload: &Value) -> bool {
@@ -2592,7 +2593,7 @@ fn merge_keys(
         said(&remote[language]).as_ref(),
         last.and_then(|l| l.get(language)),
     );
-    let mut prefs = serde_json::Map::new();
+    let mut prefs = veylo_base::json::Map::new();
     let names = [&local["prefs"], &remote["prefs"]];
     for name in names
         .iter()
@@ -2645,7 +2646,7 @@ fn open_keys_payload(sync_key: &[u8; 32], fields: &Value) -> KeysOpen {
         return KeysOpen::Empty;
     };
     let opened =
-        open_sealed(sync_key, sealed).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        open_sealed(sync_key, sealed).and_then(|b| veylo_base::json::from_slice::<Value>(&b).ok());
     let Some(mut payload) = opened else {
         return KeysOpen::WrongKey;
     };
@@ -2759,7 +2760,7 @@ async fn push_keys(
 ) -> Result<i64> {
     try_push_keys(token, doc_path, sync_key, snapshot, remote_updated, false)
         .await?
-        .ok_or_else(|| anyhow!("Unexpected precondition failure updating keys"))
+        .ok_or_else(|| error!("Unexpected precondition failure updating keys"))
 }
 
 /// The account's add-ons still to be installed here: those that just failed, and earlier ones
@@ -2844,7 +2845,7 @@ async fn sync_keys(pass: &Pass, st: &mut State) -> Result<()> {
             Some(KeysOpen::V3(v)) => Some(v),
             Some(KeysOpen::WrongKey) => {
                 SYNC_KEY_NEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
-                anyhow::bail!(tr!("Your synced settings are encrypted with another device's Recovery Key. Enter it under Settings › Account."));
+                veylo_base::bail!(tr!("Your synced settings are encrypted with another device's Recovery Key. Enter it under Settings › Account."));
             }
             Some(KeysOpen::Empty) | None => None,
         };
@@ -2904,7 +2905,7 @@ async fn sync_keys(pass: &Pass, st: &mut State) -> Result<()> {
                     create_only,
                 );
                 let Some(updated) = pushed.await? else {
-                    anyhow::ensure!(
+                    veylo_base::ensure!(
                         attempt == 0,
                         tr!("Settings changed on another device while syncing; retrying.")
                     );
@@ -3043,7 +3044,7 @@ pub struct PendingLink {
 }
 
 fn link_sas(link: &str, key: &[u8]) -> String {
-    let mut h = Sha256::new();
+    let mut h = crate::secrets::Sum::new();
     h.update(b"veylo-link-sas-v1\0");
     h.update(link.as_bytes());
     h.update(b"\0");
@@ -3063,22 +3064,22 @@ fn is_check_code(text: &str) -> bool {
 
 fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
     let trimmed = code.trim();
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !is_check_code(trimmed),
         tr!("Those six digits only confirm that both screens match. Scan the other device's QR code with your phone's camera and sign in there, or paste the link it opens here.")
     );
     let (link, key_b64): (String, String) =
         if let Some(rest) = trimmed.strip_prefix("veylo-link:1:") {
             let Some((link, key)) = rest.split_once(':') else {
-                anyhow::bail!(tr!("That isn't a Veylo sign-in code."))
+                veylo_base::bail!(tr!("That isn't a Veylo sign-in code."))
             };
             (link.to_owned(), key.to_owned())
         } else if trimmed.starts_with("https://") {
             let parsed = url::Url::parse(trimmed)
-                .map_err(|_| anyhow!(tr!("That isn't a Veylo sign-in code.")))?;
+                .map_err(|_| error!(tr!("That isn't a Veylo sign-in code.")))?;
             let host = parsed.host_str().unwrap_or_default();
             let host_ok = host.ends_with(".firebaseapp.com") || host.ends_with(".web.app");
-            anyhow::ensure!(
+            veylo_base::ensure!(
                 parsed.scheme() == "https" && host_ok && parsed.path() == "/sign-in.html",
                 tr!("That isn't a Veylo sign-in code.")
             );
@@ -3098,15 +3099,13 @@ fn parse_link_code(code: &str) -> Result<(String, Vec<u8>)> {
                 .context(tr!("That isn't a Veylo sign-in code."))?;
             (link, key)
         } else {
-            anyhow::bail!(tr!("That isn't a Veylo sign-in code."));
+            veylo_base::bail!(tr!("That isn't a Veylo sign-in code."));
         };
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !link.is_empty() && link.len() <= 64 && link.bytes().all(|b| b.is_ascii_alphanumeric()),
         tr!("That isn't a Veylo sign-in code.")
     );
-    let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(&key_b64)
-        .ok()
+    let key = base64::decode_for_links(&key_b64)
         .filter(|k| k.len() == 32)
         .context(tr!("That isn't a Veylo sign-in code."))?;
     Ok((link, key))
@@ -3130,7 +3129,7 @@ pub async fn offer_link() -> Result<LinkOffer> {
     let base = documents().context(tr!("Accounts aren't set up in this build"))?;
     let link = random_text(18).replace(['-', '_'], "x");
     let mut key = vec![0u8; 32];
-    getrandom::fill(&mut key).map_err(|_| anyhow!("No randomness"))?;
+    crate::secrets::fill(&mut key).map_err(|_| error!("No randomness"))?;
     let offer_written = post(
         format!("https://firestore.googleapis.com/v1/{base}:commit"),
         json!({"writes":[{
@@ -3143,12 +3142,9 @@ pub async fn offer_link() -> Result<LinkOffer> {
     if offer_written.is_err() {
         // The passing account was made for nothing: it goes again.
         let _ = identity("delete", json!({"idToken":token})).await;
-        anyhow::bail!(tr!("Couldn't create a sign-in code. Try again."));
+        veylo_base::bail!(tr!("Couldn't create a sign-in code. Try again."));
     }
-    let code = format!(
-        "veylo-link:1:{link}:{}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key)
-    );
+    let code = format!("veylo-link:1:{link}:{}", base64::encode_for_links(&key));
     Ok(LinkOffer {
         code,
         link,
@@ -3192,7 +3188,7 @@ impl std::fmt::Display for Transient {
 impl std::error::Error for Transient {}
 
 /// Whether `take_link` failed only for now (see `Transient`).
-pub fn is_transient(e: &anyhow::Error) -> bool {
+pub fn is_transient(e: &veylo_base::error::Error) -> bool {
     e.downcast_ref::<Transient>().is_some()
 }
 
@@ -3209,7 +3205,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
     );
     let doc: Value = on_runtime(async move {
         let blip = |what: &str| {
-            anyhow::Error::new(Transient(tr!(
+            veylo_base::error::Error::new(Transient(tr!(
                 "Couldn't check for the other device ({what}). Trying again…"
             )))
         };
@@ -3229,9 +3225,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
             return Err(blip(tr!("the service is busy")));
         }
         // Anything else that is not an answer (the request is gone, or not ours) reads as unanswered.
-        r.json::<Value>()
-            .await
-            .map_err(|_| blip(tr!("unreadable answer")))
+        read(r).await.map_err(|_| blip(tr!("unreadable answer")))
     })
     .await??;
     let Some(sealed) = doc["fields"]["sealed"]["stringValue"].as_str() else {
@@ -3240,7 +3234,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
     let opened = open_sealed(&offer.key, sealed).context(tr!(
         "The code didn't match. Show a new one and scan it again."
     ))?;
-    let v: Value = serde_json::from_slice(&opened)?;
+    let v: Value = veylo_base::json::from_slice(&opened)?;
     // The request goes, and so does the passing account the computer waited with.
     cancel_link(offer).await;
     let session = Session {
@@ -3253,7 +3247,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
         refresh: s(&v, "refresh"),
         ..Session::default()
     };
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !session.refresh.is_empty() && !session.account.uid.is_empty(),
         tr!("The code didn't match. Show a new one and scan it again.")
     );
@@ -3294,7 +3288,7 @@ pub async fn take_link(offer: &LinkOffer) -> Result<Option<Account>> {
 pub async fn answer_link(code: &str) -> Result<()> {
     let (link, key) = parse_link_code(code)?;
     // A device that cannot open the account's data holds the wrong key; handing it on would spread it.
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !sync_key_needed(),
         tr!("Enter this account's Recovery Key first: this device can't open its encrypted data yet.")
     );
@@ -3336,7 +3330,7 @@ pub async fn answer_link(code: &str) -> Result<()> {
         SHORT,
     )
     .await?;
-    answer(status, v).map_err(|_| anyhow!(link_refused(status)))?;
+    answer(status, v).map_err(|_| error!(link_refused(status)))?;
     Ok(())
 }
 /// The rules take no longer answer than this.
@@ -3355,23 +3349,21 @@ fn link_refused(status: u16) -> String {
 fn seal(key: &[u8], plain: &[u8]) -> Result<String> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
     let sealing =
-        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| anyhow!("bad key"))?);
+        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).map_err(|_| error!("bad key"))?);
     let mut nonce = [0u8; 12];
-    getrandom::fill(&mut nonce).map_err(|_| anyhow!("No randomness"))?;
+    crate::secrets::fill(&mut nonce).map_err(|_| error!("No randomness"))?;
     let mut data = plain.to_vec();
     sealing
         .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
-        .map_err(|_| anyhow!("seal"))?;
+        .map_err(|_| error!("seal"))?;
     let mut out = nonce.to_vec();
     out.extend(data);
-    Ok(base64::engine::general_purpose::STANDARD.encode(out))
+    Ok(base64::encode(out))
 }
 
 fn open_sealed(key: &[u8], sealed: &str) -> Option<Vec<u8>> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(sealed)
-        .ok()?;
+    let raw = base64::decode(sealed)?;
     let (nonce, data) = raw.split_at_checked(12)?;
     let opening = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).ok()?);
     let mut data = data.to_vec();
@@ -3563,7 +3555,7 @@ mod tests {
     }
     /// How versions before 0.26 named a row's document.
     fn named_the_old_way(row_key: &str) -> String {
-        crate::hex(&Sha256::digest(row_key.as_bytes()))[..40].to_owned()
+        crate::hex(&crate::secrets::sha256(row_key.as_bytes()))[..40].to_owned()
     }
 
     #[test]
@@ -3602,7 +3594,7 @@ mod tests {
             let said = parse_link_code(digits).unwrap_err().to_string();
             assert!(said.contains("only confirm"), "{said}");
         }
-        let key_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let key_b64 = base64::encode_for_links([7u8; 32]);
         let code = format!("veylo-link:1:abc123:{key_b64}");
         let url = format!("https://proj.firebaseapp.com/sign-in.html#link=abc123&key={key_b64}");
         assert_eq!(
@@ -3739,10 +3731,7 @@ mod tests {
     #[test]
     fn link_confirmation_code_is_deterministic_and_rejects_malformed() {
         let key = vec![7u8; 32];
-        let code = format!(
-            "veylo-link:1:abc123XYZ:{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key)
-        );
+        let code = format!("veylo-link:1:abc123XYZ:{}", base64::encode_for_links(&key));
         let pending = parse_pending_link(&code).unwrap();
         let offer = LinkOffer {
             code: code.clone(),
@@ -4246,10 +4235,10 @@ mod tests {
             [1, 2, 3, 4, 5, 6, 7, 20].map(backoff_secs),
             [30, 60, 120, 240, 480, 900, 900, 900]
         );
-        let hiccup = anyhow::Error::new(Transient(
+        let hiccup = veylo_base::error::Error::new(Transient(
             "Couldn't check for the phone (no connection). Trying again…".into(),
         ));
-        assert!(is_transient(&hiccup) && !is_transient(&anyhow!("The code didn't match.")));
+        assert!(is_transient(&hiccup) && !is_transient(&error!("The code didn't match.")));
         assert!(
             is_transient(&hiccup.context("while waiting")),
             "still found under context"
@@ -4614,10 +4603,7 @@ mod tests {
     fn deleting_an_account_asks_for_a_fresh_sign_in_first() {
         let token = |auth: i64, iat: i64| {
             let claims = json!({"auth_time": auth, "iat": iat, "exp": iat + 3600}).to_string();
-            format!(
-                "h.{}.s",
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
-            )
+            format!("h.{}.s", base64::encode_for_links(claims))
         };
         // This device's clock is a day ahead of the service's.
         let now = 1_000_000 + 86_400;
@@ -4641,7 +4627,7 @@ mod tests {
     /// An ID token whose sign-in was made at `at`.
     fn token_of(at: i64) -> String {
         let claims = json!({"auth_time": at, "iat": at, "exp": at + 3600}).to_string();
-        let b64 = |t: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t);
+        let b64 = |t: &str| base64::encode_for_links(t);
         format!("{}.{}.sig", b64("{}"), b64(&claims))
     }
 
@@ -4665,7 +4651,7 @@ mod tests {
     /// broke off goes on with the new one.
     #[test]
     fn the_account_gets_a_new_key_with_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let old = ensure_sync_key_in(dir.path(), "me").unwrap();
         assert_eq!(key_to_go_on_with(dir.path(), "me", old, None).unwrap(), old);
         let tag = key_tag(&old);

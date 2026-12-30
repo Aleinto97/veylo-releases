@@ -46,16 +46,10 @@ impl Text {
             } else if c == '&' {
                 folded.push_str(" and");
                 (from, joined) = (from + 1, false);
-            } else if !c.is_ascii() && (c.is_alphanumeric() || is_combining_mark(c)) {
-                let mut one = [0; 4];
+            } else if !c.is_ascii() && (c.is_alphanumeric() || letters::is_mark(c)) {
                 match crate::atlas::spelled(c) {
                     Some(plain) => folded.push_str(plain),
-                    None => {
-                        for l in c.to_lowercase() {
-                            let plain = l.encode_utf8(&mut one).nfd();
-                            folded.extend(plain.filter(|p| !is_combining_mark(*p)));
-                        }
-                    }
+                    None => folded.extend(c.to_lowercase().flat_map(letters::without_marks)),
                 }
                 if folded.len() == from {
                     continue;
@@ -862,7 +856,7 @@ fn bare_number(file: &str, thousands: bool) -> Option<i64> {
     );
     let name = without_video_ext(file);
     let most = if thousands { 1899 } else { 500 };
-    let mut numbers = (anime_ep_tag().captures_iter(name.trim_end()))
+    let mut numbers = (anime_ep_tag().find_all(name.trim_end()))
         .filter_map(|c| c[1].parse::<i64>().ok())
         .filter(|n| (1..=most).contains(n) && !is_no_episode(*n));
     numbers.next()

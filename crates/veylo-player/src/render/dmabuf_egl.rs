@@ -59,8 +59,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
-
-use libloading::Library;
+use veylo_base::{library::Library, log};
 
 use super::{
     color_range_mode, color_space_mode, dither_lsb, dynamic_source_peak, effective_transfer,
@@ -348,12 +347,6 @@ unsafe fn fn_from_ptr<F: Copy>(p: FnPtr) -> Option<F> {
     }
 }
 
-/// `dlsym` of `name` in `lib`, as `F`.
-unsafe fn lib_fn<F: Copy>(lib: &Library, name: &str) -> Option<F> {
-    let symbol = lib.get::<FnPtr>(name.as_bytes()).ok()?;
-    fn_from_ptr(*symbol)
-}
-
 type PfnGetProcAddress = unsafe extern "C" fn(*const c_char) -> FnPtr;
 type PfnGetPlatformDisplay =
     unsafe extern "C" fn(EglEnum, *mut c_void, *const EglAttrib) -> EglDisplay;
@@ -399,7 +392,6 @@ type PfnGetFramebufferAttachmentParameteriv =
 
 /// The EGL entry points this module uses.
 struct EglApi {
-    _lib: Library,
     get_proc_address: PfnGetProcAddress,
     get_error: unsafe extern "C" fn() -> EglInt,
     query_string: unsafe extern "C" fn(EglDisplay, EglInt) -> *const c_char,
@@ -438,11 +430,9 @@ struct EglApi {
 impl EglApi {
     fn load() -> std::result::Result<Self, String> {
         // SAFETY: libEGL is a plain C library with no unsound initialisers.
-        let lib = unsafe { Library::new("libEGL.so.1").or_else(|_| Library::new("libEGL.so")) }
-            .map_err(|e| format!("cannot load libEGL.so.1: {e}"))?;
+        let lib = unsafe { Library::open("libEGL.so.1").or_else(|_| Library::open("libEGL.so")) }?;
         unsafe {
-            let get_proc_address: PfnGetProcAddress = lib_fn(&lib, "eglGetProcAddress")
-                .ok_or_else(|| "libEGL has no eglGetProcAddress".to_string())?;
+            let get_proc_address: PfnGetProcAddress = lib.get("eglGetProcAddress")?;
             // Extension entry points: eglGetProcAddress only.
             let ext = |name: &str| -> FnPtr {
                 let cname = format!("{name}\0");
@@ -450,16 +440,15 @@ impl EglApi {
             };
             macro_rules! core {
                 ($name:literal) => {
-                    lib_fn(&lib, $name)
-                        .or_else(|| fn_from_ptr(ext($name)))
-                        .ok_or_else(|| format!("libEGL has no {}", $name))?
+                    lib.get($name)
+                        .or_else(|why| fn_from_ptr(ext($name)).ok_or(why))?
                 };
             }
             Ok(Self {
                 get_error: core!("eglGetError"),
                 query_string: core!("eglQueryString"),
                 get_display: core!("eglGetDisplay"),
-                get_platform_display: lib_fn(&lib, "eglGetPlatformDisplay")
+                get_platform_display: (lib.get("eglGetPlatformDisplay").ok())
                     .or_else(|| fn_from_ptr(ext("eglGetPlatformDisplay"))),
                 get_platform_display_ext: fn_from_ptr(ext("eglGetPlatformDisplayEXT")),
                 query_devices_ext: fn_from_ptr(ext("eglQueryDevicesEXT")),
@@ -487,7 +476,6 @@ impl EglApi {
                 #[cfg(target_os = "android")]
                 dup_native_fence_fd: fn_from_ptr(ext("eglDupNativeFenceFDANDROID")),
                 get_proc_address,
-                _lib: lib,
             })
         }
     }
@@ -553,7 +541,6 @@ macro_rules! gl_api {
     ($( $field:ident = $name:literal : fn($($arg:ty),*) $(-> $ret:ty)?; )*) => {
         /// The OpenGL ES 3 (or desktop GL 3.3) entry points this module uses.
         struct GlApi {
-            _lib: Option<Library>,
             lookup: ProcLookup,
             get_stringi: Option<PfnGetStringi>,
             egl_image_target_texture_2d_oes: Option<PfnImageTargetTexture2dOes>,
@@ -577,23 +564,22 @@ macro_rules! gl_api {
                 // SAFETY: libGLESv2 / libGLESv3 are plain C libraries.
                 let lib = fallback_libs
                     .iter()
-                    .find_map(|name| unsafe { Library::new(*name) }.ok());
+                    .find_map(|name| unsafe { Library::open(name) }.ok());
                 Ok(Self {
-                    get_stringi: unsafe { gl_fn(&lookup, lib.as_ref(), "glGetStringi") },
+                    get_stringi: unsafe { gl_fn(&lookup, lib, "glGetStringi") },
                     egl_image_target_texture_2d_oes: unsafe {
-                        gl_fn(&lookup, lib.as_ref(), "glEGLImageTargetTexture2DOES")
+                        gl_fn(&lookup, lib, "glEGLImageTargetTexture2DOES")
                     },
-                    tex_storage_2d: unsafe { gl_fn(&lookup, lib.as_ref(), "glTexStorage2D") },
+                    tex_storage_2d: unsafe { gl_fn(&lookup, lib, "glTexStorage2D") },
                     max_shader_compiler_threads: unsafe {
-                        gl_fn(&lookup, lib.as_ref(), "glMaxShaderCompilerThreadsKHR")
-                            .or_else(|| gl_fn(&lookup, lib.as_ref(), "glMaxShaderCompilerThreadsARB"))
+                        gl_fn(&lookup, lib, "glMaxShaderCompilerThreadsKHR")
+                            .or_else(|| gl_fn(&lookup, lib, "glMaxShaderCompilerThreadsARB"))
                     },
                     get_framebuffer_attachment_parameteriv: unsafe {
-                        gl_fn(&lookup, lib.as_ref(), "glGetFramebufferAttachmentParameteriv")
+                        gl_fn(&lookup, lib, "glGetFramebufferAttachmentParameteriv")
                     },
-                    $( $field: unsafe { gl_fn(&lookup, lib.as_ref(), $name) }
+                    $( $field: unsafe { gl_fn(&lookup, lib, $name) }
                         .ok_or_else(|| format!("no GL entry point {}", $name))?, )*
-                    _lib: lib,
                     lookup,
                 })
             }
@@ -603,10 +589,10 @@ macro_rules! gl_api {
 
 /// A GL entry point: `lookup` (`eglGetProcAddress`, where libglvnd
 /// dispatches it to the current context's vendor), else `dlsym` in `lib`.
-unsafe fn gl_fn<F: Copy>(lookup: &ProcLookup, lib: Option<&Library>, name: &str) -> Option<F> {
+unsafe fn gl_fn<F: Copy>(lookup: &ProcLookup, lib: Option<Library>, name: &str) -> Option<F> {
     let cname = format!("{name}\0");
     let cname = CStr::from_bytes_with_nul(cname.as_bytes()).ok()?;
-    fn_from_ptr(lookup(cname) as FnPtr).or_else(|| lib.and_then(|lib| lib_fn(lib, name)))
+    fn_from_ptr(lookup(cname) as FnPtr).or_else(|| lib?.get(name).ok())
 }
 
 gl_api! {
@@ -786,11 +772,9 @@ impl CglApi {
     fn load() -> std::result::Result<Self, String> {
         const OPENGL: &str = "/System/Library/Frameworks/OpenGL.framework/OpenGL";
         // SAFETY: the system OpenGL framework has no unsound initialisers.
-        let lib =
-            unsafe { Library::new(OPENGL) }.map_err(|e| format!("cannot load {OPENGL}: {e}"))?;
+        let lib = unsafe { Library::open(OPENGL) }?;
         // SAFETY: `CGLContextObj CGLGetCurrentContext(void)`.
-        let get_current_context = unsafe { lib_fn(&lib, "CGLGetCurrentContext") }
-            .ok_or_else(|| "OpenGL.framework has no CGLGetCurrentContext".to_string())?;
+        let get_current_context = unsafe { lib.get("CGLGetCurrentContext") }?;
         Ok(Self {
             lib,
             get_current_context,
@@ -821,8 +805,7 @@ fn cgl_gl_api() -> Result<&'static GlApi> {
     GL.get_or_init(|| {
         let lookup: ProcLookup = Box::new(move |name: &CStr| {
             // SAFETY: looking a symbol up does not call it.
-            unsafe { cgl.lib.get::<FnPtr>(name.to_bytes_with_nul()) }
-                .map_or(std::ptr::null(), |sym| *sym as *const c_void)
+            unsafe { cgl.lib.get(name.to_str().unwrap_or_default()) }.unwrap_or(std::ptr::null())
         });
         GlApi::load(lookup, &[])
     })
@@ -870,7 +853,6 @@ fn display_unref(egl: &EglApi, display: EglDisplay) {
 struct GbmDevice {
     device: *mut c_void,
     destroy: unsafe extern "C" fn(*mut c_void),
-    _lib: Library,
     _node: std::fs::File,
 }
 
@@ -878,10 +860,10 @@ struct GbmDevice {
 impl GbmDevice {
     fn open() -> Option<Self> {
         // SAFETY: libgbm is a plain C library.
-        let lib = unsafe { Library::new("libgbm.so.1") }.ok()?;
+        let lib = unsafe { Library::open("libgbm.so.1") }.ok()?;
         let create: unsafe extern "C" fn(c_int) -> *mut c_void =
-            unsafe { lib_fn(&lib, "gbm_create_device")? };
-        let destroy = unsafe { lib_fn(&lib, "gbm_device_destroy")? };
+            unsafe { lib.get("gbm_create_device") }.ok()?;
+        let destroy = unsafe { lib.get("gbm_device_destroy") }.ok()?;
         for minor in 128..192 {
             let path = format!("/dev/dri/renderD{minor}");
             let Ok(node) = std::fs::OpenOptions::new()
@@ -896,7 +878,6 @@ impl GbmDevice {
                 return Some(Self {
                     device,
                     destroy,
-                    _lib: lib,
                     _node: node,
                 });
             }
@@ -3882,7 +3863,6 @@ impl<T> ImageCache<T> {
 struct BufferRefApi {
     acquire: unsafe extern "C" fn(*mut c_void),
     release: unsafe extern "C" fn(*mut c_void),
-    _lib: Library,
 }
 
 #[cfg(target_os = "android")]
@@ -3895,17 +3875,10 @@ fn buffer_ref_api() -> Option<&'static BufferRefApi> {
                 // SAFETY: system libraries; each symbol is cast to its exact
                 // `<android/hardware_buffer.h>` signature.
                 unsafe {
-                    let lib = Library::new(name).ok()?;
-                    let acquire = *lib
-                        .get::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_acquire\0")
-                        .ok()?;
-                    let release = *lib
-                        .get::<unsafe extern "C" fn(*mut c_void)>(b"AHardwareBuffer_release\0")
-                        .ok()?;
+                    let lib = Library::open(name).ok()?;
                     Some(BufferRefApi {
-                        acquire,
-                        release,
-                        _lib: lib,
+                        acquire: lib.get("AHardwareBuffer_acquire").ok()?,
+                        release: lib.get("AHardwareBuffer_release").ok()?,
                     })
                 }
             });
@@ -12965,13 +12938,14 @@ mod tests {
     fn gbm_p010_export(w: u32, h: u32) -> Option<(DmaBufExport, GbmDevice)> {
         type BoCreate = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
         let gbm = GbmDevice::open()?;
-        let lib = unsafe { Library::new("libgbm.so.1") }.ok()?;
-        let create: BoCreate = unsafe { lib_fn(&lib, "gbm_bo_create")? };
+        let lib = unsafe { Library::open("libgbm.so.1") }.ok()?;
+        let create: BoCreate = unsafe { lib.get("gbm_bo_create") }.ok()?;
         let get_fd: unsafe extern "C" fn(*mut c_void) -> c_int =
-            unsafe { lib_fn(&lib, "gbm_bo_get_fd")? };
+            unsafe { lib.get("gbm_bo_get_fd") }.ok()?;
         let get_stride: unsafe extern "C" fn(*mut c_void) -> u32 =
-            unsafe { lib_fn(&lib, "gbm_bo_get_stride")? };
-        let destroy: unsafe extern "C" fn(*mut c_void) = unsafe { lib_fn(&lib, "gbm_bo_destroy")? };
+            unsafe { lib.get("gbm_bo_get_stride") }.ok()?;
+        let destroy: unsafe extern "C" fn(*mut c_void) =
+            unsafe { lib.get("gbm_bo_destroy") }.ok()?;
         const R16: u32 = u32::from_le_bytes(*b"R16 ");
         const USE_RENDERING: u32 = 1 << 2;
         const USE_LINEAR: u32 = 1 << 4;

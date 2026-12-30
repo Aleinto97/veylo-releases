@@ -11,22 +11,10 @@ use veylo_player::{
     demux, Packet, PixelFormat, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
 
-/// What the decoders say, on the standard error, where `VEYLO_LOG` is set.
-struct Say;
-impl log::Log for Say {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
-    }
-    fn log(&self, record: &log::Record) {
-        eprintln!("{} {}", record.level(), record.args());
-    }
-    fn flush(&self) {}
-}
-
 fn main() {
     if std::env::var_os("VEYLO_LOG").is_some() {
-        log::set_logger(&Say).expect("the only one");
-        log::set_max_level(log::LevelFilter::Debug);
+        // What the decoders say.
+        veylo_base::log::print(veylo_base::log::Level::Debug);
     }
     let words: Vec<String> = std::env::args().skip(1).collect();
     let file = words.first().expect("a file");

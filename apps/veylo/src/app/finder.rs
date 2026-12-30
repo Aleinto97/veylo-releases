@@ -26,9 +26,9 @@ pub(super) struct Answer {
 /// The catalog's entry of a title both know, with what it leaves out as the index has it: a search
 /// answers with little more than a name and a poster, and the page has shown more by then.
 fn filled(m: &Film, own: &Media) -> Film {
-    let has = |v: &serde_json::Value| match v {
-        serde_json::Value::String(s) => !s.trim().is_empty(),
-        serde_json::Value::Array(a) => !a.is_empty(),
+    let has = |v: &veylo_base::json::Value| match v {
+        veylo_base::json::Value::String(s) => !s.trim().is_empty(),
+        veylo_base::json::Value::Array(a) => !a.is_empty(),
         other => !other.is_null(),
     };
     const FACTS: [&str; 5] = ["runtime", "background", "genres", "poster", "imdbRating"];
@@ -456,7 +456,7 @@ mod tests {
     use super::*;
 
     fn film(id: &str, name: &str) -> Film {
-        let raw = serde_json::json!({"id": id, "type": "movie", "name": name,
+        let raw = veylo_base::json!({"id": id, "type": "movie", "name": name,
             "poster": "https://example.invalid/p.jpg", "description": "From a catalog."});
         Arc::new(Media::from_json(&raw, "https://v3-cinemeta.strem.io").unwrap())
     }
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn a_catalogs_entry_keeps_what_the_index_knew() {
         let own = |id: &str, name: &str, addon: &str| {
-            let raw = serde_json::json!({"id": id, "type": "movie", "name": name});
+            let raw = veylo_base::json!({"id": id, "type": "movie", "name": name});
             Arc::new(Media::from_json(&raw, addon).unwrap())
         };
         let answer = Answer::to("godfather");
@@ -697,7 +697,7 @@ mod tests {
     fn a_search_by_vibe_follows_the_library_and_knows_more_than_it() {
         // (Names that the model knows no word of.)
         let other = |id: &str, genre: &str| {
-            let raw = serde_json::json!({"id": id, "type": "movie", "name": format!("Xyzzyq {id}"),
+            let raw = veylo_base::json!({"id": id, "type": "movie", "name": format!("Xyzzyq {id}"),
                 "releaseInfo": "2020", "genres": [genre],
                 "description": "Bank robbers plan the heist of their lives in a snowed-in town."});
             Media::from_json(&raw, "fixture").unwrap()

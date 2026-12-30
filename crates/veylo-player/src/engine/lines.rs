@@ -6,6 +6,7 @@
 //! their own, which nothing waits for but the lines that come after them.
 use super::*;
 use crate::LinesWanted;
+use veylo_base::log;
 
 /// So long the lines of the film wait for those that go before them.
 const PATIENCE: Duration = Duration::from_secs(4);
@@ -62,7 +63,7 @@ impl Worker {
         if wanted.is_empty() {
             return;
         }
-        let (tell, lines) = crossbeam_channel::bounded(1);
+        let (tell, lines) = veylo_base::channel::bounded(1);
         let read = move || {
             let mut all = Vec::new();
             for (id, wanted) in wanted {

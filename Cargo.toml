@@ -4,6 +4,7 @@
 resolver = "3"
 members = [
     "apps/veylo",
+    "crates/base",
     "crates/core",
     "crates/gist",
     "crates/http",
@@ -13,7 +14,7 @@ members = [
     "crates/veylo-player",
 ]
 # Patched copies (see [patch.crates-io]) and the fuzz targets (cargo-fuzz, own workspace).
-exclude = ["apps/veylo/vendor", "crates/core/fuzz", "crates/veylo-player/fuzz"]
+exclude = ["apps/veylo/vendor", "crates/base/fuzz", "crates/core/fuzz", "crates/veylo-player/fuzz"]
 
 [workspace.package]
 license = "MIT"

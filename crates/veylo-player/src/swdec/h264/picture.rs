@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use veylo_base::log;
 
 use super::bits::{Damaged, Done};
 use super::depth_of;

@@ -442,7 +442,7 @@ impl NextGate {
 
 /// What a session opened off the UI thread still has to do once it takes the screen.
 struct Starting {
-    frames: crossbeam_channel::Receiver<EngineFrame>,
+    frames: veylo_base::channel::Receiver<EngineFrame>,
     settings: backend::Settings,
     ctx: egui::Context,
 }
@@ -686,7 +686,7 @@ impl Session {
         presenter: &VideoPresenter,
         ctx: egui::Context,
         cancel: CancelToken,
-    ) -> anyhow::Result<Self> {
+    ) -> veylo_base::error::Result<Self> {
         // The buffers a closing session left are reused: no trim now.
         playback::DeferredTrim::shared().cancel();
         let settings = backend::load_settings();
@@ -850,7 +850,7 @@ impl Session {
     /// Takes the screen from the session shown until now (drop that one afterwards): from here
     /// on this one owns the presenter and its pictures reach it. UI thread, once. It stands still
     /// until [`Self::go`], for what the viewer set to be there first.
-    pub fn activate(&mut self) -> anyhow::Result<()> {
+    pub fn activate(&mut self) -> veylo_base::error::Result<()> {
         let Some(starting) = self.starting.take() else {
             return Ok(());
         };
@@ -873,7 +873,7 @@ impl Session {
         // surface back to the decoder at once.
         let alive = self.present_alive.clone();
         let target = presenter.clone();
-        let handle = anyhow::Context::context(self.handle.as_ref(), "session closed")?;
+        let handle = veylo_base::error::Context::context(self.handle.as_ref(), "session closed")?;
         let watch = handle.state_watch();
         #[cfg(target_os = "android")]
         let title = self.title.clone();
@@ -4822,7 +4822,7 @@ mod tests {
         crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(41.);
-        let film = serde_json::json!({"id": "tt-moment", "type": "series", "video_id": "e2"});
+        let film = veylo_base::json!({"id": "tt-moment", "type": "series", "video_id": "e2"});
         let film = Arc::new(Media::from_json(&film, "x").unwrap());
         tv.session.source = Some((film.clone(), "e2".into()));
         tv.until("it plays", |t| t.state().position_secs > 45.);
@@ -5226,7 +5226,7 @@ mod tests {
         use super::*;
         let _one = one_session();
         let series = |id: &str| {
-            let v = serde_json::json!({"id": id, "type": "series", "name": "Bars"});
+            let v = veylo_base::json!({"id": id, "type": "series", "name": "Bars"});
             Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap())
         };
         let mut old = playing(Some((series("tt1"), "tt1:1:1".into())));
@@ -5278,7 +5278,7 @@ mod tests {
         crate::init_test_backend();
         use super::*;
         let _one = one_session();
-        let v = serde_json::json!({"id": "tt-paused", "type": "movie", "name": "Bars"});
+        let v = veylo_base::json!({"id": "tt-paused", "type": "movie", "name": "Bars"});
         let film = Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap());
         let mut here = playing(Some((film.clone(), film.id.clone())));
         until(&here, "it opens", |s| s.loaded && s.duration_secs > 0.);
@@ -5570,7 +5570,7 @@ mod tests {
             title: String::new(),
         };
         for (kind, warmed) in [("anime", true), ("series", true), ("movie", false)] {
-            let v = serde_json::json!({"id": "a", "type": kind, "name": "A"});
+            let v = veylo_base::json!({"id": "a", "type": kind, "name": "A"});
             let media = crate::backend::Media::from_json(&v, "https://catalog.invalid").unwrap();
             let mut done = None;
             let source = (super::Arc::new(media), "a:1:1".to_owned());
@@ -7276,7 +7276,7 @@ mod tests {
         crate::init_test_backend();
         use super::*;
         let mut tv = Sofa::new(1.);
-        let film = serde_json::json!({"id": "tt-unreached", "type": "movie"});
+        let film = veylo_base::json!({"id": "tt-unreached", "type": "movie"});
         let film = Arc::new(Media::from_json(&film, "x").unwrap());
         tv.session.source = Some((film, "tt-unreached".into()));
         (tv.session.unreached, tv.session.start) = (true, 100.);

@@ -79,7 +79,6 @@ struct Lib {
     ms_dec_create: MsDecCreate,
     ms_decode: DecodeFloat,
     ms_dec_destroy: Destroy,
-    _lib: libloading::Library,
 }
 
 fn lib() -> Option<&'static Lib> {
@@ -90,26 +89,23 @@ fn lib() -> Option<&'static Lib> {
         unsafe {
             let lib = ["libopus.so.0", "libopus.0.dylib", "opus.dll"]
                 .iter()
-                .find_map(|n| libloading::Library::new(*n).ok())?;
+                .find_map(|n| veylo_base::library::Library::open(n).ok())?;
             Some(Lib {
-                enc_create: *lib.get(b"opus_encoder_create\0").ok()?,
-                enc_ctl: *lib.get(b"opus_encoder_ctl\0").ok()?,
-                encode: *lib.get(b"opus_encode_float\0").ok()?,
-                enc_destroy: *lib.get(b"opus_encoder_destroy\0").ok()?,
-                dec_create: *lib.get(b"opus_decoder_create\0").ok()?,
-                dec_ctl: *lib.get(b"opus_decoder_ctl\0").ok()?,
-                decode: *lib.get(b"opus_decode_float\0").ok()?,
-                dec_destroy: *lib.get(b"opus_decoder_destroy\0").ok()?,
-                ms_enc_create: *lib
-                    .get(b"opus_multistream_surround_encoder_create\0")
-                    .ok()?,
-                ms_enc_ctl: *lib.get(b"opus_multistream_encoder_ctl\0").ok()?,
-                ms_encode: *lib.get(b"opus_multistream_encode_float\0").ok()?,
-                ms_enc_destroy: *lib.get(b"opus_multistream_encoder_destroy\0").ok()?,
-                ms_dec_create: *lib.get(b"opus_multistream_decoder_create\0").ok()?,
-                ms_decode: *lib.get(b"opus_multistream_decode_float\0").ok()?,
-                ms_dec_destroy: *lib.get(b"opus_multistream_decoder_destroy\0").ok()?,
-                _lib: lib,
+                enc_create: lib.get("opus_encoder_create").ok()?,
+                enc_ctl: lib.get("opus_encoder_ctl").ok()?,
+                encode: lib.get("opus_encode_float").ok()?,
+                enc_destroy: lib.get("opus_encoder_destroy").ok()?,
+                dec_create: lib.get("opus_decoder_create").ok()?,
+                dec_ctl: lib.get("opus_decoder_ctl").ok()?,
+                decode: lib.get("opus_decode_float").ok()?,
+                dec_destroy: lib.get("opus_decoder_destroy").ok()?,
+                ms_enc_create: lib.get("opus_multistream_surround_encoder_create").ok()?,
+                ms_enc_ctl: lib.get("opus_multistream_encoder_ctl").ok()?,
+                ms_encode: lib.get("opus_multistream_encode_float").ok()?,
+                ms_enc_destroy: lib.get("opus_multistream_encoder_destroy").ok()?,
+                ms_dec_create: lib.get("opus_multistream_decoder_create").ok()?,
+                ms_decode: lib.get("opus_multistream_decode_float").ok()?,
+                ms_dec_destroy: lib.get("opus_multistream_decoder_destroy").ok()?,
             })
         }
     })

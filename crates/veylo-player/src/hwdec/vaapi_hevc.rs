@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_int, c_uint};
 use std::sync::Arc;
+use veylo_base::log;
 
 use super::ffi::{self, *};
 use super::readback::{Picture, Reader};

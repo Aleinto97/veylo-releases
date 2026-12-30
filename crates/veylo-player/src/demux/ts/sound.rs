@@ -4,6 +4,7 @@
 use super::latm::{self, Latm};
 use super::{parse_ac3_header, parse_adts_header, parse_mpeg_audio_header, AudioFrameHeader};
 use crate::{AudioCodec, PcmFormat};
+use veylo_base::log;
 
 /// Bytes of an incomplete frame carried to the next PES packet.
 const MAX_CARRY: usize = 16 * 1024;

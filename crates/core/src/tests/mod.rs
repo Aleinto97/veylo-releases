@@ -10,9 +10,9 @@ mod sync;
 
 use crate::store::{Change, Installed, Tables, Title, Video};
 use crate::Core;
-use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use veylo_base::json::Value;
 
 /// A new folder for the data of a test, gone with it.
 pub(crate) struct Data(pub PathBuf);

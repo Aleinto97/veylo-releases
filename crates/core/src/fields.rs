@@ -83,7 +83,8 @@ fn value_end(bytes: &[u8], mut at: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::store::tests::Dice;
-    use serde_json::{json, Map, Value};
+    use veylo_base::json;
+    use veylo_base::json::{Map, Value};
 
     fn some(dice: &mut Dice, deep: usize) -> Value {
         match dice.below(if deep > 3 { 6 } else { 8 }) {
@@ -116,15 +117,15 @@ mod tests {
         for round in 0..3000 {
             let all = object(&mut dice, 0);
             let written = match round % 2 {
-                0 => serde_json::to_string(&all).unwrap(),
-                _ => format!("  {}\n", serde_json::to_string_pretty(&all).unwrap()),
+                0 => json::to_string(&all),
+                _ => format!("  {}\n", json::to_string_pretty(&all)),
             };
             let parts = fields(&written).unwrap_or_else(|| panic!("{written}"));
-            let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+            let read = |text: &str| json::from_str::<Value>(text).unwrap();
             let again: Map<String, Value> = parts
                 .iter()
                 .map(|(name, value)| {
-                    let name: String = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+                    let name: String = json::from_str(&format!("\"{name}\"")).unwrap();
                     (name, read(value))
                 })
                 .collect();

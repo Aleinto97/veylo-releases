@@ -1,5 +1,4 @@
 use super::Data;
-use serde_json::json;
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -9,6 +8,7 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+use veylo_base::json;
 
 struct Reply {
     status: u16,

@@ -845,7 +845,7 @@ mod poster_tests {
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(delay > std::time::Duration::from_secs(60), "{delay:?}");
     }
-    fn media(v: serde_json::Value) -> Media {
+    fn media(v: veylo_base::json::Value) -> Media {
         Media::from_json(&v, "https://example.invalid").unwrap()
     }
     #[test]
@@ -877,7 +877,7 @@ mod poster_tests {
     }
     fn film(id: &str) -> Film {
         Arc::new(media(
-            serde_json::json!({"id": id, "type": "movie", "name": id}),
+            veylo_base::json!({"id": id, "type": "movie", "name": id}),
         ))
     }
     fn row(ids: &[&str]) -> Films {
@@ -924,7 +924,7 @@ mod poster_tests {
     fn a_film_is_one_whichever_add_on_lists_it_and_a_top_ten_stays_whole() {
         let from = |addon: &str, names: &[u32]| -> Films {
             let film = |n: &u32| {
-                let v = serde_json::json!({"id": format!("tt000000{n}"), "type": "movie", "name": n.to_string()});
+                let v = veylo_base::json!({"id": format!("tt000000{n}"), "type": "movie", "name": n.to_string()});
                 Arc::new(Media::from_json(&v, addon).unwrap())
             };
             names.iter().map(film).collect()
@@ -987,16 +987,16 @@ mod poster_tests {
     #[test]
     fn a_tagged_poster_shows_the_year_only() {
         let tagged = media(
-            serde_json::json!({"id": "tt1", "name": "A", "releaseInfo": "1957", "imdbRating": "8.6",
+            veylo_base::json!({"id": "tt1", "name": "A", "releaseInfo": "1957", "imdbRating": "8.6",
             "poster": "https://btttr.cc/poster/movie/tt1/auto~gr.png"}),
         );
         assert_eq!(caption_facts(&tagged), ("1957", None));
         let plain = media(
-            serde_json::json!({"id": "tt2", "name": "B", "releaseInfo": "2016", "imdbRating": "7.9",
+            veylo_base::json!({"id": "tt2", "name": "B", "releaseInfo": "2016", "imdbRating": "7.9",
             "poster": "https://images.metahub.space/poster/medium/tt2/img"}),
         );
         assert_eq!(caption_facts(&plain), ("2016", Some("7.9")));
-        let unrated = media(serde_json::json!({"id": "tt3", "name": "C", "releaseInfo": "2001"}));
+        let unrated = media(veylo_base::json!({"id": "tt3", "name": "C", "releaseInfo": "2001"}));
         assert_eq!(caption_facts(&unrated), ("2001", None));
     }
     /// Regression: in "Miloš" or "Kieślowski" the accented letter came from another typeface,

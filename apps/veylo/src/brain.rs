@@ -15,7 +15,6 @@
 //!
 //! Nothing here leaves the device. The log keeps titles' features, never add-on URLs.
 use crate::{backend::Media, gist, picks_rules as rules};
-use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -24,6 +23,8 @@ use std::{
         mpsc, Arc, LazyLock, Mutex, OnceLock,
     },
 };
+use veylo_base::json;
+use veylo_base::json::Value;
 use veylo_gist::{near, Row};
 
 /// The directions titles differ by that count, of those the model has (`gist::space`).
@@ -1167,7 +1168,7 @@ const MAX_ITEMS: usize = 4000;
 fn load_items(dir: &Path) -> HashMap<String, Item> {
     let v: Value = std::fs::read_to_string(dir.join(ITEMS_FILE))
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|t| json::from_str(&t).ok())
         .unwrap_or_default();
     let items = v["items"].as_object().into_iter().flatten();
     items
@@ -1184,7 +1185,7 @@ fn items_value(items: &HashMap<String, Item>, events: &[Event], facts: &[Fact]) 
             .chain(facts.iter().map(|f| &f.id))
             .collect()
     });
-    let map: serde_json::Map<String, Value> = items
+    let map: json::Map<String, Value> = items
         .iter()
         .filter(|(k, _)| keep.as_ref().is_none_or(|s| s.contains(k)))
         .map(|(k, i)| (k.clone(), i.encode(k)))
@@ -1210,7 +1211,7 @@ fn load_log(dir: &Path) -> (Vec<Event>, Vec<(String, Item)>) {
     let text = std::fs::read_to_string(dir.join(EVENTS_FILE)).unwrap_or_default();
     let (mut events, mut titles) = (Vec::new(), Vec::new());
     for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let Ok(v) = json::from_str::<Value>(line) else {
             continue;
         };
         let told = v["i"].as_object().into_iter().flatten();
@@ -1276,7 +1277,7 @@ fn load_prior(dir: &Path) -> Vec<f64> {
     let mut prior = vec![0.0; D];
     let Some(v) = std::fs::read_to_string(dir.join(OLD_TASTE_FILE))
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| json::from_str::<Value>(&t).ok())
     else {
         return prior;
     };
@@ -1727,7 +1728,7 @@ mod tests {
     /// back as tonight's.
     #[test]
     fn a_later_launch_is_another_night_and_forgets_nothing_lasting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         let (kept, lost, near) = (film(MURDERS[0]), film(LOVES[0]), film(MURDERS[1]));
         // What an installed version left behind, all of it under night 0.
@@ -1878,7 +1879,7 @@ mod tests {
     /// which means nothing to ours. The votes are about the same films as before.
     #[test]
     fn votes_of_a_version_with_another_model_keep_counting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         let other = "gAD/".repeat(256);
         let title = |name: &str| json!({"n": name, "k": "movie", "y": 2000, "g": ["Drama"], "a": false, "r": null, "e": other, "m": false});
@@ -2053,7 +2054,7 @@ mod tests {
     /// over the file: the first vote stayed in the log without its titles, never read again.
     #[test]
     fn votes_made_while_another_taste_is_made_are_kept_with_their_titles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         let films = [MURDERS[0], LOVES[0], MURDERS[1], LOVES[1]].map(|imdb| Arc::new(film(imdb)));
         let vote = |brain: &mut Brain, lesson: Lesson| {
@@ -2092,7 +2093,7 @@ mod tests {
     /// keeps what is not written.
     #[test]
     fn a_vote_waits_until_it_is_written() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         // Neither the store nor the log can be written here.
         std::fs::create_dir_all(dir.join(ITEMS_FILE)).unwrap();
@@ -2122,7 +2123,7 @@ mod tests {
     }
     #[test]
     fn a_line_cut_short_costs_only_itself_and_the_titles_go_over_to_the_store() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         let mut brain = Brain::default();
         let mut vote = |n: usize| {

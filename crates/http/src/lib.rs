@@ -6,6 +6,7 @@
 //! the same on every platform. Build clients only through [`client`] and [`blocking_client`]:
 //! clippy refuses `reqwest::Client::new` and friends elsewhere (see `clippy.toml`).
 
+pub mod json;
 mod names;
 pub mod packed;
 mod place;

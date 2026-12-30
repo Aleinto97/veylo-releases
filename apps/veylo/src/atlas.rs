@@ -18,9 +18,8 @@ pub(crate) use vibe::Wish;
 pub(crate) use who::{person_named, person_of, Role};
 
 use crate::backend::{imdb_number, Media};
-use serde_json::json;
 use std::sync::LazyLock;
-use unicode_normalization::UnicodeNormalization;
+use veylo_base::{json, letters::without_marks};
 
 static DATA: &[u8] = include_bytes!("../assets/atlas.bin");
 static ATLAS: LazyLock<Atlas> = LazyLock::new(|| Atlas::read(DATA).unwrap_or_default());
@@ -417,7 +416,7 @@ pub(crate) fn names_of_others(names: &[String], imdb: &str, series: bool) -> Vec
     let first = |name: &str| {
         let name = name.strip_prefix("The ").unwrap_or(name);
         let letter = name.chars().find(|c| c.is_alphanumeric())?;
-        letter.nfd().next().map(|c| c.to_ascii_lowercase())
+        without_marks(letter).next().map(|c| c.to_ascii_lowercase())
     };
     let mut wanted: Vec<_> = (names.iter())
         .map(|name| (first(name), plain(name), name, false))

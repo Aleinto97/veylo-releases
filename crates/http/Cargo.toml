@@ -16,13 +16,12 @@ name = "veylo_http"
 blocking = ["reqwest/blocking"]
 
 [dependencies]
+veylo-base = { path = "../base" }
 # No OS verifier (it needs JNI set-up and Java classes on Android) and no aws-lc: ring and the
 # bundled Mozilla roots behave the same on every platform.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-root-certs = "1"
-# Already here with the PNG decoder: it opens the answers asked for compressed.
-flate2 = "1.1"
 url = "2"
 
 # The proxy that is set in the system, with the exceptions it names. (Elsewhere the environment

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use super::KeyPictures;
 use crate::demux::keys::{KeyIndex, KeyReader};

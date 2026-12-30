@@ -444,7 +444,7 @@ pub fn goes_on<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use veylo_base::json;
 
     fn media(id: &str, kind: &str, year: &str, genres: &[&str]) -> Media {
         let v = json!({"id": id, "type": kind, "name": id, "releaseInfo": year, "genres": genres});
@@ -461,7 +461,7 @@ mod tests {
     /// suggestions also leaves out what nobody asked for.
     #[test]
     fn a_saved_kids_title_passes_the_filters_it_matches() {
-        let v = serde_json::json!({"id": "tt1", "type": "movie", "name": "Little Ones",
+        let v = veylo_base::json!({"id": "tt1", "type": "movie", "name": "Little Ones",
             "releaseInfo": "2019", "genres": ["Kids", "Comedy"]});
         let m = Arc::new(Media::from_json(&v, "https://catalog.invalid").unwrap());
         let comedy = ["Comedy".to_owned()];
@@ -607,11 +607,11 @@ mod tests {
             1
         );
         let mut raw = media("raw", "series", "2020", &["Comedy"]);
-        raw.raw["tmdb_id"] = serde_json::json!(1);
-        raw.raw["genre_ids"] = serde_json::json!([16, 35]);
+        raw.raw["tmdb_id"] = veylo_base::json!(1);
+        raw.raw["genre_ids"] = veylo_base::json!([16, 35]);
         assert!(is_animated(&raw));
-        raw.raw["genre_ids"] = serde_json::Value::Null;
-        raw.raw["show_type"] = serde_json::json!("Animation");
+        raw.raw["genre_ids"] = json::Value::Null;
+        raw.raw["show_type"] = veylo_base::json!("Animation");
         assert!(is_animated(&raw));
     }
     #[test]

@@ -1,5 +1,4 @@
 use rustmedia_media_proxy::MediaProxy;
-use serde_json::json;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -9,6 +8,7 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
+use veylo_base::json;
 struct Server {
     base: String,
     task: JoinHandle<()>,

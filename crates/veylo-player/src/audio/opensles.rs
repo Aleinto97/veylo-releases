@@ -2,7 +2,7 @@
 //!
 //! The fallback for Android 8.0 (API 26), where AAudio is avoided, and for
 //! any device whose AAudio refuses to open. The library is loaded with
-//! `libloading`, so it is not in the binary's `NEEDED` list; the interface
+//! our own `Library`, so it is not in the binary's `NEEDED` list; the interface
 //! IDs (`SL_IID_*`) are exported *variables* of type `SLInterfaceID` (a
 //! pointer), so `dlsym` yields a pointer to one and it is read once.
 //!
@@ -22,6 +22,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use veylo_base::{library::Library, log};
 
 use crate::{PlayerError, Result};
 
@@ -208,7 +209,6 @@ struct Api {
     /// `SL_IID_ANDROIDSIMPLEBUFFERQUEUE`, else `SL_IID_BUFFERQUEUE`.
     iid_buffer_queue: SLInterfaceID,
     buffer_queue_locator: SLuint32,
-    _lib: libloading::Library,
 }
 
 // SAFETY: the IDs point at immutable data inside the loaded library.
@@ -218,32 +218,25 @@ unsafe impl Sync for Api {}
 
 impl Api {
     fn load() -> std::result::Result<Self, String> {
-        let err = |e: libloading::Error| format!("libOpenSLES.so: {e}");
         // SAFETY: loading a system library; `slCreateEngine` is cast to its
         // `<SLES/OpenSLES.h>` signature, and each `SL_IID_*` symbol is the
         // address of an `SLInterfaceID` variable, read once.
         unsafe {
-            let lib = libloading::Library::new("libOpenSLES.so").map_err(err)?;
-            let create_engine = *lib
-                .get::<CreateEngineFn>(b"slCreateEngine\0")
-                .map_err(err)?;
-            let iid = |name: &[u8]| -> std::result::Result<SLInterfaceID, String> {
-                let sym = lib.get::<*const SLInterfaceID>(name).map_err(err)?;
-                let var: *const SLInterfaceID = *sym;
-                if var.is_null() || (*var).is_null() {
-                    return Err(format!(
-                        "libOpenSLES.so: {} is null",
-                        String::from_utf8_lossy(&name[..name.len() - 1])
-                    ));
+            let lib = Library::open("libOpenSLES.so")?;
+            let create_engine = lib.get::<CreateEngineFn>("slCreateEngine")?;
+            let iid = |name: &str| -> std::result::Result<SLInterfaceID, String> {
+                let var = lib.get::<*const SLInterfaceID>(name)?;
+                if (*var).is_null() {
+                    return Err(format!("libOpenSLES.so: {name} is null"));
                 }
                 Ok(*var)
             };
-            let iid_engine = iid(b"SL_IID_ENGINE\0")?;
-            let iid_play = iid(b"SL_IID_PLAY\0")?;
+            let iid_engine = iid("SL_IID_ENGINE")?;
+            let iid_play = iid("SL_IID_PLAY")?;
             let (iid_buffer_queue, buffer_queue_locator) =
-                match iid(b"SL_IID_ANDROIDSIMPLEBUFFERQUEUE\0") {
+                match iid("SL_IID_ANDROIDSIMPLEBUFFERQUEUE") {
                     Ok(id) => (id, SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE),
-                    Err(_) => (iid(b"SL_IID_BUFFERQUEUE\0")?, SL_DATALOCATOR_BUFFERQUEUE),
+                    Err(_) => (iid("SL_IID_BUFFERQUEUE")?, SL_DATALOCATOR_BUFFERQUEUE),
                 };
             Ok(Self {
                 create_engine,
@@ -251,7 +244,6 @@ impl Api {
                 iid_play,
                 iid_buffer_queue,
                 buffer_queue_locator,
-                _lib: lib,
             })
         }
     }

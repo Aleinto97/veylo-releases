@@ -3,6 +3,7 @@
 //! stays where it is.
 
 use super::*;
+use veylo_base::log;
 
 /// Most blocks one request brings, and most kept for [`HttpStatsHandle::hand_over`] (4 MiB).
 const MOST_BLOCKS: u64 = 16;

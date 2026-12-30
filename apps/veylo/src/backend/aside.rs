@@ -13,8 +13,8 @@ static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
 
 /// Versions before 0.26 kept the video alone: those were set aside before any with a time.
 fn read(text: &str) -> Aside {
-    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-    let entry = |v: &serde_json::Value| {
+    let v: veylo_base::json::Value = veylo_base::json::from_str(text).unwrap_or_default();
+    let entry = |v: &veylo_base::json::Value| {
         let video = v.as_str().or(v[0].as_str())?;
         Some((video.to_owned(), v[1].as_i64().unwrap_or(0)))
     };
@@ -57,7 +57,7 @@ pub fn set_aside(m: &Media) {
     let text = with(|all| {
         make_room(all);
         all.insert(name(m), (last(m).to_owned(), super::now_secs()));
-        serde_json::to_string(all).unwrap_or_default()
+        veylo_base::json::to_string(all)
     });
     write_soon(backend().data_dir.join(FILE), text);
 }

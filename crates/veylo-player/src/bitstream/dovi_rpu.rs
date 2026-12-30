@@ -23,6 +23,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use veylo_base::log;
 
 use super::{ebsp_from_rbsp, err, rbsp_from_ebsp, BitReader, BitWriter};
 use crate::{HdrMetadata, Packet, Result, VideoCodec, VideoTrackInfo};

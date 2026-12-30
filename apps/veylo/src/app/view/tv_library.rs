@@ -542,7 +542,7 @@ mod tests {
     fn film(kind: &str, name: &str, year: i64) -> Film {
         Arc::new(
             Media::from_json(
-                &serde_json::json!({ "id": name, "type": kind, "name": name, "year": year }),
+                &veylo_base::json!({ "id": name, "type": kind, "name": name, "year": year }),
                 "test",
             )
             .unwrap(),

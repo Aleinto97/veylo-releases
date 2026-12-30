@@ -1563,7 +1563,7 @@ mod tests {
     fn film(n: u32) -> Film {
         Arc::new(
             Media::from_json(
-                &serde_json::json!({"id": format!("tt{n}"), "type": "movie", "name": format!("Film {n}"), "addon_url": "https://catalog.invalid"}),
+                &veylo_base::json!({"id": format!("tt{n}"), "type": "movie", "name": format!("Film {n}"), "addon_url": "https://catalog.invalid"}),
                 "",
             )
             .unwrap(),

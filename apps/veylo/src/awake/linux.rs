@@ -307,8 +307,12 @@ mod tests {
     fn bus(
         kind: u8,
         file: Option<std::fs::File>,
-    ) -> (String, std::thread::JoinHandle<Vec<u8>>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+    ) -> (
+        String,
+        std::thread::JoinHandle<Vec<u8>>,
+        veylo_base::temp::Folder,
+    ) {
+        let dir = veylo_base::temp::folder().unwrap();
         let path = dir.path().join("bus");
         let listener = UnixListener::bind(&path).unwrap();
         let served = std::thread::spawn(move || {
@@ -402,7 +406,11 @@ mod tests {
         let (session, refused, _a) = bus(3, None);
         assert!(screen_saver(&session).is_none());
         refused.join().unwrap();
-        let lock = tempfile::tempfile().unwrap();
+        let lock = veylo_base::temp::file("")
+            .unwrap()
+            .as_file()
+            .try_clone()
+            .unwrap();
         let (system, served, _b) = bus(2, Some(lock));
         let Some(Granted::Lock(held)) = login_service(&system) else {
             panic!("no lock");

@@ -20,7 +20,6 @@
 //! is skipped; nothing panics and allocations are bounded.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::Arc;
 
 use crate::{Packet, SubtitleBitmap};
@@ -1193,12 +1192,7 @@ pub fn inflate_zlib(data: &[u8], max_out: usize) -> Option<Vec<u8>> {
     if !is_zlib(data) || data[1] & 0x20 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(max_out).min(1 << 20));
-    // One byte past the limit tells "exactly full" from "too big".
-    let mut decoder =
-        flate2::read::DeflateDecoder::new(&data[2..]).take((max_out as u64).saturating_add(1));
-    decoder.read_to_end(&mut out).ok()?;
-    (out.len() <= max_out).then_some(out)
+    veylo_base::inflate::bare(&data[2..], max_out).map(|(out, _)| out)
 }
 
 #[cfg(test)]

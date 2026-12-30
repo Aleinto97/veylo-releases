@@ -23,3 +23,5 @@ apps/veylo/src/backend/store.rs ^C:\\{1,2}Users\\{1,2}(Mario Rossi|mrossi)\\
 apps/veylo/src/backend/store.rs ^(torbox|premiumize)=(abcdef0123456789|abcdefgh12345678)$
 # A file name as release groups write them, with an @ in it.
 apps/veylo/src/player/choices.rs ^Film\.2020\.1080p-GROUP@Site\.mkv$
+# Nobody's address, for what looks for addresses to find.
+crates/base/src/pattern/mod.rs ^me@home\.example$

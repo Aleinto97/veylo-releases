@@ -2783,8 +2783,9 @@ impl App {
                                 let done = addons::install_custom(link.clone()).await;
                                 ctx.data_mut(|d| d.remove::<String>(working));
                                 let done = done.map(|_| ());
-                                let why =
-                                    |e: anyhow::Error| backend::redact_diagnostic(&e.to_string());
+                                let why = |e: veylo_base::error::Error| {
+                                    backend::redact_diagnostic(&e.to_string())
+                                };
                                 Msg::Installed(link, done.map_err(why))
                             });
                         }
@@ -3114,7 +3115,7 @@ fn line13(ui: &mut Ui, text: &str, colour: C) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use veylo_base::json;
 
     /// One isolated store for every test here that needs the backend: nothing touches the
     /// owner's real data.
@@ -3236,9 +3237,8 @@ mod tests {
         assert!(!now.auto_next && !now.auto_skip_intro);
         // What is on disk, a moment later, is what a restart reads back.
         backend::flush_writes();
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
-                .unwrap();
+        let saved: json::Value =
+            json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved["stream_language"], "italian");
         assert_eq!(saved["auto_next"], false);
         assert_eq!(saved["auto_skip_intro"], false);

@@ -365,7 +365,7 @@ mod tests {
     use super::*;
 
     fn film(id: &str, kind: &str) -> Film {
-        let raw = serde_json::json!({"id": id, "type": kind, "name": id});
+        let raw = veylo_base::json!({"id": id, "type": kind, "name": id});
         Arc::new(Media::from_json(&raw, "fixture").unwrap())
     }
     fn ids(s: &Shelf) -> Vec<&str> {

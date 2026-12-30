@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
-use crossbeam_channel::{RecvTimeoutError, Sender, TrySendError};
+use veylo_base::channel::{self, RecvTimeoutError, Sender, TrySendError};
 
 use crate::{ColorSpace, TransferFunction};
 
@@ -655,7 +656,7 @@ impl TraceSink {
         );
         out.write_all(line.as_bytes())?;
         let written = line.len() as u64;
-        let (tx, rx) = crossbeam_channel::bounded::<TraceEvent>(TRACE_CHANNEL_DEPTH);
+        let (tx, rx) = channel::bounded::<TraceEvent>(TRACE_CHANNEL_DEPTH);
         let dropped = Arc::new(AtomicU64::new(0));
         let thread_dropped = Arc::clone(&dropped);
         let thread = std::thread::Builder::new()

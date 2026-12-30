@@ -109,10 +109,7 @@ async fn gated(url: String, wait: Duration, queued: bool) -> Option<Packed> {
 /// POST JSON to a fixed public endpoint (e.g. AniList's keyless GraphQL API).
 async fn post_json(url: String, body: Value) -> Option<Value> {
     on_runtime(async move {
-        let response = backend()
-            .http
-            .post(url)
-            .json(&body)
+        let response = veylo_http::json::tell(backend().http.post(url), &body)
             .header(reqwest::header::USER_AGENT, OPEN_UA)
             .timeout(Duration::from_secs(12))
             .send()
@@ -120,7 +117,7 @@ async fn post_json(url: String, body: Value) -> Option<Value> {
             .ok()?
             .error_for_status()
             .ok()?;
-        response.json::<Value>().await.ok()
+        veylo_http::json::read(response).await.ok()
     })
     .await
     .ok()

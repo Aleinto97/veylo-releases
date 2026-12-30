@@ -32,6 +32,7 @@ use std::os::fd::{IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use veylo_base::{library::Library, log};
 
 use super::surface_out;
 
@@ -113,39 +114,28 @@ struct Api {
     /// Required for zero-copy output ([`zero_copy_available`]): the
     /// buffer's coded size and format.
     buffer_describe: Option<BufferDescribeFn>,
-    _media: libloading::Library,
-    _android: Option<libloading::Library>,
 }
 
 impl Api {
     fn load() -> Result<Self, String> {
-        let err = |e: libloading::Error| format!("AImageReader: {e}");
         // SAFETY: system libraries already loaded in every app process;
         // each symbol is cast to its exact `<media/NdkImage*.h>` /
         // `<android/hardware_buffer.h>` signature.
         unsafe {
-            let media = libloading::Library::new("libmediandk.so").map_err(err)?;
-            let android = libloading::Library::new("libandroid.so").ok();
+            let media = Library::open("libmediandk.so")?;
+            let android = Library::open("libandroid.so");
             macro_rules! sym {
                 ($name:literal) => {
-                    *media.get(concat!($name, "\0").as_bytes()).map_err(err)?
+                    media.get($name)?
                 };
             }
-            let buffer_describe = android.as_ref().and_then(|lib| {
-                lib.get::<BufferDescribeFn>(b"AHardwareBuffer_describe\0")
-                    .ok()
-                    .map(|s| *s)
-            });
-            let reader_set_listener = media
-                .get::<ReaderSetListenerFn>(b"AImageReader_setImageListener\0")
-                .ok()
-                .map(|s| *s);
+            let buffer_describe = android.and_then(|lib| lib.get("AHardwareBuffer_describe"));
             Ok(Self {
                 reader_new: sym!("AImageReader_newWithUsage"),
                 reader_get_window: sym!("AImageReader_getWindow"),
                 reader_acquire_next: sym!("AImageReader_acquireNextImage"),
                 reader_delete: sym!("AImageReader_delete"),
-                reader_set_listener,
+                reader_set_listener: media.get("AImageReader_setImageListener").ok(),
                 image_delete: sym!("AImage_delete"),
                 image_delete_async: sym!("AImage_deleteAsync"),
                 image_get_hardware_buffer: sym!("AImage_getHardwareBuffer"),
@@ -153,9 +143,7 @@ impl Api {
                 image_get_width: sym!("AImage_getWidth"),
                 image_get_height: sym!("AImage_getHeight"),
                 image_get_crop_rect: sym!("AImage_getCropRect"),
-                buffer_describe,
-                _media: media,
-                _android: android,
+                buffer_describe: buffer_describe.ok(),
             })
         }
     }

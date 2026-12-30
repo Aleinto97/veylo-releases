@@ -7,8 +7,9 @@
 //! kept its store with SQLite, and stays so: every later version has to take it over, as it has to
 //! take over a real user's older store.
 use rustmedia_core::Core;
-use serde_json::{json, Value};
 use std::path::Path;
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 
@@ -43,7 +44,7 @@ fn seed(dir: &Path) -> Core {
 
 #[test]
 fn seed_store_holds_the_defaults_and_one_saved_film() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = veylo_base::temp::folder().unwrap();
     let core = seed(dir.path());
     let library = run(core.execute(json!({"op": "library"}))).unwrap();
     let items = library["items"].as_array().expect("library items");
@@ -73,7 +74,7 @@ fn seed_store_holds_the_defaults_and_one_saved_film() {
 #[test]
 fn committed_seed_store_opens_and_holds_one_saved_film() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/review-store");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = veylo_base::temp::folder().unwrap();
     for entry in std::fs::read_dir(&fixture)
         .expect("tests/fixtures/review-store")
         .flatten()

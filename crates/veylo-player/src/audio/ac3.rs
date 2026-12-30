@@ -34,6 +34,7 @@
 use super::crc::crc16;
 use super::imdct::Imdct;
 use crate::{AudioFrame, Result};
+use veylo_base::log;
 
 #[path = "ac3_tables.rs"]
 mod ac3_tables;

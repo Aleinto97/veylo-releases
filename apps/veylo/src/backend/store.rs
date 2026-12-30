@@ -373,7 +373,7 @@ pub(super) fn read_json(path: &std::path::Path) -> std::result::Result<Option<Va
         }
         match std::fs::read(path) {
             Ok(bytes) => {
-                return serde_json::from_slice(&bytes)
+                return veylo_base::json::from_slice(&bytes)
                     .map(Some)
                     .map_err(|_| "not valid JSON".to_owned())
             }
@@ -665,7 +665,7 @@ static TRACK_PREFS: Mutex<Option<HashMap<String, TrackPref>>> = Mutex::new(None)
 fn read_track_prefs_from(path: &std::path::Path) -> HashMap<String, TrackPref> {
     let v: Value = std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|t| veylo_base::json::from_str(&t).ok())
         .unwrap_or_default();
     v.as_object()
         .into_iter()
@@ -852,7 +852,7 @@ pub fn redact_diagnostic(line: &str) -> String {
     // Long base64-ish runs are tokens, unless they look like a path or a plain identifier: a token
     // mixes upper case, lower case and digits.
     b64_re()
-        .replace_all(&step, |c: &regex::Captures| {
+        .replace_all(&step, |c: &Found| {
             let run = &c[0];
             let mixed = run.bytes().any(|b| b.is_ascii_uppercase())
                 && run.bytes().any(|b| b.is_ascii_lowercase())
@@ -1199,9 +1199,7 @@ pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
         // One JSON text, or several pasted one after the other (Trakt has a file for films and
         // one for series). Half a file is refused: taken for a list of ids, its series and
         // episodes would become films somebody watched.
-        let parts: std::result::Result<Vec<Value>, _> = serde_json::Deserializer::from_str(text)
-            .into_iter()
-            .collect();
+        let parts: std::result::Result<Vec<Value>, _> = veylo_base::json::several(text).collect();
         for part in parts.unwrap_or_default() {
             json_titles(&part, &mut found);
         }
@@ -1222,7 +1220,7 @@ pub fn parse_watch_history_import(raw: &str) -> Vec<ImportedTitle> {
         .collect();
     let known = header.iter().any(|h| h == "const");
     for line in raw.lines() {
-        let Some(caps) = imdb_re().captures(line) else {
+        let Some(caps) = imdb_re().find(line) else {
             continue;
         };
         let fields = if known { csv_fields(line) } else { Vec::new() };
@@ -1367,7 +1365,7 @@ pub async fn import_history_file(path: PathBuf) -> Result<usize> {
 /// Returns how many changed something here.
 pub async fn import_watch_history(raw: &str) -> Result<usize> {
     let parsed = parse_watch_history_import(raw);
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !parsed.is_empty(),
         tr!("No titles found. Paste a Trakt watched JSON, Veylo export JSON, or IMDb CSV.")
     );
@@ -1404,7 +1402,7 @@ fn current_settings() -> Settings {
 /// A title as JSON that `Media::from_json` reads back unchanged, without a series' episode list
 /// (hundreds of entries nothing reads back from here).
 pub(super) fn media_json(m: &Media) -> Value {
-    let mut o: serde_json::Map<String, Value> = m
+    let mut o: veylo_base::json::Map<String, Value> = m
         .raw
         .as_object()
         .into_iter()
@@ -1486,7 +1484,7 @@ pub fn load_history() -> History {
     let Ok(text) = std::fs::read_to_string(history_path()) else {
         return History::default();
     };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+    let Ok(v) = veylo_base::json::from_str::<Value>(&text) else {
         return History::default();
     };
     let words = |key: &str| {
@@ -1511,7 +1509,7 @@ pub(super) fn save_history(h: &History) {
         .items
         .iter()
         .map(|m| {
-            let mut raw: serde_json::Map<String, Value> = m
+            let mut raw: veylo_base::json::Map<String, Value> = m
                 .raw
                 .as_object()
                 .into_iter()
@@ -1774,7 +1772,7 @@ mod tests {
         };
         let text = settings_json(&custom).to_string();
         assert_eq!(
-            parse_settings(&serde_json::from_str::<Value>(&text).unwrap()),
+            parse_settings(&veylo_base::json::from_str::<Value>(&text).unwrap()),
             custom
         );
         for (curve, gamut) in [("spline", "bt709"), ("reinhard", "auto"), ("hable", "p3")] {
@@ -2048,7 +2046,7 @@ mod tests {
 
     #[test]
     fn settings_that_cannot_be_read_are_kept_aside_and_known_as_lost() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let path = dir.path().join("settings.json");
         let (settings, lost) = read_settings_from(dir.path());
         assert!(!lost && settings == Settings::default(), "none yet");
@@ -2063,7 +2061,7 @@ mod tests {
 
     #[test]
     fn the_subtitle_language_moves_into_the_settings_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         std::fs::write(dir.path().join("subtitle-language"), "italian\n").unwrap();
         let (mut settings, _) = read_settings_from(dir.path());
         assert_eq!(settings.subtitle_language.as_deref(), Some("italian"));

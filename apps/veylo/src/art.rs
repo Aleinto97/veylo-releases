@@ -172,8 +172,8 @@ pub struct Cache {
     /// The last eviction left the cache over its budget (everything was in use).
     over: bool,
     scenes: HashMap<TextureId, Scene>,
-    tx: crossbeam_channel::Sender<Done>,
-    rx: crossbeam_channel::Receiver<Done>,
+    tx: veylo_base::channel::Sender<Done>,
+    rx: veylo_base::channel::Receiver<Done>,
     http: reqwest::Client,
     slots: Arc<tokio::sync::Semaphore>,
     decodes: Arc<tokio::sync::Semaphore>,
@@ -184,7 +184,7 @@ pub struct Cache {
 }
 impl Default for Cache {
     fn default() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = veylo_base::channel::unbounded();
         let disk = backend::try_data_dir().map(|store| crate::kept::pictures(&store));
         // Expired and surplus files go once per launch, off the startup path.
         if let (Some(kept), Ok(runtime)) = (disk.clone(), backend::runtime()) {
@@ -1472,7 +1472,7 @@ mod tests {
 
     #[test]
     fn a_kept_poster_is_shown_at_once_and_changes_when_its_service_has_another() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = crate::kept::pictures(store.path());
         let colour = Arc::new(Mutex::new(40u8));
         let (base, count) = marking_server(colour.clone());
@@ -1531,7 +1531,7 @@ mod tests {
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([200, 40, 40, 255])))
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = crate::kept::pictures(store.path());
         let (dead, good) = (image_server(None), image_server(Some(png.clone())));
         // A picture of the dead server that was saved while it still answered.
@@ -1803,7 +1803,7 @@ mod tests {
                 missing: None,
             },
         );
-        let raw = serde_json::json!({"id": "tt1", "type": "movie", "poster": gone,
+        let raw = veylo_base::json!({"id": "tt1", "type": "movie", "poster": gone,
             "spare_poster": own});
         let film = crate::backend::Media::from_json(&raw, "x").unwrap();
         assert!(cache.poster(&ctx, &film, 300).is_some());

@@ -123,6 +123,7 @@ impl Source {
 #[derive(Clone, Default)]
 pub struct Label {
     text: String,
+    told: OnceLock<Told>,
     tags: OnceLock<Tags>,
 }
 /// The tags of a [`Label`]: what a release says of its languages, its picture and where it is from.
@@ -146,22 +147,22 @@ pub(super) struct Tags {
 impl Label {
     pub(super) fn tags(&self) -> &Tags {
         self.tags.get_or_init(|| {
-            let text = &*spaced(&self.text);
-            let sound = crate::addons::sound_in(text);
+            let sound = crate::addons::sound_in(&spaced(&self.text));
+            let told = *self.told.get_or_init(|| Told::of(&self.text));
             Tags {
                 languages: sound.languages,
                 multi_audio: sound.several,
-                source_tier: source_tier(text),
-                hdr_tier: hdr_tier(text),
-                codec: codec_in(text),
-                ten_bit: dolby_vision().is_match(text) || ten_bit_tag().is_match(text),
-                upscaled: upscaled().is_match(text),
-                trial: text.to_uppercase().contains("FREE TRIAL"),
-                episode: episode_mark().is_match(text),
-                is_3d: is_3d(text),
-                cinema_copy: is_cinema_copy(text),
-                low_source: is_low_source(text),
-                sample: sample_clip().is_match(text),
+                source_tier: source_tier(told),
+                hdr_tier: hdr_tier(told),
+                codec: codec_in(told),
+                ten_bit: told.has(DOLBY_VISION) || told.has(TEN_BIT),
+                upscaled: told.has(UPSCALED),
+                trial: told.has(TRIAL),
+                episode: told.has(EPISODE),
+                is_3d: is_3d(told),
+                cinema_copy: is_cinema_copy(told),
+                low_source: is_low_source(told),
+                sample: told.has(SAMPLE),
             }
         })
     }
@@ -188,7 +189,7 @@ impl From<String> for Label {
     fn from(text: String) -> Self {
         Self {
             text,
-            tags: OnceLock::new(),
+            ..Self::default()
         }
     }
 }
@@ -356,38 +357,114 @@ fn spaced(text: &str) -> Cow<'_, str> {
     }
 }
 
-static_re!(qual_2160, r"(?i)\b2160p\b");
-static_re!(qual_4k, r"(?i)\b(?:4k|uhd)\b");
-static_re!(qual_1440, r"(?i)\b1440p\b");
-static_re!(qual_1080, r"(?i)\b(?:1080p|fhd)\b");
-static_re!(qual_720, r"(?i)\b720p\b");
-static_re!(qual_sd, r"(?i)\b(?:576p|480p|360p|240p)\b");
-
-pub(super) fn find_quality(text: &str) -> Option<&'static str> {
-    let text = &*spaced(text);
-    // "1080p.UHD.BluRay" and "4K.Remaster.1080p" are made from something finer and are none.
-    let smaller = || {
-        [qual_1440(), qual_1080(), qual_720()]
-            .iter()
-            .any(|q| q.is_match(text))
+/// What names and labels are looked through for, all in one go: an add-on offers hundreds of sources.
+macro_rules! told {
+    ($($(#[$doc:meta])* $name:ident = $pattern:expr;)*) => {
+        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+        enum Number { $($name),* }
+        $($(#[$doc])* pub(super) const $name: u64 = 1 << Number::$name as u32;)*
+        const TOLD: &[&str] = &[$($pattern),*];
     };
-    if qual_2160().is_match(text) || qual_4k().is_match(text) && !smaller() {
-        Some("4K")
-    } else if qual_1440().is_match(text) {
-        Some("1440p")
-    } else if qual_1080().is_match(text) {
-        Some("1080p")
-    } else if qual_720().is_match(text) {
-        Some("720p")
-    } else if qual_sd().is_match(text) {
-        Some("SD")
-    } else {
-        None
+}
+const EPISODE_MARK: &str =
+    r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\bEP?[ ._-]?\d{2,3}\b";
+const VIDEO_EXT: &str =
+    r"(?i)\.(?:mkv|mp4|ts|m2ts|mts|avi|mov|webm|wmv|flv|mpg|mpeg)(?:$|[\s\]\)])";
+// The service lacks the file: Torrentio's "[RD download]", others' hourglass or arrow beside its tag.
+const NOT_THERE: &str =
+    r"(?i)\[[^\]\n]*(?:DOWNLOAD|⏳|⬇)[^\]\n]*\]|⏳|\bUNCACHED\b|\bNOT[ ._-]CACHED\b";
+told! {
+    P2160 = r"(?i)\b2160p\b";
+    UHD = r"(?i)\b(?:4k|uhd)\b";
+    P1440 = r"(?i)\b1440p\b";
+    P1080 = r"(?i)\b(?:1080p|fhd)\b";
+    P720 = r"(?i)\b720p\b";
+    SD = r"(?i)\b(?:576p|480p|360p|240p)\b";
+    HDR10_PLUS = r"(?i)\bHDR10(?:\+|[ ._-]?PLUS\b|P\b)";
+    HDR = r"(?i)\b(?:HDR10|HDR|HLG)\b";
+    DOLBY_VISION = r"(?i)\b(?:DV|DOVI|DOLBY[ ._-]?VISION)\b";
+    TEN_BIT = r"(?i)\b(?:10[ ._-]?BITS?|HI10P?|HI(?:422|444)P{0,2}|MAIN[ ._-]?10)\b";
+    REMUX = r"(?i)REMUX\b";
+    BLURAY = r"(?i)\b(?:BLU[ ._-]?RAY|BDRIP|BRRIP|BDREMUX|BD(?:25|50|66|100))\b";
+    WEB_DL = r"(?i)\bWEB(?:[ ._-]?DL)?\b";
+    WEB_RIP = r"(?i)\bWEB[ ._-]?RIP\b";
+    LOW_SOURCE = r"(?i)\b(?:HDTV|PDTV|DVDRIP|DVDSCR|HDCAM|CAM|TS|HDTS|TELESYNC|TC|SCREENER)\b";
+    /// Filmed or copied in a cinema, pre-release screener, or hardcoded foreign-sub leak: never Play's
+    /// choice, whatever resolution the name claims ("1080p TS" / "1080p HDTS" is a camera copy).
+    CINEMA_COPY = r"(?i)\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|CAM|HD[ ._-]?TS|TS|TELESYNC|HD[ ._-]?TC|TELECINE|DVD[ ._-]?SCR|SCREENER|WORKPRINT|R5|KORSUB|HARD[ ._-]?SUB(?:S|BED)?|HC[ ._-]?(?:HDRIP|WEBRIP|WEB|1080P|720P|2160P|X264|X265))\b";
+    VIDEO_FILE = VIDEO_EXT;
+    AV1 = r"(?i)\bAV1\b";
+    HEVC = r"(?i)\b(?:HEVC|[HX][ ._-]?265)\b";
+    AVC = r"(?i)\b(?:AVC|[HX][ ._-]?264)\b";
+    VP9 = r"(?i)\bVP9\b";
+    OLDER_CODEC = r"(?i)\b(?:VC-?1|MPEG-?[24]|XVID|DIVX)\b";
+    LOST_CODEC = r"(?i)\bWMV\b";
+    /// Resolution or HDR made up after the fact: AI upscales and SDR regraded to HDR.
+    UPSCALED = r"(?i)\b(?:AI[ ._-]?)?UPSCALE(?:D|S)?\b|\bUPSCL\b|\bAI[ ._-]?(?:ENHANCED|REMASTER(?:ED)?)\b|\bREGRADED?\b|\bSDR[ ._-]?TO[ ._-]?HDR\b|\bFAKE[ ._-]?HDR\b";
+    EPISODE = EPISODE_MARK;
+    SEASON = r"(?i)\bS\d{1,2}\b|\b(?:SEASONS?|STAGION[EI])[ ._-]?\d|\bCOMPLETE\b";
+    UNCACHED = NOT_THERE;
+    // Release tags used by Torrentio, AIOStreams and their upstream scrapers.
+    STEREO = r"(?i)\b(?:3[ .-]?D|(?:H(?:ALF)?|F(?:ULL)?)[ .-]?(?:SBS|OU|TAB)|SIDE[ .-]BY[ .-]SIDE|TOP[ .-](?:AND[ .-])?BOTTOM|OVER[ .-]UNDER|STEREOSCOPIC)\b";
+    SBS = r"(?i)\b(?:SBS|TAB)\b";
+    SAMPLE = r"(?i)\bSAMPLE\b";
+    TRIAL = r"(?i)FREE TRIAL";
+}
+/// Those of them a text has.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Told {
+    /// As it is written, with spaces for what stands for them, and without a video file's ending: an
+    /// MPEG-TS `.ts` file is no Telesync (`TS`).
+    written: u64,
+    spaced: u64,
+    bare: u64,
+}
+impl Told {
+    pub fn of(text: &str) -> Self {
+        static ALL: OnceLock<Patterns> = OnceLock::new();
+        let all = ALL.get_or_init(|| Patterns::new(TOLD));
+        let written = all.which(text);
+        let with_spaces = spaced(text);
+        let spaced = match &with_spaces {
+            Cow::Borrowed(_) => written,
+            Cow::Owned(text) => all.which(text),
+        };
+        let bare = match spaced & VIDEO_FILE {
+            0 => spaced,
+            _ => all.which(&without_video_ext(&with_spaces)),
+        };
+        Self {
+            written,
+            spaced,
+            bare,
+        }
+    }
+    pub fn has(self, tag: u64) -> bool {
+        self.spaced & tag != 0
+    }
+}
+impl From<&str> for Told {
+    fn from(text: &str) -> Self {
+        Self::of(text)
     }
 }
 
-pub(super) fn find_hdr(text: &str) -> Option<&'static str> {
-    match hdr_tier(text) {
+pub(super) fn find_quality(told: impl Into<Told>) -> Option<&'static str> {
+    let told = told.into();
+    // "1080p.UHD.BluRay" and "4K.Remaster.1080p" are made from something finer and are none.
+    let smaller = P1440 | P1080 | P720;
+    Some(match told {
+        _ if told.has(P2160) || told.has(UHD) && !told.has(smaller) => "4K",
+        _ if told.has(P1440) => "1440p",
+        _ if told.has(P1080) => "1080p",
+        _ if told.has(P720) => "720p",
+        _ if told.has(SD) => "SD",
+        _ => return None,
+    })
+}
+
+pub(super) fn find_hdr(told: impl Into<Told>) -> Option<&'static str> {
+    match hdr_tier(told.into()) {
         3 => Some("HDR10+"),
         2 => Some("HDR"),
         1 => Some("DV"),
@@ -415,55 +492,13 @@ pub(super) fn binary_size(bytes: f64) -> String {
     }
 }
 
-static_re!(hdr10_plus, r"(?i)\bHDR10(?:\+|[ ._-]?PLUS\b|P\b)");
-static_re!(hdr_any, r"(?i)\b(?:HDR10|HDR|HLG)\b");
-static_re!(dolby_vision, r"(?i)\b(?:DV|DOVI|DOLBY[ ._-]?VISION)\b");
-static_re!(remux, r"(?i)REMUX\b");
-static_re!(
-    bluray,
-    r"(?i)\b(?:BLU[ ._-]?RAY|BDRIP|BRRIP|BDREMUX|BD(?:25|50|66|100))\b"
-);
-static_re!(web_dl, r"(?i)\bWEB(?:[ ._-]?DL)?\b");
-static_re!(web_rip, r"(?i)\bWEB[ ._-]?RIP\b");
-static_re!(
-    low_source,
-    r"(?i)\b(?:HDTV|PDTV|DVDRIP|DVDSCR|HDCAM|CAM|TS|HDTS|TELESYNC|TC|SCREENER)\b"
-);
-// Filmed or copied in a cinema, pre-release screener, or hardcoded foreign-sub leak: never Play's
-// choice, whatever resolution the name claims ("1080p TS" / "1080p HDTS" is a camera copy).
-// Container extensions (`.ts`, `.mkv`, `.mp4`, ...) are stripped before testing so MPEG-TS
-// `.ts` filenames are never confused with Telesync (`TS`) release tags.
-static_re!(
-    video_ext_suffix,
-    r"(?i)\.(?:mkv|mp4|ts|m2ts|mts|avi|mov|webm|wmv|flv|mpg|mpeg)(?:$|[\s\]\)])"
-);
-static_re!(
-    cinema_copy,
-    r"(?i)\b(?:HD[ ._-]?CAM|CAM[ ._-]?RIP|CAM|HD[ ._-]?TS|TS|TELESYNC|HD[ ._-]?TC|TELECINE|DVD[ ._-]?SCR|SCREENER|WORKPRINT|R5|KORSUB|HARD[ ._-]?SUB(?:S|BED)?|HC[ ._-]?(?:HDRIP|WEBRIP|WEB|1080P|720P|2160P|X264|X265))\b"
-);
+static_re!(video_ext_suffix, VIDEO_EXT);
+static_re!(episode_mark, EPISODE_MARK);
+static_re!(not_cached, NOT_THERE);
 // What is not the film itself: what comes with it, half of it ("CD1", "2CD"), or jokes told over it.
 static_re!(
     extra_clip,
     r"(?i)\b(?:TRAILER|TEASER|FEATURETTE|DELETED[ ._-]?SCENES?|BEHIND[ ._-]?THE[ ._-]?SCENES|MAKING[ ._-]?OF|BONUS[ ._-]?FEATURES?|NCOP|NCED|RIFFTRAX|CD[ ._-]?[1-9]|[2-9][ ._-]?CDS?)\b"
-);
-static_re!(av1, r"(?i)\bAV1\b");
-// Resolution or HDR made up after the fact: AI upscales and SDR regraded to HDR.
-static_re!(
-    upscaled,
-    r"(?i)\b(?:AI[ ._-]?)?UPSCALE(?:D|S)?\b|\bUPSCL\b|\bAI[ ._-]?(?:ENHANCED|REMASTER(?:ED)?)\b|\bREGRADED?\b|\bSDR[ ._-]?TO[ ._-]?HDR\b|\bFAKE[ ._-]?HDR\b"
-);
-static_re!(hevc, r"(?i)\b(?:HEVC|[HX][ ._-]?265)\b");
-static_re!(avc, r"(?i)\b(?:AVC|[HX][ ._-]?264)\b");
-static_re!(vp9, r"(?i)\bVP9\b");
-static_re!(older_codec, r"(?i)\b(?:VC-?1|MPEG-?[24]|XVID|DIVX)\b");
-static_re!(unplayable_codec, r"(?i)\bWMV\b");
-static_re!(
-    episode_mark,
-    r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}\b|\b\d{1,2}x\d{2,3}\b|\bEP?[ ._-]?\d{2,3}\b"
-);
-static_re!(
-    season_pack,
-    r"(?i)\bS\d{1,2}\b|\b(?:SEASONS?|STAGION[EI])[ ._-]?\d|\bCOMPLETE\b"
 );
 // "The.Matrix.Complete.Edition.1999": a film's edition name, not a complete-series pack.
 static_re!(
@@ -472,55 +507,34 @@ static_re!(
 );
 static_re!(release_year, r"\b(?:19|20)\d{2}\b");
 static_re!(html_tag, "<[^>]+>");
-// The service lacks the file: Torrentio's "[RD download]", others' hourglass or arrow beside its tag.
-static_re!(
-    not_cached,
-    r"(?i)\[[^\]\n]*(?:DOWNLOAD|⏳|⬇)[^\]\n]*\]|⏳|\bUNCACHED\b|\bNOT[ ._-]CACHED\b"
-);
-// Release tags used by Torrentio, AIOStreams and their upstream scrapers.
-static_re!(
-    stereo_video,
-    r"(?i)\b(?:3[ .-]?D|(?:H(?:ALF)?|F(?:ULL)?)[ .-]?(?:SBS|OU|TAB)|SIDE[ .-]BY[ .-]SIDE|TOP[ .-](?:AND[ .-])?BOTTOM|OVER[ .-]UNDER|STEREOSCOPIC)\b"
-);
-static_re!(stereo_tag, r"(?i)\b(?:SBS|TAB)\b");
 
-pub(super) fn is_3d(label: &str) -> bool {
-    let label = spaced(label);
+pub(super) fn is_3d(told: impl Into<Told>) -> bool {
+    let told = told.into();
     // (On an episode SBS is the channel it was on.)
-    stereo_video().is_match(&label)
-        || stereo_tag().is_match(&label) && !episode_mark().is_match(&label)
+    told.has(STEREO) || told.has(SBS) && !told.has(EPISODE)
 }
 
 static_re!(size_label, r"(?i)(?:💾\s*)?(\d[\d.,]*)\s*([KMGT]i?B)\b");
 
 /// HDR10+ (3), HDR10/HDR/HLG (2), Dolby Vision alone (1), SDR (0); "DV HDR10" counts as HDR10.
-pub(super) fn hdr_tier(text: &str) -> u8 {
-    let text = &*spaced(text);
-    if hdr10_plus().is_match(text) {
-        3
-    } else if hdr_any().is_match(text) {
-        2
-    } else if dolby_vision().is_match(text) {
-        1
-    } else {
-        0
+fn hdr_tier(told: Told) -> u8 {
+    match told {
+        _ if told.has(HDR10_PLUS) => 3,
+        _ if told.has(HDR) => 2,
+        _ if told.has(DOLBY_VISION) => 1,
+        _ => 0,
     }
 }
 /// Remux (4), WEB-DL (3), WEBRip (2), unlabelled (1), HDTV/DVD/cam (0); a Blu-ray re-encode is None.
-pub(super) fn source_tier(text: &str) -> Option<u8> {
-    let text = &*spaced(text);
-    if remux().is_match(text) {
-        Some(4)
-    } else if bluray().is_match(text) {
-        None
-    } else if web_rip().is_match(text) {
-        Some(2)
-    } else if web_dl().is_match(text) {
-        Some(3)
-    } else if is_low_source(text) {
-        Some(0)
-    } else {
-        Some(1)
+pub(super) fn source_tier(told: impl Into<Told>) -> Option<u8> {
+    let told = told.into();
+    match told {
+        _ if told.has(REMUX) => Some(4),
+        _ if told.has(BLURAY) => None,
+        _ if told.has(WEB_RIP) => Some(2),
+        _ if told.has(WEB_DL) => Some(3),
+        _ if is_low_source(told) => Some(0),
+        _ => Some(1),
     }
 }
 
@@ -531,8 +545,8 @@ pub(super) fn without_video_ext(label: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// HDTV / DVD rip / cam style tags in the release name (extension aside).
-pub(super) fn is_low_source(label: &str) -> bool {
-    low_source().is_match(&without_video_ext(&spaced(label)))
+pub(super) fn is_low_source(told: impl Into<Told>) -> bool {
+    told.into().bare & LOW_SOURCE != 0
 }
 /// The video codecs Play tells apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,18 +560,18 @@ pub(super) enum Codec {
     /// One that nothing here decodes (Windows Media, Microsoft's MPEG-4).
     Lost,
 }
-pub(super) fn codec_in(text: &str) -> Option<Codec> {
-    let text = &*spaced(text);
+pub(super) fn codec_in(told: impl Into<Told>) -> Option<Codec> {
+    let told = told.into();
     [
-        (av1(), Codec::Av1),
-        (hevc(), Codec::Hevc),
-        (avc(), Codec::H264),
-        (vp9(), Codec::Vp9),
-        (older_codec(), Codec::Older),
-        (unplayable_codec(), Codec::Lost),
+        (AV1, Codec::Av1),
+        (HEVC, Codec::Hevc),
+        (AVC, Codec::H264),
+        (VP9, Codec::Vp9),
+        (OLDER_CODEC, Codec::Older),
+        (LOST_CODEC, Codec::Lost),
     ]
     .into_iter()
-    .find_map(|(tag, codec)| tag.is_match(text).then_some(codec))
+    .find_map(|(tag, codec)| told.has(tag).then_some(codec))
 }
 
 /// The file's codec: its header's where Play's check read one, else its label's.
@@ -582,8 +596,8 @@ pub(super) fn effective_codec_tier(s: &Source) -> u8 {
     }
 }
 
-pub(super) fn is_cinema_copy(label: &str) -> bool {
-    cinema_copy().is_match(&without_video_ext(&spaced(label)))
+pub(super) fn is_cinema_copy(told: impl Into<Told>) -> bool {
+    told.into().bare & CINEMA_COPY != 0
 }
 
 /// True when `s` is a non-feature extra (trailer, featurette, making-of, anime NCOP/NCED)
@@ -608,15 +622,15 @@ pub(super) fn is_extra_clip_for(s: &Source, titles: &[String], episode_titles: &
                     .any(|a| w.eq_ignore_ascii_case(a))
             })
     };
-    let mut told = extra_clip().find_iter(&name);
-    told.any(|m| !comes_along(&name[..m.start()]))
+    let mut told = extra_clip().find_all(&name);
+    told.any(|m| !comes_along(m.before()))
         && !(titles.iter().chain(episode_titles)).any(|t| extra_clip().is_match(t))
 }
 
 /// The size in the add-on's label ("💾 45.3 GB" preferred): text as written, and bytes.
 pub(super) fn labelled_size(text: &str) -> Option<(String, u64)> {
     let all: Vec<_> = size_label()
-        .captures_iter(text)
+        .find_all(text)
         .filter(|c| c[1].chars().any(|d| ('1'..='9').contains(&d)))
         .collect();
     let c = all
@@ -682,19 +696,20 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         s(v, "description"),
         s(v, "name")
     ));
-    // Add-ons write the torrent's name on its own line (the file name, if any, on another).
-    let pack_text = complete_edition()
-        .replace_all(
-            &format!("{name}\n{}\n{}", s(v, "title"), s(v, "description")),
-            " ",
-        )
-        .into_owned();
-    let pack_label = complete_edition().replace_all(&label, " ");
-    let pack = pack_text
-        .lines()
-        .any(|line| season_pack().is_match(line) && !episode_mark().is_match(line))
-        || (!episode_mark().is_match(&pack_label) && season_pack().is_match(&pack_label));
-    let uncached = not_cached().is_match(&name);
+    let told = Told::of(&label);
+    // Add-ons write the torrent's name on its own line (the file name, if any, on another). What none of
+    // the label's words says is in none of its lines.
+    let is_pack = || {
+        let text = format!("{name}\n{}\n{}", s(v, "title"), s(v, "description"));
+        let of_season = |text: &str| {
+            let written = Told::of(text).written;
+            written & SEASON != 0 && written & EPISODE == 0
+        };
+        let without_editions = |text| complete_edition().replace_all(text, " ");
+        without_editions(&text).lines().any(of_season) || of_season(&without_editions(&label))
+    };
+    let pack = told.written & SEASON != 0 && is_pack();
+    let uncached = told.written & UNCACHED != 0 && not_cached().is_match(&name);
     Source {
         addon: addon.to_owned(),
         uncached,
@@ -709,8 +724,8 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         labelled_bytes: labelled.as_ref().map(|l| l.1),
         pack,
         spread: None,
-        quality: find_quality(&label),
-        hdr: find_hdr(&label),
+        quality: find_quality(told),
+        hdr: find_hdr(told),
         kind,
         headers,
         url: if kind == SourceKind::Direct {
@@ -718,7 +733,11 @@ pub(super) fn source_of(addon: &str, v: &Value) -> Source {
         } else {
             String::new()
         },
-        label: label.into(),
+        label: Label {
+            text: label,
+            told: told.into(),
+            tags: OnceLock::new(),
+        },
         ..Source::default()
     }
 }
@@ -815,7 +834,7 @@ async fn on_source_runtime<T: Send + 'static>(
         .join_next()
         .await
         .expect("source task")
-        .map_err(|error| anyhow!("Background source task failed: {error}"))
+        .map_err(|error| error!("Background source task failed: {error}"))
 }
 
 /// How long Play waits for the slower add-ons once one has answered with sources it can play.
@@ -1115,8 +1134,6 @@ pub fn play_order_for(
     .order(sources)
 }
 
-static_re!(sample_clip, r"(?i)\bSAMPLE\b");
-
 /// Extensions that are never directly playable video streams (archives, disc images, text/subtitles).
 fn non_video_filename(name: &str) -> bool {
     let ext = name
@@ -1363,11 +1380,6 @@ impl Shows {
         })
     }
 }
-
-static_re!(
-    ten_bit_tag,
-    r"(?i)\b(?:10[ ._-]?BITS?|HI10P?|HI(?:422|444)P{0,2}|MAIN[ ._-]?10)\b"
-);
 
 /// Whether a source's video is 10-bit: as its header says, where Play's check read one that does.
 /// Else any HDR or Dolby Vision picture is, and so is a release tagged 10bit / Hi10P; untagged SDR
@@ -2364,8 +2376,7 @@ fn similar_size(x: u64, y: u64) -> bool {
 /// Opaque identity of a source for probe caching and release deduplication: hashes both URL and
 /// effective request headers so distinct auth contexts never share a cached probe or resolved URL.
 pub(super) fn probe_key(src: &Source) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
+    let mut h = crate::secrets::Sum::new();
     h.update(src.url.as_bytes());
     let mut headers: Vec<(&str, &str)> = src
         .headers
@@ -2387,7 +2398,7 @@ pub(super) fn probe_key(src: &Source) -> String {
 fn same_file(a: &Source, b: &Source) -> bool {
     static_re!(service_tag, r"\[(?:RD|AD|PM|TB|DL|OC|ED|PKP|SN|ST)\b");
     let exact = |s: &Source| s.size_bytes.filter(|_| s.declared_size);
-    let service = |s: &Source| service_tag().find(&s.name).map(|m| m.as_str().to_owned());
+    let service = |s: &Source| service_tag().find(&s.name).map(|m| m[0].to_owned());
     exact(a).is_some()
         && exact(a) == exact(b)
         && service(a).is_some()
@@ -5139,8 +5150,8 @@ mod audit {
     fn ranking_audit() {
         let path = std::env::var("VEYLO_AUDIT")
             .expect("VEYLO_AUDIT: a saved list of titles and their streams");
-        let all: serde_json::Map<String, Value> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let all: veylo_base::json::Map<String, Value> =
+            veylo_base::json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         for (key, t) in &all {
             let (name, year, series) = (
                 s(t, "name"),

@@ -34,8 +34,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
+use veylo_base::channel::{self, Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
 
 use crate::audio::{
     clamp_audio_delay, clamp_volume, AudioCounters, AudioDecoder, AudioDspSettings, AudioOutput,
@@ -1181,7 +1182,7 @@ impl PlayerHandle {
     /// Fails once the engine stopped or when the worker does not answer
     /// within two seconds.
     pub fn capture_cpu_frame(&self) -> Result<Option<VideoFrame>> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = channel::bounded(1);
         self.send(EngineCommand::CaptureCpuFrame(FrameReply(tx)))?;
         rx.recv_timeout(CAPTURE_TIMEOUT).map_err(|e| match e {
             RecvTimeoutError::Timeout => PlayerError::Io(std::io::Error::new(
@@ -1794,9 +1795,9 @@ fn build_worker_with(
         demuxer
     };
 
-    let (frame_tx, frame_rx) = crossbeam_channel::bounded(FRAME_CHANNEL_DEPTH);
-    let (state_tx, state_rx) = crossbeam_channel::bounded(STATE_CHANNEL_DEPTH);
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (frame_tx, frame_rx) = channel::bounded(FRAME_CHANNEL_DEPTH);
+    let (state_tx, state_rx) = channel::bounded(STATE_CHANNEL_DEPTH);
+    let (cmd_tx, cmd_rx) = channel::unbounded();
     let shared: SharedState = Arc::new(Mutex::new(Arc::new(EngineState::default())));
     let diagnostics = Arc::new(Mutex::new(PlaybackDiagnostics::default()));
     let bitmap: SharedBitmap = Arc::new(Mutex::new(None));
@@ -3240,10 +3241,17 @@ impl MediaMeta {
 
 /// Windows: asks for 1 ms timer resolution while the worker runs, so its
 /// short sleeps until a picture is due are not rounded up to the 15.6 ms
-/// default tick. Loaded from `winmm.dll` at run time; a no-op without it.
+/// default tick.
 #[cfg(windows)]
 struct TimerResolution {
-    winmm: Option<libloading::Library>,
+    granted: bool,
+}
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(milliseconds: u32) -> u32;
+    fn timeEndPeriod(milliseconds: u32) -> u32;
 }
 
 #[cfg(windows)]
@@ -3251,34 +3259,18 @@ impl TimerResolution {
     const PERIOD_MS: u32 = 1;
 
     fn begin() -> Self {
-        type TimePeriod = unsafe extern "system" fn(u32) -> u32;
-        // SAFETY: winmm.dll is a system library whose initialisers are
-        // safe to run; `timeBeginPeriod` has this signature and only takes
-        // a period (TIMERR_NOERROR = 0 on success).
-        let winmm = unsafe {
-            let Ok(lib) = libloading::Library::new("winmm.dll") else {
-                return Self { winmm: None };
-            };
-            let began = lib
-                .get::<TimePeriod>(b"timeBeginPeriod\0")
-                .is_ok_and(|begin| begin(Self::PERIOD_MS) == 0);
-            began.then_some(lib)
-        };
-        Self { winmm }
+        // SAFETY: only takes a period (TIMERR_NOERROR = 0 on success).
+        let granted = unsafe { timeBeginPeriod(Self::PERIOD_MS) } == 0;
+        Self { granted }
     }
 }
 
 #[cfg(windows)]
 impl Drop for TimerResolution {
     fn drop(&mut self) {
-        type TimePeriod = unsafe extern "system" fn(u32) -> u32;
-        if let Some(lib) = &self.winmm {
+        if self.granted {
             // SAFETY: matches the successful `timeBeginPeriod` call above.
-            unsafe {
-                if let Ok(end) = lib.get::<TimePeriod>(b"timeEndPeriod\0") {
-                    end(Self::PERIOD_MS);
-                }
-            }
+            unsafe { timeEndPeriod(Self::PERIOD_MS) };
         }
     }
 }
@@ -3642,10 +3634,12 @@ impl Worker {
         let Some(arrivals) = arrivals.flatten() else {
             return self.cmd_rx.recv_timeout(time);
         };
-        crossbeam_channel::select! {
-            recv(self.cmd_rx) -> cmd => cmd.map_err(|_| RecvTimeoutError::Disconnected),
-            recv(arrivals) -> _ => Err(RecvTimeoutError::Timeout),
-            default(time) => Err(RecvTimeoutError::Timeout),
+        match channel::first(&[&self.cmd_rx, &arrivals], Some(Instant::now() + time)) {
+            Some(0) => self.cmd_rx.recv_timeout(Duration::ZERO),
+            _ => {
+                let _ = arrivals.try_recv();
+                Err(RecvTimeoutError::Timeout)
+            }
         }
     }
 
@@ -4585,7 +4579,7 @@ impl Worker {
         let r = &mut self.diag.snap.rebuffer;
         r.reconnect_attempts = r.reconnect_attempts.saturating_add(1);
         // It may take a minute, and whoever watches presses pause meanwhile.
-        let (tell, coming) = crossbeam_channel::bounded(1);
+        let (tell, coming) = channel::bounded(1);
         let attempt = Arc::clone(&reopen);
         let (at, quality) = (self.place(), self.demuxer.quality());
         let thread = thread::Builder::new().name("veylo-reopen".into());
@@ -5196,7 +5190,7 @@ impl Worker {
     /// so a helper thread does it and [`Worker::poll_external_load`] takes
     /// the result. A newer load replaces one still under way.
     fn load_external_async(&mut self, file: SubtitleFile) {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = channel::bounded(1);
         let job = file.clone();
         let spawned = thread::Builder::new()
             .name("veylo-subload".into())
@@ -7274,7 +7268,7 @@ impl Worker {
             &self.state.hwdec,
             stalls,
         );
-        if log::log_enabled!(target: "veylo_player::diag", log::Level::Info) {
+        if log::is_heard(log::Level::Info) {
             log::info!(target: "veylo_player::diag", "{line}");
         } else {
             eprintln!("veylo_player::diag {line}");
@@ -9865,8 +9859,8 @@ mod tests {
 
     #[test]
     fn a_worker_panic_publishes_a_final_state() {
-        let (entered_tx, entered) = crossbeam_channel::unbounded();
-        let (release, release_rx) = crossbeam_channel::unbounded();
+        let (entered_tx, entered) = channel::unbounded();
+        let (release, release_rx) = channel::unbounded();
         let decoder = Box::new(PanicDecoder {
             entered: entered_tx,
             release: release_rx,
@@ -10047,7 +10041,7 @@ mod tests {
         w.last_cpu_missed = true;
         let mut keep = Vec::new();
         for _ in 0..3 {
-            let (tx, rx) = crossbeam_channel::bounded(1);
+            let (tx, rx) = channel::bounded(1);
             keep.push(rx);
             w.handle_command(EngineCommand::CaptureCpuFrame(FrameReply(tx)));
         }
@@ -10605,7 +10599,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
 
     #[test]
     fn newest_items_win_on_full_channels() {
-        let (tx, rx) = crossbeam_channel::bounded(2);
+        let (tx, rx) = channel::bounded(2);
         assert_eq!(send_newest(&tx, &rx, 1), 0);
         assert_eq!(send_newest(&tx, &rx, 2), 0);
         assert_eq!(send_newest(&tx, &rx, 3), 1);
@@ -11312,7 +11306,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
         while frames.try_recv().is_ok() {}
         assert!(matches!(
             frames.recv_timeout(Duration::from_millis(200)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            Err(channel::RecvTimeoutError::Disconnected)
         ));
         let last = states.try_iter().last().expect("final state");
         assert!(!last.loaded);
@@ -11704,7 +11698,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
     }
 
     fn capture(w: &mut Worker) -> Receiver<Option<VideoFrame>> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = channel::bounded(1);
         let _ = w.handle_command(EngineCommand::CaptureCpuFrame(FrameReply(tx)));
         rx
     }
@@ -11805,8 +11799,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
             "buffer reused"
         );
 
-        let (tx, _rx) = crossbeam_channel::bounded(1);
-        let (other, _orx) = crossbeam_channel::bounded(1);
+        let (tx, _rx) = channel::bounded(1);
+        let (other, _orx) = channel::bounded(1);
         let reply = FrameReply(tx);
         assert_eq!(reply, reply.clone());
         assert_ne!(reply, FrameReply(other));
@@ -13455,7 +13449,7 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
 
     #[test]
     fn state_outlet_stops_copying_for_a_host_that_never_reads() {
-        let (tx, rx) = crossbeam_channel::bounded(STATE_CHANNEL_DEPTH);
+        let (tx, rx) = channel::bounded(STATE_CHANNEL_DEPTH);
         let mut out = StateOutlet::new(tx, rx.clone());
         let t0 = Instant::now();
         let mut made = 0;

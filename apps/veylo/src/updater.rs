@@ -11,12 +11,12 @@
 //! Files and folders are named as the Dioxus and Flutter clients named them, so a release installs
 //! over either of them. Only public release metadata is fetched: no account, key or setting is ever
 //! sent.
-use anyhow::{anyhow, Context, Result};
 #[cfg(not(target_os = "android"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use veylo_base::error::{error, Context, Result};
 
 mod signed;
 
@@ -99,7 +99,7 @@ const SIGNATURE: &str = "SHA256SUMS.txt.sig";
 
 /// Read a `releases/latest` answer: is `tag_name` newer than `current`, with `asset` on GitHub's
 /// hosts, and signed? Whatever is missing, nothing is offered.
-fn offer(v: &serde_json::Value, asset: &str, current: &str) -> Option<Offer> {
+fn offer(v: &veylo_base::json::Value, asset: &str, current: &str) -> Option<Offer> {
     let version = v["tag_name"].as_str()?.trim_start_matches('v').to_owned();
     if !newer(&version, current) {
         return None;
@@ -130,7 +130,7 @@ fn signed_checksum(
 ) -> Result<String> {
     signed::check(list.as_bytes(), signature, key)?;
     let of = list.lines().next().and_then(|l| l.strip_prefix("# Veylo "));
-    anyhow::ensure!(of.map(str::trim) == Some(version), "another release's list");
+    veylo_base::ensure!(of.map(str::trim) == Some(version), "another release's list");
     parse_sha256sums(list, asset).context("the list lacks the file")
 }
 /// The key that signs releases: Veylo's own, and for CI's stand-in for GitHub the one it names.
@@ -438,7 +438,7 @@ async fn fetch_latest(asset: &str) -> std::result::Result<Option<Release>, ()> {
         .bytes()
         .await
         .map_err(|_| ())?;
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(v) = veylo_base::json::from_slice::<veylo_base::json::Value>(&body) else {
         return Err(());
     };
     let Some(offer) = offer(&v, asset, RUNNING_VERSION) else {
@@ -490,7 +490,6 @@ async fn download(url: String, to: PathBuf, expected_sha256: String) -> Result<(
 
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 fn file_matches_sha256(path: &std::path::Path, expected_sha256: &str) -> bool {
-    use sha2::{Digest, Sha256};
     use std::io::Read;
     let expected = expected_sha256.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -499,7 +498,7 @@ fn file_matches_sha256(path: &std::path::Path, expected_sha256: &str) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    let mut hasher = Sha256::new();
+    let mut hasher = crate::secrets::Sum::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         match f.read(&mut buf) {
@@ -514,25 +513,24 @@ fn file_matches_sha256(path: &std::path::Path, expected_sha256: &str) -> bool {
 /// A file on its way: what is here of it, and the digest of that much.
 struct Partial {
     file: std::fs::File,
-    digest: sha2::Sha256,
+    digest: crate::secrets::Sum,
     written: u64,
 }
 /// Why a download stopped before its end.
 enum Stopped {
     /// The line broke, or the server did not answer: worth going on.
     Line,
-    For(anyhow::Error),
+    For(veylo_base::error::Error),
 }
 impl Partial {
     /// Asks for what is missing and takes it in, to the end if the line lasts.
     async fn go_on(&mut self, url: &str) -> std::result::Result<(), Stopped> {
-        use sha2::Digest;
         use std::io::{Seek, Write};
-        let refused = || Stopped::For(anyhow!(tr!("Couldn't download the update")));
+        let refused = || Stopped::For(error!(tr!("Couldn't download the update")));
         let unsaved = |e: std::io::Error| {
-            Stopped::For(anyhow::Error::new(e).context(tr!("Couldn't save the update")))
+            Stopped::For(veylo_base::error::Error::new(e).context(tr!("Couldn't save the update")))
         };
-        let too_large = || Stopped::For(anyhow!(tr!("The update file is unexpectedly large.")));
+        let too_large = || Stopped::For(error!(tr!("The update file is unexpectedly large.")));
         let mut ask = client().get(url);
         if self.written > 0 {
             ask = ask.header("range", format!("bytes={}-", self.written));
@@ -545,7 +543,7 @@ impl Partial {
                 // All of it from the start (again).
                 self.file.set_len(0).map_err(unsaved)?;
                 self.file.rewind().map_err(unsaved)?;
-                (self.digest, self.written) = (sha2::Sha256::new(), 0);
+                (self.digest, self.written) = (crate::secrets::Sum::new(), 0);
             }
             206 => {
                 let range = answer.headers().get("content-range");
@@ -582,9 +580,8 @@ const GO_ON_AFTER: [u64; 6] = [1, 2, 5, 10, 20, 30];
 const WITHOUT_ANY: usize = 2;
 
 async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -> Result<()> {
-    use sha2::Digest;
     let expected = expected_sha256.trim().to_ascii_lowercase();
-    anyhow::ensure!(
+    veylo_base::ensure!(
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
         tr!("Update refused: missing verified SHA-256 checksum.")
     );
@@ -600,11 +597,11 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
     let _ = std::fs::remove_file(&part);
     let mut partial = Partial {
         file: std::fs::File::create(&part).context(tr!("Couldn't save the update"))?,
-        digest: sha2::Sha256::new(),
+        digest: crate::secrets::Sum::new(),
         written: 0,
     };
     // Whatever goes wrong, nothing half-made stays.
-    let failed = |why: anyhow::Error| {
+    let failed = |why: veylo_base::error::Error| {
         let _ = std::fs::remove_file(&part);
         Err(why)
     };
@@ -627,7 +624,7 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
             GO_ON_AFTER.len()
         };
         let Some(wait) = GO_ON_AFTER[..most].get(in_a_row) else {
-            return failed(anyhow!(match had {
+            return failed(error!(match had {
                 0 => tr!("Couldn't download the update"),
                 _ => tr!("The download was interrupted"),
             }));
@@ -635,16 +632,16 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
         tokio::time::sleep(Duration::from_secs(*wait)).await;
     }
     if let Err(e) = partial.file.sync_all() {
-        return failed(anyhow::Error::new(e).context(tr!("Couldn't save the update")));
+        return failed(veylo_base::error::Error::new(e).context(tr!("Couldn't save the update")));
     }
     drop(partial.file);
     if crate::hex(&partial.digest.finalize()) != expected {
-        return failed(anyhow!(tr!(
+        return failed(error!(tr!(
             "The downloaded update failed verification. Try again."
         )));
     }
     if let Err(e) = std::fs::rename(&part, &to) {
-        return failed(anyhow::Error::new(e).context(tr!("Couldn't save the update")));
+        return failed(veylo_base::error::Error::new(e).context(tr!("Couldn't save the update")));
     }
     Ok(())
 }
@@ -653,8 +650,8 @@ async fn verify_download_to(url: String, to: PathBuf, expected_sha256: String) -
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn update_work_dir(version: &str) -> Result<PathBuf> {
     let mut rnd = [0u8; 8];
-    getrandom::fill(&mut rnd)
-        .map_err(|_| anyhow!(tr!("Couldn't generate an update folder name")))?;
+    crate::secrets::fill(&mut rnd)
+        .map_err(|_| error!(tr!("Couldn't generate an update folder name")))?;
     let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
     let updates = crate::backend::backend_data_dir().join("updates");
     // Staging folders kept by a failed swap (or never cleaned) go after a week.
@@ -787,7 +784,7 @@ pub async fn apply(ready: Ready) -> Result<Outcome> {
     let status = crate::backend::on_runtime(async move {
         tokio::task::spawn_blocking(move || crate::android::install_update(&ready.file))
             .await
-            .map_err(|_| anyhow!(tr!("The installer could not start")))?
+            .map_err(|_| error!(tr!("The installer could not start")))?
     })
     .await??;
     Ok(android_outcome(&status))
@@ -909,7 +906,7 @@ pub async fn fetch(release: Release) -> Result<Ready> {
     ))?;
     // (On Windows the entries of a folder can change where the folder itself cannot.)
     let around = dest.parent().is_some_and(can_write);
-    anyhow::ensure!(
+    veylo_base::ensure!(
         around || cfg!(target_os = "windows") && can_write(&dest),
         tr!("Veylo doesn't have permission to update its install folder")
     );
@@ -1004,7 +1001,7 @@ pub async fn apply(ready: Ready) -> Result<Outcome> {
     let runs = ready.script.with_file_name("runs");
     let asked = std::time::Instant::now();
     while !runs.exists() {
-        anyhow::ensure!(
+        veylo_base::ensure!(
             asked.elapsed() < Duration::from_secs(20),
             tr!("Couldn't start the updater")
         );
@@ -1343,12 +1340,11 @@ mod tests {
     #[test]
     fn download_verifies_sha256_and_deletes_corrupt_files() {
         let _one = ONE.lock();
-        use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let payload = b"veylo release payload bytes for integrity check";
-        let good_hash = crate::hex(&Sha256::digest(payload));
+        let good_hash = crate::hex(&crate::secrets::sha256(payload));
         let bad_hash = "0".repeat(64);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1410,11 +1406,10 @@ mod tests {
     #[test]
     fn a_download_that_breaks_off_goes_on() {
         let _one = ONE.lock();
-        use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let payload: Vec<u8> = (0..90_000u32).map(|i| (i % 251) as u8).collect();
-        let hash = crate::hex(&Sha256::digest(&payload));
-        let dir = tempfile::tempdir().unwrap();
+        let hash = crate::hex(&crate::secrets::sha256(&payload));
+        let dir = veylo_base::temp::folder().unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1459,7 +1454,7 @@ mod tests {
 
     #[test]
     fn bundle_dir_requires_marker() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let exe = dir.path().join("veylo");
         std::fs::write(&exe, b"").unwrap();
         assert_eq!(bundle_dir_for(&exe), None);
@@ -1520,10 +1515,10 @@ mod tests {
         let asset = "veylo-linux-x64.tar.gz";
         let hex = "B".repeat(64);
         let entry =
-            |name: &str| serde_json::json!({ "name": name, "browser_download_url": at(name) });
+            |name: &str| veylo_base::json!({ "name": name, "browser_download_url": at(name) });
         let mut file = entry(asset);
-        file["digest"] = serde_json::json!(format!("sha256:{hex}"));
-        let release = |assets: Vec<serde_json::Value>| serde_json::json!({ "tag_name": "v0.27.0", "assets": assets });
+        file["digest"] = veylo_base::json!(format!("sha256:{hex}"));
+        let release = |assets: Vec<veylo_base::json::Value>| veylo_base::json!({ "tag_name": "v0.27.0", "assets": assets });
         let whole = release(vec![
             entry("veylo-windows-x64.zip"),
             file.clone(),
@@ -1550,10 +1545,10 @@ mod tests {
         }
         // A download off GitHub's hosts is never offered.
         let mut elsewhere = file;
-        elsewhere["browser_download_url"] = serde_json::json!("https://example.com/v.tar.gz");
+        elsewhere["browser_download_url"] = veylo_base::json!("https://example.com/v.tar.gz");
         let elsewhere = release(vec![elsewhere, entry(SUMS), entry(SIGNATURE)]);
         assert_eq!(offer(&elsewhere, asset, "0.26.0"), None);
-        let nothing = serde_json::json!({ "message": "Not Found" });
+        let nothing = veylo_base::json!({ "message": "Not Found" });
         assert_eq!(offer(&nothing, asset, "0.26.0"), None);
     }
 
@@ -1561,7 +1556,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_checksum_counts_from_the_signed_list_of_that_version() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let path = |name: &str| dir.path().join(name);
         let keygen = |args: &[&std::ffi::OsStr]| {
             let run = std::process::Command::new("ssh-keygen").args(args).output();
@@ -1615,7 +1610,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let to = dir.path().join("x.zip");
         let err = rt
             .block_on(verify_download_to(
@@ -1725,12 +1720,12 @@ mod tests {
             })
         }
         struct Fake {
-            root: tempfile::TempDir,
+            root: veylo_base::temp::Folder,
         }
         impl Fake {
             /// An installed copy: an earlier client's folder, with a file the new package lacks.
             fn new() -> Self {
-                let root = tempfile::tempdir().unwrap();
+                let root = veylo_base::temp::folder().unwrap();
                 let fake = Self { root };
                 std::fs::create_dir_all(fake.at("home/icons/hicolor")).unwrap();
                 let dest = fake.dest();

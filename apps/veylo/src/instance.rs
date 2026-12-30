@@ -9,7 +9,6 @@
 //! never reaches another program that got the port since. It says yes only once its window took the
 //! request: a copy that hangs, is closing, speaks another protocol, belongs to another desktop
 //! session or has another data folder just leaves the second one to start as usual.
-use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,6 +16,8 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 /// What a second start wants from the running copy.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +66,7 @@ fn session() -> String {
 
 fn random_hex() -> Option<String> {
     let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).ok()?;
+    crate::secrets::fill(&mut raw).ok()?;
     Some(crate::hex(&raw))
 }
 
@@ -91,8 +92,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn proof(token: &str, nonce: &str) -> String {
-    use sha2::{Digest, Sha256};
-    crate::hex(&Sha256::digest(format!("{HELLO} {token} {nonce}")))
+    crate::hex(&crate::secrets::sha256(format!("{HELLO} {token} {nonce}")))
 }
 
 fn read_line(from: &mut impl BufRead) -> Option<String> {
@@ -149,7 +149,7 @@ enum Refused {
 
 fn ask(data_dir: &Path, request: &Request, patience: Duration) -> Result<(), Refused> {
     let known = std::fs::read_to_string(file(data_dir)).ok();
-    let known: Option<Value> = known.and_then(|t| serde_json::from_str(&t).ok());
+    let known: Option<Value> = known.and_then(|t| json::from_str(&t).ok());
     let known = known.ok_or(Refused::Silent)?;
     if known["session"].as_str() != Some(session().as_str()) {
         return Err(Refused::Elsewhere);
@@ -318,7 +318,7 @@ fn answer(socket: &TcpStream, token: &str, desk: &Desk) -> Option<()> {
     let nonce = hello.strip_prefix(HELLO)?.strip_prefix(' ')?;
     to.write_all(format!("{}\n", proof(token, nonce)).as_bytes())
         .ok()?;
-    let message: Value = serde_json::from_str(&read_line(&mut from)?).ok()?;
+    let message: Value = json::from_str(&read_line(&mut from)?).ok()?;
     if message["token"].as_str() != Some(token) {
         return None;
     }
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_second_start_hands_its_link_to_the_running_copy() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let link = Request::Link("veylo://install?url=https%3A%2F%2Fa.invalid%2Fkey".into());
         let ctx = egui::Context::default();
         let desk = running(dir.path(), Some(&ctx));
@@ -448,7 +448,7 @@ mod tests {
         assert!(!second(dir.path(), &Request::Show));
         assert_eq!(taken.join().unwrap(), Request::Show);
         // Another data folder is another Veylo.
-        let other = tempfile::tempdir().unwrap();
+        let other = veylo_base::temp::folder().unwrap();
         assert!(second(other.path(), &Request::Show));
         desk.close();
         assert!(second(dir.path(), &Request::Show));
@@ -458,7 +458,7 @@ mod tests {
     /// opens, whatever the last run left there.
     #[test]
     fn of_many_starts_at_once_one_opens() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = gone.local_addr().unwrap().port();
         drop(gone);
@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_stale_or_foreign_port_never_gets_the_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         // Another program got the port of a Veylo that hangs.
         let _held = lock(dir.path()).unwrap().unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
