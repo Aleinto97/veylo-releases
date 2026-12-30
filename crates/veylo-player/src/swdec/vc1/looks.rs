@@ -6,10 +6,20 @@ use super::super::codes::Codes;
 use super::header::Parts;
 use super::tables::*;
 
+/// A coefficient, and what comes before it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Run {
+    pub v: i8,
+    /// How many zeros, and 64 more if it is the last one.
+    pub zeros: u8,
+    /// How many bits say so. (None: these are not enough, or it is said in another way.)
+    pub bits: u8,
+}
 /// Codes of coefficients.
 pub(super) struct Runs {
-    /// What they stand for: how many zeros come before the coefficient, 64 more if it is the last one, times
-    /// 256, and the coefficient itself as a byte with its sign.
+    /// The short ones, which are nearly all that come, by the next ten bits.
+    pub short: Box<[Run; 1024]>,
+    /// What all of them stand for: how many zeros, times 256, and the coefficient as a byte with its sign.
     pub codes: Codes,
     /// How far from zero one is at most behind so many zeros: one that others come after, and the last one.
     pub most: [&'static [u8]; 2],
@@ -18,6 +28,8 @@ pub(super) struct Runs {
 }
 /// The code that says that the next ones say it in another way.
 pub(super) const OTHERWISE: u16 = u16::MAX;
+/// How many bits the longest code of a coefficient has, its sign with it.
+pub(super) const LONGEST: u32 = 16;
 impl Runs {
     fn new(set: &Set) -> Self {
         let mut codes = vec![(set.codes[0], OTHERWISE)];
@@ -36,8 +48,17 @@ impl Runs {
             }
             farthest
         });
+        let codes = Codes::new(10, codes);
+        let mut short = Box::new([Run::default(); 1024]);
+        for (run, code) in short.iter_mut().zip(codes.short()) {
+            if let Some((v, bits)) = code.filter(|(v, _)| *v != OTHERWISE) {
+                let (zeros, v) = ((v >> 8) as u8, v as u8 as i8);
+                *run = Run { v, zeros, bits };
+            }
+        }
         Self {
-            codes: Codes::new(10, codes),
+            short,
+            codes,
             most: set.most,
             farthest,
         }
@@ -258,6 +279,8 @@ mod tests {
             assert_eq!(whole(codes), 1.0, "{codes:x?}");
         }
         for (set, i) in OWN.iter().chain(&OTHERS).zip(0..) {
+            let long = set.codes.iter().map(|code| code.ilog2()).max();
+            assert!(long.is_some_and(|long| long + 1 <= LONGEST));
             let least = if i % 4 == 2 { 0.998 } else { 1.0 };
             assert!((least..=1.0).contains(&whole(set.codes)));
             assert_eq!(

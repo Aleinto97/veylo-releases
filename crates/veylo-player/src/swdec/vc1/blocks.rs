@@ -4,9 +4,9 @@
 use super::super::codes::{Bits, Codes, Damaged, Done};
 use super::super::lanes::I16x8;
 use super::header::{Lines, Parts, Picture};
-use super::looks::{Runs, Shape, Tables, ALL, OTHERWISE};
+use super::looks::{Runs, Shape, Tables, ALL, LONGEST, OTHERWISE};
 use super::tables::{SCANS_4X4, SCANS_4X8, SCANS_8X4, SCANS_8X8, SCANS_OF_OWN};
-use super::transform::Block;
+use super::transform::{Block, Reach};
 
 /// How far coefficients lie from each other in a macroblock.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,11 +119,16 @@ impl Way {
     fn fields(&self) -> usize {
         self.order >> 1
     }
-    /// One coefficient, and how many zeros come before it, 64 more if it is the last one, where no code of
-    /// its own says so.
+    /// One coefficient, and how many zeros come before it, 64 more if it is the last one, where a longer code
+    /// says so, or none of its own.
     #[cold]
     #[inline(never)]
     fn otherwise(&self, bits: &mut Bits, runs: &Runs, sizes: &mut Sizes) -> Done<(usize, i16)> {
+        bits.fill();
+        let v = runs.codes.read(bits)?;
+        if v != OTHERWISE {
+            return Ok((usize::from(v >> 8), i16::from(v as u8 as i8)));
+        }
         bits.fill();
         let farther = match (bits.flag(), bits.peek(1)) {
             (true, _) => true,
@@ -177,43 +182,47 @@ impl Way {
         let v = bits.read(sizes.v) as i16;
         Ok((zeros | last << 6, if below { -v } else { v }))
     }
-    /// Reads coefficients to where `scan` puts them, from its place `at` on, each as `with` makes it.
+    /// Reads coefficients to where `scan` puts them, from its place `at` on, each as `with` makes it; the
+    /// places are counted from `first` on.
     #[inline(always)]
     fn coefficients(
         &self,
         bits: &mut Bits,
         (runs, sizes): (&Runs, &mut Sizes),
         (scan, mut at): (&[u8], usize),
-        out: &mut [i16],
+        (block, first): (&mut Block, usize),
         with: impl Fn(i16) -> i16,
-    ) -> Done {
+    ) -> Done<Reach> {
         // (A copy of its own, so that all of it stays in registers.)
         let mut own = *bits;
+        let mut reach = 0;
         loop {
-            own.fill();
-            let v = runs.codes.read(&mut own)?;
-            let (zeros, v) = match v {
-                OTHERWISE => {
-                    *bits = own;
-                    let run = self.otherwise(bits, runs, sizes)?;
-                    own = *bits;
-                    run
-                }
-                v => (usize::from(v >> 8), i16::from(v as u8 as i8)),
+            own.fill_to(LONGEST);
+            let run = runs.short[own.peek(10) as usize & 1023];
+            let (zeros, v) = if run.bits > 0 {
+                own.skip(run.bits.into());
+                (usize::from(run.zeros), i16::from(run.v))
+            } else {
+                *bits = own;
+                let run = self.otherwise(bits, runs, sizes)?;
+                own = *bits;
+                run
             };
             at += zeros & 63;
-            let place = usize::from(*scan.get(at).ok_or(Damaged)?);
-            *out.get_mut(place).ok_or(Damaged)? = with(v);
+            let place = *scan.get(at).ok_or(Damaged)?;
+            reach |= place;
+            block[usize::from(place) + first & 63] = with(v);
             at += 1;
             if zeros > 63 {
                 *bits = own;
-                return Ok(());
+                return Ok(reach);
             }
         }
     }
 
     /// A block that is taken from another picture and has coefficients. `first`: it is the first one of its
-    /// macroblock that has any, whose shape is known. Says what it is like.
+    /// macroblock that has any, whose shape is known. Says what it is like, and, if it is in one piece, how
+    /// far they reach.
     #[inline(always)]
     pub fn other(
         &self,
@@ -223,7 +232,7 @@ impl Way {
         shape: Option<Shape>,
         first: bool,
         block: &mut Block,
-    ) -> Done<(Parts, u8)> {
+    ) -> Done<(Parts, u8, Reach)> {
         let (parts, mut some) = match (shape, self.parts) {
             (Some(shape), _) if first => (shape.parts, Some(shape.some)),
             (Some(shape), _) if shape.apart => {
@@ -247,43 +256,45 @@ impl Way {
                 (true, parts) => Shape::half(parts, bits.flag()),
             },
         };
-        let mut read = |scan: &[u8], out: &mut [i16]| {
+        let mut read = |scan: &[u8], first: usize| {
             let runs = (self.others, &mut *sizes);
-            self.coefficients(bits, runs, (scan, 0), out, |v| scale.of(v))
+            self.coefficients(bits, runs, (scan, 0), (&mut *block, first), |v| scale.of(v))
         };
         let (order, fields) = (self.order, self.fields());
+        let mut reach = 0;
         match parts {
-            Parts::Whole => read(&SCANS_8X8[fields], block)?,
+            Parts::Whole => reach = read(&SCANS_8X8[fields], 0)?,
             Parts::Halves => {
                 for (half, first) in [(0b0001, 0), (0b0100, 4)] {
                     if some & half > 0 {
-                        read(&SCANS_8X4[order], &mut block[first..])?;
+                        read(&SCANS_8X4[order], first)?;
                     }
                 }
             }
             Parts::Beside => {
                 for (half, first) in [(0b0001, 0), (0b0010, 32)] {
                     if some & half > 0 {
-                        read(&SCANS_4X8[order], &mut block[first..])?;
+                        read(&SCANS_4X8[order], first)?;
                     }
                 }
             }
             Parts::Fours => {
                 for (i, first) in [0, 32, 4, 36].into_iter().enumerate() {
                     if some >> i & 1 > 0 {
-                        read(&SCANS_4X4[fields], &mut block[first..])?;
+                        read(&SCANS_4X4[fields], first)?;
                     }
                 }
             }
         }
-        Ok((parts, some))
+        Ok((parts, some, reach))
     }
     pub fn shape(&self, bits: &mut Bits) -> Done<Shape> {
         bits.fill();
         Ok(Shape::of(self.shapes.read(bits)?))
     }
 
-    /// A block that needs no other picture. Returns what it leaves for those below it and on its right.
+    /// A block that needs no other picture. Returns what it leaves for those below it and on its right, and
+    /// how far its coefficients reach.
     #[inline(always)]
     pub fn own(
         &self,
@@ -292,13 +303,14 @@ impl Way {
         how: Own,
         near: &Near,
         block: &mut Block,
-    ) -> Done<[Edge; 2]> {
+    ) -> Done<([Edge; 2], Reach)> {
         bits.fill();
         let far = self.firsts[usize::from(how.chroma)].read(bits)?;
         let far = self.first(bits, far, scale.q);
         let (from, foreseen) = near.foreseen(how.missing);
         let first = foreseen.wrapping_add(far);
         let side = how.foreseen.then_some(from).flatten();
+        let mut reach = 0;
         if how.some {
             let scan = match (how.foreseen, side) {
                 _ if !(how.scans || self.woven) => &SCANS_8X8[self.fields()],
@@ -309,14 +321,13 @@ impl Way {
                 _ => &SCANS_OF_OWN[0],
             };
             let runs = if how.chroma { self.others } else { self.own };
-            self.coefficients(bits, (runs, sizes), (scan, 1), block, |v| v)?;
+            reach = self.coefficients(bits, (runs, sizes), (scan, 1), (&mut *block, 0), |v| v)?;
         }
         // The first line, or the first column, is what it differs by from that of the block above or beside.
-        let mut some = how.some;
         match side {
             Some(Side::Above) => {
                 if let Some((edge, q)) = near.above {
-                    some = true;
+                    reach |= 0b111_000;
                     for (i, more) in edge.scaled(q, scale).into_iter().enumerate() {
                         let v = &mut block[(i + 1) * 8];
                         *v = v.wrapping_add(more);
@@ -325,7 +336,7 @@ impl Way {
             }
             Some(Side::Left) => {
                 if let Some((edge, q)) = near.left {
-                    some = true;
+                    reach |= 0b000_111;
                     for (v, more) in block[1..8].iter_mut().zip(edge.scaled(q, scale)) {
                         *v = v.wrapping_add(more);
                     }
@@ -337,13 +348,13 @@ impl Way {
             first,
             more: [0; 7],
         }; 2];
-        if some {
+        if reach > 0 {
             edges[0].more = std::array::from_fn(|i| block[(i + 1) * 8]);
             edges[1].more = std::array::from_fn(|i| block[i + 1]);
             scale.all(block);
         }
         block[0] = first.wrapping_mul(scale.first);
-        Ok(edges)
+        Ok((edges, reach))
     }
     /// How far the first coefficient is from the one foreseen (figure 37).
     #[inline(always)]

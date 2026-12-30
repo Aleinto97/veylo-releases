@@ -8,10 +8,16 @@ use super::header::Parts;
 /// A block's coefficients, a column after the other. Those of its parts lie where the parts do.
 pub(super) type Block = [i16; 64];
 
-/// The lines of a block. (The standard has numbers of 16 bits at every step, and so has this: what does not
+/// How far coefficients reach: all the bits that any of their places has.
+pub(super) type Reach = u8;
+
+/// The lines of a block; `reach`: if it is in one piece, how far its coefficients do. (The standard has numbers of 16 bits at every step, and so has this: what does not
 /// fit is lost at the top, which no stream means.)
 #[inline(always)]
-pub(super) fn transformed(block: &Block, parts: Parts) -> [I16x8; 8] {
+pub(super) fn transformed(block: &Block, parts: Parts, reach: Reach) -> [I16x8; 8] {
+    if parts == Parts::Whole && reach & 0b100_100 == 0 {
+        return few(block, reach == 0);
+    }
     let columns = block.as_chunks::<8>().0;
     let mut v: [I16x8; 8] = std::array::from_fn(|i| I16x8::of(columns[i]));
     let (four, four_down) = match parts {
@@ -30,6 +36,20 @@ pub(super) fn transformed(block: &Block, parts: Parts) -> [I16x8; 8] {
         false => eight_down(v),
         true => pair(v, four_down_of),
     }
+}
+/// The same of one that has coefficients only among the first four of its first four columns, or (`one`) none
+/// but the first of all.
+#[inline(always)]
+fn few(block: &Block, one: bool) -> [I16x8; 8] {
+    if one {
+        let v = block[0].wrapping_mul(12).wrapping_add(4) >> 3;
+        return [I16x8::all(v.wrapping_mul(6).wrapping_add(32) >> 6); 8];
+    }
+    let columns = block.as_chunks::<8>().0;
+    let none = I16x8::all(0);
+    let v = std::array::from_fn(|i| if i < 4 { I16x8::of(columns[i]) } else { none });
+    let v = turned(eight(v).map(|v| v.add(I16x8::all(4)).down::<3>()));
+    eight_down([v[0], v[1], v[2], v[3], none, none, none, none])
 }
 #[inline(always)]
 fn times(v: I16x8, by: i16) -> I16x8 {
@@ -235,10 +255,13 @@ mod tests {
                 let large = [2000, 300, 40][round % 3];
                 let v = (rng.next() % (2 * large + 1)) as i32 - large as i32;
                 // (No more than what the standard has its numbers fit into.)
-                block[rng.next() as usize % 64] = (v / 4) as i16;
+                let within = [63, 0b011_011, 0][round / 3 % 3];
+                block[rng.next() as usize & within] = (v / 4) as i16;
             }
+            let places = (0u8..64).filter(|i| block[usize::from(*i)] != 0);
+            let reach = places.fold(0, |all, place| all | place);
             for parts in [Parts::Whole, Parts::Halves, Parts::Beside, Parts::Fours] {
-                let made = transformed(&block, parts).map(|line| line.get());
+                let made = transformed(&block, parts, reach).map(|line| line.get());
                 let wide = if matches!(parts, Parts::Whole | Parts::Halves) {
                     8
                 } else {

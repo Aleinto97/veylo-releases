@@ -734,7 +734,7 @@ impl<'a> Maker<'a> {
         let made = self
             .way
             .other(bits, &told.scale, sizes, told.shape, first, &mut block);
-        let (parts, some) = made?;
+        let (parts, some, reach) = made?;
         let seen = &mut self.row[self.spot.column].seen;
         (seen.parts[i], seen.some[i]) = (parts, some);
         #[cfg(test)]
@@ -742,7 +742,7 @@ impl<'a> Maker<'a> {
             return Err(Damaged);
         }
         let (c, at, step) = self.place(i, told.split);
-        let lines = transformed(&block, parts);
+        let lines = transformed(&block, parts, reach);
         transform::add(lines, &mut self.now[c][at..], self.strides[c] * step);
         Ok(())
     }
@@ -811,12 +811,13 @@ impl<'a> Maker<'a> {
             };
             let mut block: Block = [0; 64];
             let sizes = (&scale, &mut self.sizes);
-            made[i] = self.way.own(bits, sizes, how, &near, &mut block)?;
+            let reach;
+            (made[i], reach) = self.way.own(bits, sizes, how, &near, &mut block)?;
             #[cfg(test)]
             if STRICT.get() && !transform::fits(&block, Default::default()) {
                 return Err(Damaged);
             }
-            let lines = transformed(&block, Default::default());
+            let lines = transformed(&block, Default::default(), reach);
             self.put(i, lines, told.split, &mut own.lap);
         }
         let of = |these: [usize; 4], side: usize| Kin {

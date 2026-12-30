@@ -258,6 +258,13 @@ impl Codes {
             Self::grow(all, place, more, &codes);
         }
     }
+    /// What the codes stand for that the first `first` bits tell, and how many bits these have.
+    pub fn short(&self) -> impl Iterator<Item = Option<(u16, u8)>> + '_ {
+        self.all[..1 << self.first].iter().map(|code| {
+            let whole = code.more == 0 && code.bits > 0;
+            whole.then_some((code.v, code.bits))
+        })
+    }
     /// (Of the bits that are there: as many as the longest code has.)
     #[inline(always)]
     pub fn read(&self, bits: &mut Bits) -> Done<u16> {
