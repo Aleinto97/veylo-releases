@@ -19,6 +19,7 @@ use crate::bitstream::dovi_rpu::{find_rpu_nal, RpuParser};
 use crate::bitstream::{packet_nals, ColorSignal, PictureColor, TrackUnits};
 use crate::swdec::mpeg2::{self, is_mpeg2};
 use crate::swdec::mpeg4::{self, is_mpeg4};
+use crate::swdec::vc1::{self, is_vc1};
 use crate::swdec::vp8::is_vp8;
 use crate::{ColorSpace, PlayerError, Result, VideoCodec, VideoFrame, VideoTrackInfo};
 pub use shelf::{step_back, Pack, Soon, StillSource, Stills, Wish};
@@ -58,6 +59,7 @@ enum How {
     Av1,
     Mpeg2,
     Mpeg4,
+    Vc1,
 }
 impl KeyPictures {
     pub fn new(track: &VideoTrackInfo) -> Result<Self> {
@@ -71,6 +73,7 @@ impl KeyPictures {
             codec if is_vp8(codec) => How::Vp8,
             codec if is_mpeg2(codec) => How::Mpeg2,
             codec if is_mpeg4(codec) => How::Mpeg4,
+            codec if is_vc1(codec) => How::Vc1,
             other => {
                 return Err(PlayerError::UnsupportedCodec(format!(
                     "no stills of {other:?}"
@@ -88,7 +91,7 @@ impl KeyPictures {
         match &self.how {
             How::H264(d) => d.possible(),
             How::Hevc(d) => d.possible(),
-            How::Vp8 | How::Vp9 | How::Av1 | How::Mpeg2 | How::Mpeg4 => true,
+            How::Vp8 | How::Vp9 | How::Av1 | How::Mpeg2 | How::Mpeg4 | How::Vc1 => true,
         }
     }
     /// The key picture in a packet at about `width` columns, with the colours of the film's own.
@@ -115,17 +118,19 @@ impl KeyPictures {
     /// The key picture in a packet.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Yuv> {
         let nals = || packet_nals(packet, self.track.nal_length_size);
+        let size = [self.track.width as usize, self.track.height as usize];
+        let config = &self.track.extra_data;
         match &mut self.how {
             How::H264(d) => d.decode(&nals()?),
             How::Hevc(d) => d.decode(&nals()?),
             How::Vp8 => vp8::decode(packet),
             How::Vp9 => vp9::decode(packet),
-            How::Av1 => av1::decode(&self.track.extra_data, packet),
-            How::Mpeg2 => mpeg::yuv(mpeg2::key::key_picture(&self.track.extra_data, packet)),
-            How::Mpeg4 => {
-                let size = [self.track.width as usize, self.track.height as usize];
-                let config = &self.track.extra_data;
-                mpeg::yuv(mpeg4::key::key_picture(config, size, packet))
+            How::Av1 => av1::decode(config, packet),
+            How::Mpeg2 => mpeg::yuv(mpeg2::key::key_picture(config, packet)),
+            How::Mpeg4 => mpeg::yuv(mpeg4::key::key_picture(config, size, packet)),
+            How::Vc1 => {
+                let codec = &self.track.codec;
+                mpeg::yuv(vc1::key::key_picture(codec, config, size, packet))
             }
         }
     }

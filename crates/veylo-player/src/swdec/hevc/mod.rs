@@ -663,6 +663,7 @@ impl HevcDecoder {
                 depth: depth_of(&sps),
                 grain: self.grain.next(cur.no_rasl_output_flag),
                 noise: None,
+                levels: None,
             },
         );
         if let (Some(agreed), Some(told)) = (&mut self.agreed, self.told.take()) {

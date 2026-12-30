@@ -640,6 +640,7 @@ impl H264Decoder {
                 depth: depth_of(&sps),
                 grain,
                 noise: None,
+                levels: None,
             },
         );
         let shown = self.dpb.end_picture(cur, number, pts_secs);

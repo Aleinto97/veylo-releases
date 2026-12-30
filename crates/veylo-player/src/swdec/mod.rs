@@ -38,6 +38,8 @@ mod reel;
 mod rows;
 mod smooth;
 mod threads;
+mod times;
+pub(crate) mod vc1;
 pub(crate) mod vp8;
 pub(crate) mod vp9;
 
@@ -55,6 +57,7 @@ pub use hevc::HevcDecoder;
 pub use libavcodec::LibavcodecDecoder;
 pub use mpeg2::Mpeg2Decoder;
 pub use mpeg4::Mpeg4Decoder;
+pub use vc1::Vc1Decoder;
 pub use vp8::Vp8Decoder;
 pub use vp9::Vp9Decoder;
 
@@ -73,6 +76,7 @@ pub fn open_software(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
         VideoCodec::Unknown(_) if vp8::is_vp8(&track.codec) => &[open_vp8],
         VideoCodec::Unknown(_) if mpeg2::is_mpeg2(&track.codec) => &[open_mpeg2],
         VideoCodec::Unknown(_) if mpeg4::is_mpeg4(&track.codec) => &[open_mpeg4],
+        VideoCodec::Unknown(_) if vc1::is_vc1(&track.codec) => &[open_vc1],
         VideoCodec::Unknown(_) if libavcodec::supports(&track.codec) => &[open_libavcodec],
         ref other => {
             return Err(PlayerError::UnsupportedCodec(format!(
@@ -100,7 +104,7 @@ pub fn probe_software_10bit() -> Vec<&'static str> {
 pub fn decodes_all(names: &[&str]) -> bool {
     names.iter().all(|id| {
         let codec = VideoCodec::Unknown((*id).into());
-        let ours = [vp8::is_vp8, mpeg2::is_mpeg2, mpeg4::is_mpeg4];
+        let ours = [vp8::is_vp8, mpeg2::is_mpeg2, mpeg4::is_mpeg4, vc1::is_vc1];
         ours.iter().any(|is| is(&codec)) || libavcodec::supports(&codec)
     })
 }
@@ -146,6 +150,10 @@ fn open_vp8(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
 
 fn open_mpeg2(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(Mpeg2Decoder::new(track)?))
+}
+
+fn open_vc1(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(Vc1Decoder::new(track)?))
 }
 
 fn open_mpeg4(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {

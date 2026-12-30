@@ -1,6 +1,6 @@
 //! Software decoding through FFmpeg's `libavcodec` / `libavutil`, loaded at
 //! run time (no FFmpeg crate, no headers, no link-time dependency). It has
-//! the old codecs, and the kinds of H.264 ours has not.
+//! the kinds of H.264 ours has not.
 //!
 //! # ABI
 //!
@@ -9,8 +9,8 @@
 //! refuses to load, so the caller falls back to the other backends.
 //!
 //! Structs are touched as little as possible:
-//! * `AVCodecContext` stays opaque: options go through `av_opt_set_int`
-//!   and colour comes back through `av_opt_get_int`, both by name.
+//! * `AVCodecContext` stays opaque: options go through `av_opt_set_int`,
+//!   by name.
 //! * `AVPacket`: `buf`, `pts`, `dts`, `data`, `size` lead the struct
 //!   unchanged since FFmpeg 4.
 //! * `AVFrame`: `data[8]`, `linesize[8]`, `extended_data`, `width`,
@@ -36,10 +36,7 @@
 //! H.264 goes in as Annex B: length-prefixed packets are rewritten
 //! with start codes and the `avcC` parameter sets go in front of
 //! the first packet (and again after a reset), so no `extradata` field has
-//! to be written. Colour comes from the SPS,
-//! HDR metadata from SEI. VC-1
-//! alone wants its headers when it opens: they go in through an
-//! `AVCodecParameters`, out of the container or the first packet with them.
+//! to be written. Colour comes from the SPS, HDR metadata from SEI.
 //! The PTS goes in as integer microseconds in `AVPacket.pts` and comes
 //! back, reordered, in `AVFrame.pts`.
 
@@ -80,11 +77,6 @@ const FLAG_UNALIGNED: i64 = 1;
 /// reordered is taken at its level's word. Otherwise libavcodec starts with no
 /// reordering at all and loses pictures until it has seen enough of it.
 const COMPLIANCE_STRICT: i64 = 1;
-/// `AVCOL_RANGE_JPEG`.
-const AVCOL_RANGE_JPEG: i64 = 2;
-/// `AVCOL_RANGE_UNSPECIFIED` / `AVCOL_*_UNSPECIFIED` (H.273 code 2).
-const AVCOL_RANGE_UNSPECIFIED: i64 = 0;
-const H273_UNSPECIFIED: i64 = 2;
 
 /// `FFERRTAG(a, b, c, d)` from `libavutil/error.h`.
 const fn fferrtag(a: u8, b: u8, c: u8, d: u8) -> c_int {
@@ -135,17 +127,6 @@ struct FrameHead {
     format: c_int,
 }
 
-/// The leading `AVCodecParameters` fields (`libavcodec/codec_par.h`), the
-/// same in every supported major.
-#[repr(C)]
-struct ParametersHead {
-    codec_type: c_int,
-    codec_id: c_int,
-    codec_tag: u32,
-    extradata: *mut u8,
-    extradata_size: c_int,
-}
-
 /// `AVFrame` up to `pkt_dts` while it still had `int key_frame`.
 #[repr(C)]
 struct FrameWithKeyFrame {
@@ -178,8 +159,6 @@ struct Api {
     avutil_major: u32,
     /// Byte offset of `AVFrame.pts`, confirmed at load.
     frame_pts_offset: usize,
-    /// Byte offset of `AVFrame.sample_aspect_ratio`, where it was found.
-    frame_sar_offset: Option<usize>,
 
     find_decoder_by_name: unsafe extern "C" fn(*const c_char) -> *const AvCodec,
     alloc_context3: unsafe extern "C" fn(*const AvCodec) -> *mut AvCodecContext,
@@ -195,13 +174,8 @@ struct Api {
     frame_alloc: unsafe extern "C" fn() -> *mut AvFrame,
     frame_unref: unsafe extern "C" fn(*mut AvFrame),
     frame_free: unsafe extern "C" fn(*mut *mut AvFrame),
-    parameters_alloc: unsafe extern "C" fn() -> *mut c_void,
-    parameters_free: unsafe extern "C" fn(*mut *mut c_void),
-    parameters_from_context: unsafe extern "C" fn(*mut c_void, *const AvCodecContext) -> c_int,
-    parameters_to_context: unsafe extern "C" fn(*mut AvCodecContext, *const c_void) -> c_int,
-    mallocz: unsafe extern "C" fn(usize) -> *mut c_void,
+
     opt_set_int: unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int,
-    opt_get_int: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut i64) -> c_int,
     pix_fmt_name: unsafe extern "C" fn(c_int) -> *const c_char,
     strerror: unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int,
 }
@@ -297,7 +271,6 @@ impl Api {
                 avcodec_major,
                 avutil_major,
                 frame_pts_offset: 0,
-                frame_sar_offset: None,
                 find_decoder_by_name: symbol_in(&libs, "avcodec_find_decoder_by_name")?,
                 alloc_context3: symbol_in(&libs, "avcodec_alloc_context3")?,
                 free_context: symbol_in(&libs, "avcodec_free_context")?,
@@ -312,20 +285,15 @@ impl Api {
                 frame_alloc: symbol_in(&libs, "av_frame_alloc")?,
                 frame_unref: symbol_in(&libs, "av_frame_unref")?,
                 frame_free: symbol_in(&libs, "av_frame_free")?,
-                parameters_alloc: symbol_in(&libs, "avcodec_parameters_alloc")?,
-                parameters_free: symbol_in(&libs, "avcodec_parameters_free")?,
-                parameters_from_context: symbol_in(&libs, "avcodec_parameters_from_context")?,
-                parameters_to_context: symbol_in(&libs, "avcodec_parameters_to_context")?,
-                mallocz: symbol_in(&libs, "av_mallocz")?,
+
                 opt_set_int: symbol_in(&libs, "av_opt_set_int")?,
-                opt_get_int: symbol_in(&libs, "av_opt_get_int")?,
                 pix_fmt_name: symbol_in(&libs, "av_get_pix_fmt_name")?,
                 strerror: symbol_in(&libs, "av_strerror")?,
                 _avcodec: avcodec,
                 _avutil: avutil,
             };
             api.check_packet_layout()?;
-            (api.frame_pts_offset, api.frame_sar_offset) = api.check_frame_layout()?;
+            api.frame_pts_offset = api.check_frame_layout()?;
             // FFmpeg logs to stderr; keep only real errors.
             log_set_level(AV_LOG_ERROR);
             Ok(api)
@@ -371,10 +339,8 @@ impl Api {
     }
 
     /// Confirm the `AVFrame` prefix against `av_frame_alloc` defaults and
-    /// return the offsets of `pts` and of `sample_aspect_ratio`, whose
-    /// default is 0:1 (on 64 bits `pts` alone does not tell the two layouts
-    /// apart).
-    fn check_frame_layout(&self) -> std::result::Result<(usize, Option<usize>), String> {
+    /// return the offset of `pts`.
+    fn check_frame_layout(&self) -> std::result::Result<usize, String> {
         // SAFETY: plain allocator; the frame is freed below.
         let mut frame = unsafe { (self.frame_alloc)() };
         if frame.is_null() {
@@ -405,21 +371,8 @@ impl Api {
             let found = candidates
                 .into_iter()
                 .find(|&off| read(off) == AV_NOPTS_VALUE && read(off + 8) == AV_NOPTS_VALUE);
-            let ratio = |off: usize| {
-                frame
-                    .cast::<u8>()
-                    .add(off)
-                    .cast::<[c_int; 2]>()
-                    .read_unaligned()
-            };
-            let sar = [
-                offset_of!(FrameWithoutKeyFrame, sample_aspect_ratio),
-                offset_of!(FrameWithKeyFrame, sample_aspect_ratio),
-            ]
-            .into_iter()
-            .find(|&off| ratio(off) == [0, 1]);
             (self.frame_free)(&mut frame);
-            found.filter(|_| head_ok).map(|pts| (pts, sar))
+            found.filter(|_| head_ok)
         };
         found.ok_or_else(|| {
             format!(
@@ -448,55 +401,6 @@ impl Api {
             (!codec.is_null()).then(|| (codec, name.to_str().unwrap_or("?")))
         })
     }
-
-    /// Gives `ctx`, not opened yet, the stream's headers.
-    fn give_headers(&self, ctx: *mut AvCodecContext, headers: &[u8]) -> Result<()> {
-        /// `AV_INPUT_BUFFER_PADDING_SIZE`: zeros a decoder may read past the end.
-        const PADDING: usize = 64;
-        let len = c_int::try_from(headers.len()).map_err(|_| decode_error("headers too large"))?;
-        // SAFETY: a plain allocator; freed below on every path.
-        let mut params = unsafe { (self.parameters_alloc)() };
-        if params.is_null() {
-            return Err(decode_error("avcodec_parameters_alloc failed"));
-        }
-        // SAFETY: live parameters and context; the head is used only if a
-        // fresh one of this context looks as it should. `extradata` is the
-        // library's own memory, `len` bytes and the padding, and goes with
-        // the parameters.
-        let given = unsafe {
-            let head = params as *mut ParametersHead;
-            let mut r = (self.parameters_from_context)(params, ctx);
-            if r >= 0
-                && (*head).codec_type == 0
-                && (*head).extradata.is_null()
-                && (*head).extradata_size == 0
-            {
-                let copy = (self.mallocz)(headers.len() + PADDING).cast::<u8>();
-                if !copy.is_null() {
-                    std::ptr::copy_nonoverlapping(headers.as_ptr(), copy, headers.len());
-                    (*head).extradata = copy;
-                    (*head).extradata_size = len;
-                    r = (self.parameters_to_context)(ctx, params);
-                }
-            } else {
-                r = r.min(-1);
-            }
-            (self.parameters_free)(&mut params);
-            r
-        };
-        if given < 0 {
-            return Err(decode_error("libavcodec takes no headers"));
-        }
-        Ok(())
-    }
-
-    /// Read an integer option of a codec context by name.
-    fn opt_int(&self, ctx: *mut AvCodecContext, name: &CStr) -> Option<i64> {
-        let mut v = 0i64;
-        // SAFETY: valid context, NUL-terminated name, valid out-pointer.
-        let r = unsafe { (self.opt_get_int)(ctx, name.as_ptr(), 0, &mut v) };
-        (r >= 0).then_some(v)
-    }
 }
 
 fn api() -> Result<&'static Api> {
@@ -522,7 +426,6 @@ pub(super) fn supports(codec: &VideoCodec) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     H264,
-    Vc1,
 }
 
 impl Kind {
@@ -530,11 +433,7 @@ impl Kind {
         match codec {
             VideoCodec::H264 => Some(Self::H264),
             // (Ours.)
-            VideoCodec::Hevc | VideoCodec::Vp9 | VideoCodec::Av1 => None,
-            VideoCodec::Unknown(id) => match id.trim().to_ascii_lowercase().as_str() {
-                "vc1" | "wvc1" | "vc-1" => Some(Self::Vc1),
-                _ => None,
-            },
+            _ => None,
         }
     }
 
@@ -542,7 +441,6 @@ impl Kind {
     fn decoder_names(self) -> &'static [&'static CStr] {
         match self {
             Self::H264 => &[c"h264"],
-            Self::Vc1 => &[c"vc1"],
         }
     }
 
@@ -551,12 +449,7 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Self::H264 => "sw-h264 (libavcodec)",
-            Self::Vc1 => "sw-vc1 (libavcodec)",
         }
-    }
-
-    fn is_nal_based(self) -> bool {
-        self == Self::H264
     }
 }
 
@@ -601,29 +494,6 @@ fn no_decoder(kind: Kind) -> PlayerError {
     PlayerError::UnsupportedCodec(format!("this libavcodec has no software {kind:?} decoder"))
 }
 
-/// The sequence header and the entry point of a VC-1 (Advanced Profile)
-/// stream, up to its first picture: behind a BITMAPINFOHEADER in Matroska, in
-/// the `dvc1` box of an MP4, in front of a keyframe in a transport stream.
-fn vc1_headers(data: &[u8]) -> Option<Vec<u8>> {
-    const SEQUENCE: u8 = 0x0f;
-    const ENTRY_POINT: u8 = 0x0e;
-    const PICTURE: std::ops::RangeInclusive<u8> = 0x0b..=0x0d;
-    let codes = data.windows(4).enumerate();
-    let mut codes = codes
-        .filter(|(_, w)| w[..3] == [0, 0, 1])
-        .map(|(at, w)| (at, w[3]));
-    let (from, _) = codes.find(|(_, code)| *code == SEQUENCE)?;
-    let (mut entry, mut to) = (false, data.len());
-    for (at, code) in codes {
-        entry |= code == ENTRY_POINT;
-        if PICTURE.contains(&code) {
-            to = at;
-            break;
-        }
-    }
-    entry.then(|| data[from..to].to_vec())
-}
-
 // ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
@@ -632,7 +502,6 @@ fn vc1_headers(data: &[u8]) -> Option<Vec<u8>> {
 pub struct LibavcodecDecoder {
     api: &'static Api,
     kind: Kind,
-    /// Null until a VC-1 stream has said its headers.
     ctx: *mut AvCodecContext,
     pkt: *mut AvPacket,
     frame: *mut AvFrame,
@@ -640,8 +509,7 @@ pub struct LibavcodecDecoder {
     /// NAL length prefix of H.264 packets (0: Annex B).
     nal_length_size: u8,
     /// Annex B parameter sets of the configuration record,
-    /// put in front of the first packet and again after every reset; VC-1's
-    /// headers.
+    /// put in front of the first packet and again after every reset.
     config: Vec<u8>,
     config_pending: bool,
     /// Colour description of the latest SPS (H.264).
@@ -656,7 +524,7 @@ pub struct LibavcodecDecoder {
     /// PTS of the last picture handed out, for pictures without one.
     last_pts: Option<f64>,
     /// Which access units a seek pre-roll may leave undecoded (H.264).
-    pre_roll: Option<PreRollGate>,
+    pre_roll: PreRollGate,
     /// A key frame went in since open / the last reset: pre-roll skips
     /// only start after one.
     keyframe_seen: bool,
@@ -667,13 +535,6 @@ pub struct LibavcodecDecoder {
     /// Layout of the last `AVFrame.format` seen, so the name lookup and
     /// match run once per stream rather than per picture.
     last_pix_fmt: Option<(c_int, PixLayout, bool)>,
-    /// Context colour read for the last picture's
-    /// (width, height, format).
-    ctx_signal: Option<((c_int, c_int, c_int), ColorSignal)>,
-    /// Pictures still to re-read the context colour for after a key
-    /// frame went in (a new sequence may change it at the same size;
-    /// frame threads delay its output by up to `threads` pictures).
-    ctx_signal_refresh: usize,
 }
 
 // SAFETY: the context, packet and frame are only touched through
@@ -702,41 +563,23 @@ impl LibavcodecDecoder {
             seek_floor: None,
             draining: false,
             last_pts: None,
-            pre_roll: match kind {
-                Kind::H264 => Some(PreRollGate::new(NalCodec::H264)),
-                _ => None,
-            },
+            pre_roll: PreRollGate::new(NalCodec::H264),
             keyframe_seen: false,
             skipped_decodes: 0,
             threads: 0,
             last_pix_fmt: None,
-            ctx_signal: None,
-            ctx_signal_refresh: 0,
         };
         dec.read_config(track)?;
-        if dec.kind != Kind::Vc1 || !dec.config.is_empty() {
-            dec.open()?;
-        } else if api.find_decoder(kind).is_none() {
-            return Err(no_decoder(kind));
-        }
+        dec.open()?;
         Ok(dec)
     }
 
     /// Parameter sets of the `avcC` record as Annex B, and the
     /// NAL length size of the packets.
     fn read_config(&mut self, track: &VideoTrackInfo) -> Result<()> {
-        if self.kind == Kind::Vc1 {
-            self.config = vc1_headers(&track.extra_data).unwrap_or_default();
-            return Ok(());
-        }
-        if !self.kind.is_nal_based() {
-            return Ok(());
-        }
         let units = TrackUnits::of(track)?;
         self.nal_length_size = units.nal_length_size;
-        if let Some(gate) = self.pre_roll.as_mut() {
-            gate.observe_config(units.units());
-        }
+        self.pre_roll.observe_config(units.units());
         for nal in &units.nals {
             self.inspect_nal(nal);
         }
@@ -779,9 +622,6 @@ impl LibavcodecDecoder {
                     api.error_text(r)
                 );
             }
-        }
-        if self.kind == Kind::Vc1 {
-            api.give_headers(self.ctx, &self.config)?;
         }
         // SAFETY: valid context and codec; no options dictionary.
         let r = unsafe { (api.open2)(self.ctx, codec, std::ptr::null_mut()) };
@@ -832,7 +672,7 @@ impl LibavcodecDecoder {
         self.keyframe_seen
             && !self.config_pending
             && bitstream::seek_skips_decode(self.seek_floor, pts_secs)
-            && self.pre_roll.as_ref().is_some_and(|g| g.disposable(scan))
+            && self.pre_roll.disposable(scan)
     }
 
     /// Send an H.264 packet, copied once: straight into the
@@ -854,17 +694,6 @@ impl LibavcodecDecoder {
         });
         self.config = config;
         r
-    }
-
-    /// Send one packet (`None`: end of stream), receiving pictures whenever
-    /// the decoder's input queue is full.
-    fn send(&mut self, payload: Option<(&[u8], i64)>, out: &mut Vec<VideoFrame>) -> Result<()> {
-        match payload {
-            Some((bytes, pts_us)) => {
-                self.send_with(bytes.len(), pts_us, out, |dst| dst.copy_from_slice(bytes))
-            }
-            None => self.send_packet(std::ptr::null(), out),
-        }
     }
 
     /// Send a `len`-byte packet whose payload `fill` writes straight into
@@ -1053,25 +882,7 @@ impl LibavcodecDecoder {
             hdr_metadata: self.light.metadata,
             ..self.signal
         };
-        let sent = self.signals.take(raw_pts).unwrap_or(now);
-        let mut signal = if self.kind.is_nal_based() {
-            sent
-        } else {
-            let key = (head.width, head.height, head.format);
-            match self.ctx_signal {
-                Some((k, signal)) if k == key && self.ctx_signal_refresh == 0 => signal,
-                _ => {
-                    self.ctx_signal_refresh = self.ctx_signal_refresh.saturating_sub(1);
-                    let signal = self.context_signal();
-                    self.ctx_signal = Some((key, signal));
-                    signal
-                }
-            }
-        };
-        signal.hdr_metadata = sent.hdr_metadata;
-        if !self.kind.is_nal_based() {
-            signal.sar = self.frame_sar();
-        }
+        let mut signal = self.signals.take(raw_pts).unwrap_or(now);
         if full_range && signal.color_range.is_none() {
             signal.color_range = Some(ColorRange::Full);
         }
@@ -1083,20 +894,6 @@ impl LibavcodecDecoder {
             pts,
             color,
         )))
-    }
-
-    /// The shape of the samples of the picture in `self.frame`, as the
-    /// stream says it (VC-1).
-    fn frame_sar(&self) -> Option<(u32, u32)> {
-        let at = self.api.frame_sar_offset?;
-        // SAFETY: `frame` holds a decoded picture; the offset was confirmed
-        // at load.
-        let [num, den] = unsafe {
-            let ratio = self.frame.cast::<u8>().add(at).cast::<[c_int; 2]>();
-            ratio.read_unaligned()
-        };
-        let (num, den) = (u32::try_from(num).ok()?, u32::try_from(den).ok()?);
-        (num > 0 && den > 0).then_some((num, den))
     }
 
     /// Layout of FFmpeg pixel format `format`, looked up by name.
@@ -1116,35 +913,6 @@ impl LibavcodecDecoder {
                 "libavcodec returned pixel format {name:?} ({format})"
             ))
         })
-    }
-
-    /// Colour description the decoder exported on its context,
-    /// read through the AVOption table so no struct offset is involved.
-    fn context_signal(&self) -> ColorSignal {
-        let get = |name: &CStr| self.api.opt_int(self.ctx, name);
-        let code = |name: &CStr| {
-            get(name)
-                .filter(|&v| v != H273_UNSPECIFIED && (0..=255).contains(&v))
-                .map(|v| v as u8)
-        };
-        ColorSignal {
-            color_space: code(c"colorspace").and_then(bitstream::color_space_from_matrix),
-            transfer: code(c"color_trc").and_then(bitstream::transfer_from_characteristics),
-            color_range: get(c"color_range")
-                .filter(|&r| r != AVCOL_RANGE_UNSPECIFIED)
-                .map(|r| bitstream::color_range_from_flag(r == AVCOL_RANGE_JPEG)),
-            // `AVCHROMA_LOC_*`: 0 is unspecified, the rest are H.273's plus one.
-            chroma_location: get(c"chroma_sample_location")
-                .filter(|v| (1..=6).contains(v))
-                .map(|v| crate::ChromaLocation::from_h273(v as u32 - 1)),
-            ..Default::default()
-        }
-    }
-
-    /// Whether the headers go in front of the first packet: VC-1's were
-    /// given when it opened.
-    fn prefixes_config(&self) -> bool {
-        !self.config.is_empty() && self.kind != Kind::Vc1
     }
 
     fn note_skipped_decode(&mut self) {
@@ -1181,67 +949,38 @@ impl VideoDecoder for LibavcodecDecoder {
     }
 
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
-        if self.ctx.is_null() {
-            // VC-1 whose container has no headers: the first keyframe does.
-            let Some(headers) = vc1_headers(&packet.data) else {
-                return Ok(Vec::new());
-            };
-            self.config = headers;
-            self.open()?;
-        }
         if self.draining {
             // SAFETY: valid context; leaves the end-of-stream state.
             unsafe { (self.api.flush_buffers)(self.ctx) };
             self.draining = false;
-            self.config_pending = self.prefixes_config();
+            self.config_pending = !self.config.is_empty();
             self.keyframe_seen = false;
         }
         let pts_us = pts_to_us(packet.pts_secs);
         let mut out = Vec::new();
-        if self.kind.is_nal_based() {
-            let unit = match AnnexB::of(&packet.data, self.nal_length_size) {
-                Ok(unit) => unit,
-                Err(e) => {
-                    // A packet that cannot be framed still uses up the
-                    // pending parameter sets.
-                    self.config_pending = false;
-                    return Err(e);
-                }
-            };
-            if unit.is_empty() {
-                return Ok(out);
-            }
-            let mut scan = AuScan::default();
-            unit.for_each(|nal| {
-                self.inspect_nal(nal);
-                if let Some(gate) = self.pre_roll.as_mut() {
-                    gate.scan(&mut scan, nal);
-                }
-            });
-            if self.pre_roll_skips(&scan, packet.pts_secs) {
-                self.note_skipped_decode();
-                return Ok(out);
-            }
-            self.keyframe_seen |= packet.is_keyframe;
-            self.send_annexb(&unit, pts_us, &mut out)?;
-        } else {
-            if packet.data.is_empty() {
-                return Ok(out);
-            }
-            if packet.is_keyframe {
-                self.ctx_signal_refresh = self.threads + 4;
-            }
-            self.keyframe_seen |= packet.is_keyframe;
-            if self.config_pending {
+        let unit = match AnnexB::of(&packet.data, self.nal_length_size) {
+            Ok(unit) => unit,
+            Err(e) => {
+                // A packet that cannot be framed still uses up the
+                // pending parameter sets.
                 self.config_pending = false;
-                let mut combined = Vec::with_capacity(self.config.len() + packet.data.len());
-                combined.extend_from_slice(&self.config);
-                combined.extend_from_slice(&packet.data);
-                self.send(Some((&combined, pts_us)), &mut out)?;
-            } else {
-                self.send(Some((&packet.data, pts_us)), &mut out)?;
+                return Err(e);
             }
+        };
+        if unit.is_empty() {
+            return Ok(out);
         }
+        let mut scan = AuScan::default();
+        unit.for_each(|nal| {
+            self.inspect_nal(nal);
+            self.pre_roll.scan(&mut scan, nal);
+        });
+        if self.pre_roll_skips(&scan, packet.pts_secs) {
+            self.note_skipped_decode();
+            return Ok(out);
+        }
+        self.keyframe_seen |= packet.is_keyframe;
+        self.send_annexb(&unit, pts_us, &mut out)?;
         Ok(out)
     }
 
@@ -1252,7 +991,7 @@ impl VideoDecoder for LibavcodecDecoder {
         }
         if !self.draining {
             self.draining = true;
-            self.send(None, &mut out)?;
+            self.send_packet(std::ptr::null(), &mut out)?;
         }
         self.receive(&mut out)?;
         Ok(out)
@@ -1264,12 +1003,10 @@ impl VideoDecoder for LibavcodecDecoder {
             unsafe { (self.api.flush_buffers)(self.ctx) };
         }
         self.draining = false;
-        self.config_pending = self.prefixes_config();
+        self.config_pending = !self.config.is_empty();
         self.seek_floor = None;
         self.last_pts = None;
         self.signals.clear();
-        self.ctx_signal = None;
-        self.ctx_signal_refresh = 0;
         self.keyframe_seen = false;
         Ok(())
     }
@@ -1372,13 +1109,9 @@ mod tests {
         assert_eq!(paired_avutil_major(api.avcodec_major), api.avutil_major);
         assert!(supports(&VideoCodec::H264), "no h264 decoder");
         // (Ours.)
-        for ours in ["vp8", "mpeg2", "mpeg4"] {
+        for ours in ["vp8", "mpeg2", "mpeg4", "vc1"] {
             assert!(!supports(&VideoCodec::Unknown(ours.into())));
         }
-        assert!(
-            supports(&VideoCodec::Unknown("vc1".into())),
-            "no vc1 decoder"
-        );
         assert!(!supports(&VideoCodec::Unknown("mpeg1".into())));
         let name = |f: c_int| unsafe { CStr::from_ptr((api.pix_fmt_name)(f)) }.to_owned();
         // Enum values from libavutil/pixfmt.h that are stable across 6..9.

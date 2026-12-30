@@ -1055,8 +1055,9 @@ pub fn codec_name(id: &str, private: &[u8]) -> Option<&'static str> {
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => "mpeg4",
         "V_MPEG4/MS/V3" => "msmpeg4",
         VFW => match &private.get(16..20)?.to_ascii_uppercase()[..] {
-            b"WVC1" => "vc1",
-            b"WMV1" | b"WMV2" | b"WMV3" | b"WMVA" => "wmv",
+            b"WVC1" | b"WMVA" => "vc1",
+            b"WMV3" => "wmv3",
+            b"WMV1" | b"WMV2" => "wmv",
             // (Nearly every encoder had a name of its own for it.)
             b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"3IV2" | b"3IVX" | b"RMP4"
             | b"MP4S" | b"M4S2" | b"BLZ0" | b"DXGM" | b"FFDS" | b"FVFW" | b"SMP4" | b"SEDG"

@@ -420,6 +420,7 @@ mod tests {
             depth: [depth; 2],
             grain: None,
             noise: None,
+            levels: None,
         };
         (packed, looks)
     }

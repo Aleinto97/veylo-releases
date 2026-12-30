@@ -1,4 +1,4 @@
-//! The bits of MPEG's first formats, one after the other, and codes of several of them.
+//! The bits of the older formats, one after the other, and codes of several of them.
 
 /// What a stream says cannot be.
 #[derive(Debug)]
@@ -201,6 +201,104 @@ impl<const LONG: u32, const REST: usize> Runs<LONG, REST> {
         match next >> REST.trailing_zeros() {
             0 => self.rest[next & (REST - 1)],
             _ => self.first[next >> (LONG - 10) & 1023],
+        }
+    }
+}
+
+/// Codes of any length by the next bits: by the first of them, and where a code is longer by as many more
+/// again. (Made when they are first wanted: written out they would lie in the program for good.)
+pub struct Codes {
+    first: u32,
+    all: Vec<Code>,
+}
+#[derive(Clone, Copy, Default)]
+struct Code {
+    /// What it stands for; or where those lie that begin like this.
+    v: u16,
+    /// How many bits it has here. (None: there is no such code.)
+    bits: u8,
+    /// How many more tell which of those it is.
+    more: u8,
+}
+impl Codes {
+    /// Of codes written as numbers, a one and behind it their bits, and what they stand for: by the first
+    /// `first` bits.
+    pub fn new(first: u32, codes: impl IntoIterator<Item = (u32, u16)>) -> Self {
+        let codes: Vec<_> = codes.into_iter().collect();
+        let mut all = vec![Code::default(); 1 << first];
+        Self::grow(&mut all, 0, first, &codes);
+        Self { first, all }
+    }
+    /// Those whose place is in the table that begins at `at` and is for so many bits.
+    fn grow(all: &mut Vec<Code>, at: usize, wide: u32, codes: &[(u32, u16)]) {
+        let mut longer = std::collections::BTreeMap::<u32, Vec<(u32, u16)>>::new();
+        for &(code, v) in codes {
+            let bits = code.ilog2();
+            let own = code - (1 << bits);
+            if let Some(less) = bits.checked_sub(wide + 1) {
+                let less = less + 1;
+                let rest = own & ((1 << less) - 1) | 1 << less;
+                longer.entry(own >> less).or_default().push((rest, v));
+                continue;
+            }
+            let more = wide - bits;
+            let bits = bits as u8;
+            all[at + ((own as usize) << more)..][..1 << more].fill(Code { v, bits, more: 0 });
+        }
+        for (first, codes) in longer {
+            let most = codes.iter().map(|(code, _)| code.ilog2()).max();
+            let more = most.unwrap_or(1).min(8);
+            let place = all.len();
+            all.resize(place + (1 << more), Code::default());
+            all[at + first as usize] = Code {
+                v: u16::try_from(place).expect("a short table"),
+                bits: wide as u8,
+                more: more as u8,
+            };
+            Self::grow(all, place, more, &codes);
+        }
+    }
+    /// (Of the bits that are there: as many as the longest code has.)
+    #[inline(always)]
+    pub fn read(&self, bits: &mut Bits) -> Done<u16> {
+        let mut code = self.all[bits.peek(self.first) as usize];
+        while code.more > 0 {
+            bits.skip(code.bits.into());
+            let next = bits.peek(code.more.into()) as usize;
+            code = self.all[usize::from(code.v) + next];
+        }
+        bits.skip(code.bits.into());
+        match code.bits {
+            0 => Err(Damaged),
+            _ => Ok(code.v),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codes are found by their bits, however many they have; others are none.
+    #[test]
+    fn a_code_is_what_its_bits_say() {
+        let codes = [
+            0b10,
+            0b110,
+            0b1_111_0101_0110_0111_1000_1,
+            0b1_111_0101_1,
+            0b1_1100,
+        ];
+        let table = Codes::new(4, codes.into_iter().zip(1..));
+        for (code, v) in codes.into_iter().zip(1..) {
+            let long = code.ilog2();
+            let data = ((code - (1 << long)) << (32 - long) | 0x55).to_be_bytes();
+            let mut bits = Bits::new(&data);
+            assert_eq!(table.read(&mut bits).ok(), Some(v));
+            assert_eq!(bits.place(), long as usize);
+        }
+        for none in [[0xD0, 0], [0xF5, 0x67], [0xFF, 0]] {
+            assert!(table.read(&mut Bits::new(&none)).is_err());
         }
     }
 }

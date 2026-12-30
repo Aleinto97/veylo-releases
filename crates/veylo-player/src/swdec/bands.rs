@@ -715,8 +715,17 @@ impl<S: Sample, N> Frame<S, N> {
         many: usize,
         own: &'a mut [S],
     ) -> (&'a [S], usize) {
+        let (plane, from) = self.field(field, c);
+        match self.as_it_is::<W>((c, plane, from), at, many) {
+            Some(there) => there,
+            None => (self.made_of_field::<W>((c, plane, from), at, many, own), W),
+        }
+    }
+    /// A plane, or one of its fields, and where its first line begins.
+    #[inline(always)]
+    fn field(&self, field: Option<usize>, c: usize) -> (Plane, usize) {
         let whole = self.planes[c];
-        let (plane, from) = match field {
+        match field {
             None => (whole, 0),
             Some(first) => (
                 Plane {
@@ -727,16 +736,42 @@ impl<S: Sample, N> Frame<S, N> {
                 },
                 first * whole.stride,
             ),
-        };
+        }
+    }
+    #[inline(always)]
+    fn as_it_is<const W: usize>(
+        &self,
+        (c, plane, from): (usize, Plane, usize),
+        at: (i32, i32),
+        many: usize,
+    ) -> Option<(&[S], usize)> {
         let line = at.1 as usize & ((1 << plane.band) - 1);
         let there = plane.inside::<W>(at, many);
-        match there.filter(|_| line + many <= 1 << plane.band) {
-            Some((x, y)) => {
-                let band = self.band(y >> plane.band);
-                (&band[c][line * plane.stride + from + x..], plane.stride)
-            }
-            None => (self.made_of_field::<W>((c, plane, from), at, many, own), W),
+        let (x, y) = there.filter(|_| line + many <= 1 << plane.band)?;
+        let band = self.band(y >> plane.band);
+        Some((&band[c][line * plane.stride + from + x..], plane.stride))
+    }
+    /// The same for whoever wants something else beyond the edges: `line` says for each line that is not
+    /// there as it is, of a field by itself, which one it is of the whole picture.
+    #[inline(always)]
+    pub fn of_field_by<'a, const W: usize>(
+        &'a self,
+        field: Option<usize>,
+        c: usize,
+        at: (i32, i32),
+        many: usize,
+        own: &'a mut [S],
+        line: impl Fn(i32) -> usize,
+    ) -> (&'a [S], usize) {
+        let (plane, from) = self.field(field, c);
+        if let Some(there) = self.as_it_is::<W>((c, plane, from), at, many) {
+            return there;
         }
+        let own = &mut own[..many * W];
+        for (out, y) in own.as_chunks_mut::<W>().0.iter_mut().zip(at.1..) {
+            *out = some_of(self.line(c, line(y)), at.0);
+        }
+        (own, W)
     }
     #[inline(never)]
     fn made_of_field<'a, const W: usize>(
