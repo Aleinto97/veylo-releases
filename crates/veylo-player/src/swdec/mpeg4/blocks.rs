@@ -45,6 +45,8 @@ pub(super) struct Way<'a> {
     pub weights: Option<&'a [Weights; 2]>,
     /// All coefficients come in the order for fields.
     pub upright: bool,
+    /// Their codes can be read backward as well.
+    pub backward: bool,
     /// The largest first coefficient there is.
     pub top: i32,
 }
@@ -83,13 +85,17 @@ pub(super) fn own(
     out: &mut Block,
 ) -> Done<[Edge; 2]> {
     // (Lent as a copy: so what is there of the bits need not lie in memory for all the rest.)
+    let read = match way.backward {
+        true => own_apart::<true>,
+        false => own_apart::<false>,
+    };
     let mut lent = *bits;
-    let done = own_apart(&mut lent, way, (i, how, some, foreseen), near, out);
+    let done = read(&mut lent, way, (i, how, some, foreseen), near, out);
     *bits = lent;
     done
 }
 #[inline(never)]
-fn own_apart(
+fn own_apart<const BACK: bool>(
     bits: &mut Bits,
     way: Way,
     (i, how, some, foreseen): (usize, First, bool, bool),
@@ -120,23 +126,17 @@ fn own_apart(
         let places = &PLACES[order];
         let mut at = usize::from(!matches!(how, First::Alike));
         loop {
-            all.fill_to(13);
-            let mut run = RUN[0].next(&all);
-            all.skip(u32::from(run.bits));
-            let mut v = i32::from(run.v);
-            if run.zeros >= APART {
-                (all, run.zeros, v, run.sign) = apart(0, all, run)?;
-            }
-            at += usize::from(run.zeros % LAST);
+            let (zeros, v, sign);
+            (all, zeros, v, sign) = next::<0, BACK>(all)?;
+            at += usize::from(zeros % LAST);
             if at > 63 {
                 return Err(Damaged);
             }
             let place = places[at] & 63;
             at += 1;
-            let sign = i32::from(run.sign);
             coefficients[usize::from(place)] = ((v ^ sign) - sign) as i16;
             there |= 1 << place;
-            if run.zeros >= LAST {
+            if zeros >= LAST {
                 break;
             }
         }
@@ -215,9 +215,11 @@ fn nearest(a: i32, b: i32) -> i32 {
 /// is, and scales their coefficients.
 #[inline(always)]
 pub(super) fn others(bits: &mut Bits, way: Way, these: u32, out: &mut [Block; 6]) -> Done {
-    let read = match way.weights {
-        Some(_) => some::<true>,
-        None => some::<false>,
+    let read = match (way.weights, way.backward) {
+        (Some(_), false) => some::<true, false>,
+        (None, false) => some::<false, false>,
+        (Some(_), true) => some::<true, true>,
+        (None, true) => some::<false, true>,
     };
     let mut lent = *bits;
     let done = read(&mut lent, way, these, out);
@@ -225,7 +227,7 @@ pub(super) fn others(bits: &mut Bits, way: Way, these: u32, out: &mut [Block; 6]
     done
 }
 #[inline(never)]
-fn some<const WEIGHTED: bool>(
+fn some<const WEIGHTED: bool, const BACK: bool>(
     bits: &mut Bits,
     way: Way,
     mut these: u32,
@@ -245,20 +247,14 @@ fn some<const WEIGHTED: bool>(
         };
         let (mut at, mut reach, mut size, mut odd) = (0, 0, 0u32, 0);
         loop {
-            all.fill_to(13);
-            let mut run = RUN[1].next(&all);
-            all.skip(u32::from(run.bits));
-            let mut v = i32::from(run.v);
-            if run.zeros >= APART {
-                (all, run.zeros, v, run.sign) = apart(1, all, run)?;
-            }
-            at += usize::from(run.zeros % LAST);
+            let (zeros, v, sign);
+            (all, zeros, v, sign) = next::<1, BACK>(all)?;
+            at += usize::from(zeros % LAST);
             if at > 63 {
                 return Err(Damaged);
             }
             let place = usize::from(places[at] & 63);
             at += 1;
-            let sign = i32::from(run.sign);
             // (Some cameras tell of one that is nothing.)
             let some = i32::from(v > 0);
             let v = match WEIGHTED {
@@ -271,7 +267,7 @@ fn some<const WEIGHTED: bool>(
             reach |= place;
             // (Less one where it is below zero.)
             size = size.wrapping_add((v ^ sign) as u32);
-            if run.zeros >= LAST {
+            if zeros >= LAST {
                 break;
             }
         }
@@ -286,12 +282,53 @@ fn some<const WEIGHTED: bool>(
     *bits = all;
     Ok(())
 }
+/// The next coefficient: the zeros before it ([`LAST`] more for the last one), how far it is from zero, and
+/// its sign, all ones where it is below. `OF`: 0 for blocks that need no other picture.
+#[inline(always)]
+fn next<const OF: usize, const BACK: bool>(mut bits: Bits) -> Done<(Bits, u8, i32, i32)> {
+    if BACK {
+        return backward(OF, bits);
+    }
+    bits.fill_to(13);
+    let run = RUN[OF].next(&bits);
+    bits.skip(u32::from(run.bits));
+    if run.zeros >= APART {
+        return apart(OF, bits, run);
+    }
+    Ok((bits, run.zeros, i32::from(run.v), i32::from(run.sign)))
+}
+/// The same by codes that can be read backward. (Hardly anybody has them: so they are looked for one after
+/// the other.)
+#[inline(never)]
+fn backward(of: usize, mut bits: Bits) -> Done<(Bits, u8, i32, i32)> {
+    bits.fill();
+    if bits.peek(4) == 0 {
+        // Number by number, and what tells of that at either end.
+        bits.skip(5);
+        let zeros = bits.take(7) as u8;
+        bits.skip(1);
+        let v = bits.take(11) as i32;
+        bits.fill();
+        bits.skip(5);
+        let sign = -(bits.take(1) as i32);
+        return Ok((bits, zeros, v, sign));
+    }
+    let next = bits.peek(15);
+    let found = RUNS_BACK
+        .iter()
+        .find(|run| next >> (15 - run.0) == u32::from(run.1));
+    let (long, _, own, other) = found.ok_or(Damaged)?;
+    let [zeros, v] = [own, other][of];
+    bits.skip(u32::from(*long));
+    let sign = -(bits.take(1) as i32);
+    Ok((bits, *zeros, i32::from(*v), sign))
+}
 /// A coefficient for which there is no code of its own: farther from zero than those that have one, or after
 /// more zeros, or told number by number. The zeros before it, how far it is from zero, and its sign. `of`:
 /// 0 for blocks that need no other picture; `run`: what the code said. (What is left of the bits comes back,
 /// so that they need not lie in memory.)
 #[inline(never)]
-fn apart(of: usize, mut bits: Bits, run: Run) -> Done<(Bits, u8, i32, i8)> {
+fn apart(of: usize, mut bits: Bits, run: Run) -> Done<(Bits, u8, i32, i32)> {
     if run.bits == 0 {
         return Err(Damaged);
     }
@@ -303,7 +340,7 @@ fn apart(of: usize, mut bits: Bits, run: Run) -> Done<(Bits, u8, i32, i8)> {
         bits.skip(1);
         let v = (bits.take(12) as i32) << 20 >> 20;
         bits.skip(1);
-        return Ok((bits, zeros, v.abs(), if v < 0 { -1 } else { 0 }));
+        return Ok((bits, zeros, v.abs(), v >> 31));
     }
     bits.skip(how / 2 + 1);
     let run = RUN[of].next(&bits);
@@ -321,5 +358,5 @@ fn apart(of: usize, mut bits: Bits, run: Run) -> Done<(Bits, u8, i32, i8)> {
         }
         (zeros + more, v)
     };
-    Ok((bits, zeros, i32::from(v), run.sign))
+    Ok((bits, zeros, i32::from(v), i32::from(run.sign)))
 }

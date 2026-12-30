@@ -35,8 +35,10 @@ pub(super) struct Layer {
     pub quarters: bool,
     /// Its pictures may come in packets, each of which can be read by itself.
     pub packets: bool,
-    /// What a packet says of its macroblocks comes before all coefficients.
+    /// What a packet says of its macroblocks comes before all coefficients; and these have codes that can be
+    /// read backward, from the end of a packet whose middle is lost.
     pub apart: bool,
+    pub backward: bool,
     /// No picture waits for others that are shown before it. (`None`: it does not say.)
     pub in_order: Option<bool>,
     /// How wide a sample is, and how high.
@@ -445,6 +447,7 @@ fn guess(data: &[u8], size: [usize; 2]) -> Done<Layer> {
         quarters: false,
         packets: false,
         apart: false,
+        backward: false,
         in_order: None,
         sample: None,
         efforts: [0; 3],
@@ -534,10 +537,7 @@ fn layer(bits: &mut Bits, version: u32) -> Done<Layer> {
     };
     let packets = !bits.flag();
     let apart = bits.flag();
-    if apart && bits.flag() {
-        // Codes that can be read backward.
-        return Err(Damaged);
-    }
+    let backward = apart && bits.flag();
     let named = version != 1 && bits.flag();
     if named {
         bits.read(3);
@@ -556,6 +556,7 @@ fn layer(bits: &mut Bits, version: u32) -> Done<Layer> {
         quarters,
         packets,
         apart,
+        backward,
         in_order,
         sample: sample.filter(|sample| sample.0 > 0 && sample.1 > 0),
         efforts,

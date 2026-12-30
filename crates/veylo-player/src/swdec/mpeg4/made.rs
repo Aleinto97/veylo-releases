@@ -35,6 +35,7 @@ impl Maker<'_> {
             q: told.q,
             weights: plan.layer.weights.as_ref(),
             upright: plan.picture.upright,
+            backward: plan.layer.backward && plan.picture.kind != Kind::Between,
             // (What was not cut off is a little more: they are multiples of up to 46.)
             top: if plan.habits.no_top { 2111 } else { 2047 },
         };

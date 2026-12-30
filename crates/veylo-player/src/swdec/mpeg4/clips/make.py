@@ -14,7 +14,8 @@ def table(name):
 def code(name): return {value[0]: (bits, c) for bits, c, *value in table(name)}
 KINDS = [code('KINDS_I'), code('KINDS_P')]
 PATTERNS, MOTIONS = code('PATTERNS'), code('MOTIONS')
-RUNS = [{(v[0 + 2 * k] // 64, v[0 + 2 * k] % 64, v[1 + 2 * k]): (bits, c) for bits, c, *v in table('RUNS')} for k in range(2)]
+def runs(name): return [{(v[0 + 2 * k] // 64, v[0 + 2 * k] % 64, v[1 + 2 * k]): (bits, c) for bits, c, *v in table(name)} for k in range(2)]
+RUNS, RUNS_BACK = runs('RUNS'), runs('RUNS_BACK')
 FARTHEST = [{key[:2]: max(k[2] for k in runs if k[:2] == key[:2]) for key in runs} for runs in RUNS]
 LONGEST = [{(key[0], key[2]): max(k[1] for k in runs if (k[0], k[2]) == (key[0], key[2])) for key in runs} for runs in RUNS]
 ESCAPE = (7, 3)
@@ -88,7 +89,7 @@ class Stream:
                     self.efforts[which] += one * (4 if len(group) == 4 and group[1] == 0 and i == 3 else 8)
         out.put(1, 'packets' not in has)
         out.put(1, 'apart' in has)
-        if 'apart' in has: out.put(1, 0)
+        if 'apart' in has: out.put(1, 'back' in has)
         if version != 1:
             out.put(1, 'named' in has)
             if 'named' in has: out.put(3, 0)
@@ -265,6 +266,10 @@ class Stream:
             all_.append((zeros, far * self.any(-1, 1))); at += zeros + 1
         for i, (zeros, v) in enumerate(all_):
             last, far = int(i + 1 == len(all_)), abs(v)
+            if 'back' in self.has and self.kind != 'B':
+                if (last, zeros, far) in RUNS_BACK[of] and self.yes(.9): out.code(RUNS_BACK[of][last, zeros, far]); out.put(1, int(v < 0))
+                else: out.put(5, 1); out.put(1, last); out.put(6, zeros); out.put(1, 1); out.put(11, far); out.put(5, 16); out.put(1, int(v < 0))
+                continue
             runs, more, longer = RUNS[of], FARTHEST[of].get((last, zeros)), LONGEST[of].get((last, far))
             ways = []
             if (last, zeros, far) in runs: ways += [0] * 9
@@ -368,6 +373,6 @@ if __name__ == '__main__':
     kept('fields', Stream(2, (4, 5), ('fields', 'quarters')).film(WHOLE))
     kept('warped', Stream(3, (5, 4), ('warped', 'quarters', 'named'), points=3).film(WARPED))
     kept('even', Stream(4, (4, 4), ('warped', 'packets'), points=1).film(WARPED))
-    kept('apart', Stream(5, (5, 4), ('packets', 'apart', 'alike', 'efforts'), q=31).film('I0 P1 P2 P3 I4 P5'))
+    kept('apart', Stream(5, (5, 4), ('packets', 'apart', 'back', 'alike', 'efforts'), q=31).film('I0 P1 P2 P3 I4 P5'))
     # Something to look at.
     encoded('film', 'libxvid', 14, '98x70', '-b:v', '200k', '-qmin', '4', '-bf', '2', '-flags', '+mv4')

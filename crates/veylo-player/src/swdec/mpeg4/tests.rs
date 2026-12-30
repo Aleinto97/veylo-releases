@@ -16,7 +16,7 @@ const CLIPS: [Clip; 6] = [
     clip!("warped", 9, Some(0x5687_732d_ac03_63e5), 200),
     clip!("even", 9, Some(0x876b_e99c_cf46_0751), 100),
     // Packets that say first what their macroblocks are. (No other decoder at hand has all of that.)
-    clip!("apart", 6, Some(0x56cd_0cae_3e82_f090), 200),
+    clip!("apart", 6, Some(0xc21c_1069_9728_64fa), 200),
     // Something to look at, by Xvid; its size is no multiple of anything.
     clip!("film", 13, Some(0x8f95_8ba0_633c_c6dc), 60),
 ];
