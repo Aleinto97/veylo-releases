@@ -17,7 +17,7 @@
 //! so that the sink can rest, headphones included.
 //!
 //! No build-time C library: the five functions are resolved with
-//! our own `Library`, so a system without libpulse simply falls back to cpal.
+//! our own `Library`, so a system without libpulse simply goes on to ALSA.
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr};

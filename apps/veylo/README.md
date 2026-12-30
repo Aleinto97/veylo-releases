@@ -16,7 +16,7 @@ Open a local film by dropping it onto the window, entering its path in Settings,
 cargo run --release --locked -- assets/colour-bars.mp4
 ```
 
-On Linux the build needs the ALSA development headers, pkg-config, and a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. No codec library is needed: where the hardware does not decode MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), VC-1 (Windows Media Video 9), H.264, HEVC, VP8, VP9 or AV1, Veylo does it itself. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
+On Linux it needs a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. No codec library is needed: where the hardware does not decode MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), VC-1 (Windows Media Video 9), H.264, HEVC, VP8, VP9 or AV1, Veylo does it itself. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
 
 ## Find a film
 

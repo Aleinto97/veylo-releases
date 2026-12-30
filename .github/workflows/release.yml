@@ -278,10 +278,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Linux build and launch dependencies
-        # Build: ALSA headers. Launch under Xvfb: Mesa's software GL/EGL and Vulkan (lavapipe), and the
+        # To launch it under Xvfb: Mesa's software GL/EGL and Vulkan (lavapipe), and the
         # X libraries winit and glutin open at run time.
         run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libasound2-dev libarchive-tools \
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libarchive-tools \
             xvfb libgl1-mesa-dri libegl1 libgles2 mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 \
             libxcursor1 libxrandr2 libxi6 libx11-xcb1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch

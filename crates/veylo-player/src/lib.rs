@@ -1,21 +1,15 @@
 //! Veylo player: a cross-platform media player (Linux, Windows, macOS,
 //! Android) built from pure-Rust components plus OS hardware APIs, without
 //! libmpv. Video decodes on VA-API (Linux), VideoToolbox (macOS), Media
-//! Foundation (Windows) or MediaCodec (Android), falling back to software
-//! decoders loaded at run time (`swdec`); audio plays through cpal
-//! (PipeWire/Pulse/ALSA, CoreAudio, WASAPI) or AAudio / OpenSL ES on
-//! Android; pictures present through wgpu, EGL/GL (`render::dmabuf_egl`,
+//! Foundation (Windows) or MediaCodec (Android), and by our own decoders
+//! (`swdec`) where these cannot; audio plays through PipeWire/PulseAudio,
+//! ALSA, CoreAudio, WASAPI, AAudio or OpenSL ES; pictures present through wgpu, EGL/GL (`render::dmabuf_egl`,
 //! also CGL on macOS) or D3D11 on Windows.
 //!
 //! Pipeline: [`Demuxer`] -> [`Packet`] -> (`bitstream` AVCC->Annex B) ->
 //! [`VideoDecoder`] -> [`VideoFrame`] -> `render`; audio packets -> `audio`
 //! -> [`AudioFrame`] -> audio output, with `sync` keeping video on the audio
 //! clock.
-
-// Off the television (its interface tried on a computer) the dependency is
-// there, and unused.
-#[cfg(all(feature = "webos", not(all(target_os = "linux", target_abi = "eabi"))))]
-use cpal as _;
 
 pub mod audio;
 pub mod bitstream;

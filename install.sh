@@ -159,7 +159,7 @@ else
     if command -v ldd >/dev/null 2>&1; then
         # Verify system shared libraries BEFORE touching an existing installation so a missing
         # dependency never leaves the user without their working copy. (Veylo itself links only
-        # glibc and ALSA; a bundle with a lib/ folder brings its own libraries.)
+        # glibc; a bundle with a lib/ folder brings its own libraries.)
         staged="$stage/veylo"
         missing=$(for f in "$staged/veylo" "$staged"/lib/*.so*; do [ -f "$f" ] && ldd "$f" 2>/dev/null; done \
             | awk '/=> not found/{print $1}' | sort -u | while read -r lib; do [ -e "$staged/lib/$lib" ] || echo "$lib"; done)
@@ -169,6 +169,7 @@ else
             arch_pkgs="" deb_pkgs="" fedora_pkgs=""
             for lib in $missing; do
                 case "$lib" in
+                    # (Copies up to 0.39 need this one.)
                     libasound*) arch_pkgs="$arch_pkgs alsa-lib"; deb_pkgs="$deb_pkgs libasound2t64"; fedora_pkgs="$fedora_pkgs alsa-lib" ;;
                     libmpv*) arch_pkgs="$arch_pkgs mpv"; deb_pkgs="$deb_pkgs libmpv2"; fedora_pkgs="$fedora_pkgs mpv-libs" ;;
                     libgtk-3*|libgdk-3*) arch_pkgs="$arch_pkgs gtk3"; deb_pkgs="$deb_pkgs libgtk-3-0t64"; fedora_pkgs="$fedora_pkgs gtk3" ;;

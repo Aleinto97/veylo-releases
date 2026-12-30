@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/Aleinto97/veylo-releases/main/insta
 ```
 
 * **What it installs:** self-contained bundle in `~/.local/lib/veylo`, CLI symlink at `~/.local/bin/veylo`, desktop launcher entry + icons, and `stremio://` / `veylo://` protocol handlers.
-* **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: ALSA (`libasound2`) and a graphics driver (the installer tells you if one is missing). Video is decoded by your GPU through VA-API, and what the GPU cannot decode by Veylo itself: MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), VC-1 (Windows Media Video 9), H.264, HEVC, VP8, VP9 and AV1. No codec library is used, and none is shipped.
+* **Runtime libraries:** glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch) and otherwise only what a desktop already has: a graphics driver, and PipeWire, PulseAudio or ALSA for sound. Video is decoded by your GPU through VA-API, and what the GPU cannot decode by Veylo itself: MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), VC-1 (Windows Media Video 9), H.264, HEVC, VP8, VP9 and AV1. No codec library is used, and none is shipped.
 * **Update / Uninstall:** use the in-app **Update** button or re-run the command above. To uninstall: `rm -rf ~/.local/lib/veylo ~/.local/bin/veylo ~/.local/share/applications/veylo.desktop ~/.local/share/icons/hicolor/*/apps/veylo.*` (your library & settings stay in `~/.local/share/veylo-dx`).
 
 ### macOS (Apple Silicon — M1 or later)
@@ -134,7 +134,7 @@ Requires a recent stable Rust toolchain and Python 3.
 cd apps/veylo && cargo run --release --locked
 ```
 
-* **Linux:** `pkg-config` and the ALSA development headers (Ubuntu/Debian: `libasound2-dev`).
+* **Linux:** a C compiler's linker (Ubuntu/Debian: `build-essential`).
 * **Windows:** the Rust MSVC toolchain and Visual Studio's C++ build tools.
 * **macOS:** Xcode's command line tools.
 

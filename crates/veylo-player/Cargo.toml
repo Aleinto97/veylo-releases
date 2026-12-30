@@ -40,7 +40,7 @@ wgpu-window = [
 ]
 
 # LG televisions (webOS): picture and sound through the system's own media
-# pipeline, opened at run time. No cpal: the television has PulseAudio.
+# pipeline, opened at run time.
 webos = []
 
 [dependencies]
@@ -50,13 +50,6 @@ wgpu = { version = "30", optional = true }
 winit = { version = "0.30", optional = true }
 veylo-base = { path = "../base" }
 veylo-http = { path = "../http" }
-
-# Android plays audio through AAudio / OpenSL ES (`audio::aaudio`,
-# `audio::opensles`), loaded at run time; cpal there would pull in oboe.
-# LG televisions (the only 32-bit soft-float Linux this is built for) have the
-# media pipeline and PulseAudio; cpal there would need ALSA's headers.
-[target.'cfg(not(any(target_os = "android", all(target_os = "linux", target_abi = "eabi"))))'.dependencies]
-cpal = "0.18"
 
 # A decoder's picture as textures of wgpu's own Metal device (`render/iosurface_macos.rs`), with the
 # versions wgpu has.
@@ -84,7 +77,6 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
-    "Win32_Media_Audio",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
