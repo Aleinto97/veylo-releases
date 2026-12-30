@@ -380,7 +380,7 @@ pub(crate) fn open_http(
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
     // (An add-on's link may say nothing of it, the address it leads to does.)
     let ending = |link: &str| {
-        let at = url::Url::parse(link).ok()?;
+        let at = veylo_base::url::Url::parse(link).ok()?;
         format_from_extension(Path::new(at.path()))
     };
     let hint = ending(url).or_else(|| config.start_at.as_deref().and_then(ending));
@@ -392,7 +392,8 @@ pub(crate) fn open_http(
     }
     // Configured credentials stay scoped to the link they were given for,
     // wherever its redirects lead.
-    let origin = url::Url::parse(url).map_err(|_| PlayerError::Network("invalid URL".into()))?;
+    let origin =
+        veylo_base::url::Url::parse(url).map_err(|_| PlayerError::Network("invalid URL".into()))?;
     let kept = config.clone();
     match open_http_source(url, config)? {
         HttpSource::Ranged(mut reader) => {
@@ -472,8 +473,8 @@ fn manifest_text(bytes: Vec<u8>, limit: u64) -> Result<String> {
 /// `cookies`.
 fn open_manifest(
     format: ContainerFormat,
-    (base, cookies): (url::Url, Cookies),
-    origin: &url::Url,
+    (base, cookies): (veylo_base::url::Url, Cookies),
+    origin: &veylo_base::url::Url,
     config: &HttpConfig,
     text: &str,
 ) -> Result<(Box<dyn Demuxer>, Option<HttpStatsHandle>)> {
@@ -505,13 +506,13 @@ pub(crate) fn local_path(source: &str) -> Result<PathBuf> {
     if !has_scheme(source, "file://") {
         return Ok(PathBuf::from(source));
     }
-    url::Url::parse(source)
+    veylo_base::url::Url::parse(source)
         .ok()
         .filter(|u| {
             u.host_str()
                 .is_none_or(|h| h.eq_ignore_ascii_case("localhost"))
         })
-        .and_then(|u| u.to_file_path().ok())
+        .and_then(|u| u.to_file_path())
         .ok_or_else(|| PlayerError::Demux("invalid file:// URL".into()))
 }
 

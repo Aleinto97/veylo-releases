@@ -11,6 +11,7 @@ use std::{
 };
 use veylo_base::json;
 use veylo_base::json::Value;
+use veylo_base::task;
 struct Reply {
     status: u16,
     body: Value,
@@ -124,7 +125,7 @@ async fn install(core: &Core, s: &Server) {
         .unwrap();
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn startup_persistence_and_send_sync() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Core>();
@@ -144,7 +145,7 @@ async fn startup_persistence_and_send_sync() {
         json!([])
     );
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn paths_extras_cache_and_required_search() {
     let s = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -186,7 +187,7 @@ async fn paths_extras_cache_and_required_search() {
         2
     );
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn search_work_is_bounded_for_hostile_manifests() {
     // A manifest may legally declare thousands of search catalogs. One user
     // search must queue bounded work instead of one task (and one full manifest
@@ -219,7 +220,7 @@ async fn search_work_is_bounded_for_hostile_manifests() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn durable_metadata_is_bounded_across_oversized_merges() {
     // Each response is under the 8 MiB transport cap but adds a brand-new large
     // field. Merging every field would grow this one durable row without bound;
@@ -273,7 +274,7 @@ async fn durable_metadata_is_bounded_across_oversized_merges() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn streams_are_verbatim_filtered_and_never_persisted() {
     let raw = json!([{"name":"Provider\n1080p 🟢","title":"Title\r\nSecond line","description":"Untouched  text\nsize: 1 GB","url":"https://example.test/video?secret=do-not-persist","behaviorHints":{"bingeGroup":"raw"},"unknown":[1,{"x":true}]},{"infoHash":"0000000000000000000000000000000000000000","fileIdx":3}]);
     let returned = raw.clone();
@@ -327,7 +328,7 @@ async fn streams_are_verbatim_filtered_and_never_persisted() {
     let never = b"do-not-persist";
     assert!(!store.windows(never.len()).any(|w| w == never));
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn stale_force_no_store_and_missing_fields() {
     let failing = Arc::new(AtomicBool::new(false));
     let flag = failing.clone();
@@ -388,7 +389,7 @@ async fn stale_force_no_store_and_missing_fields() {
 }
 /// A film's kept details are on screen at once and renewed behind; a series' wait for the answer,
 /// for an episode may have come out since.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_films_kept_details_are_told_at_once_and_renewed_behind() {
     let edition = Arc::new(AtomicUsize::new(1));
     let now = edition.clone();
@@ -427,11 +428,11 @@ async fn a_films_kept_details_are_told_at_once_and_renewed_behind() {
         if said == "Edition 2" {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        task::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(said, "Edition 2");
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn http_consent_redirect_validation_and_bad_requests() {
     let d = Data::new();
     let core = d.core();
@@ -466,7 +467,7 @@ async fn http_consent_redirect_validation_and_bad_requests() {
         .to_string()
         .contains("allow_http"));
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn history_seek_is_not_watching_and_identities_do_not_collide() {
     let d = Data::new();
     let core = d.core();
@@ -514,7 +515,7 @@ async fn history_seek_is_not_watching_and_identities_do_not_collide() {
         6
     );
 }
-#[tokio::test]
+#[veylo_base::async_test]
 async fn rankings_feedback_similarity_collections_and_subtitles() {
     let s = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -586,14 +587,14 @@ async fn rankings_feedback_similarity_collections_and_subtitles() {
         .iter()
         .any(|p| p.contains("/subtitles/movie/tt1/videoHash=a%2Fb.json")));
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[veylo_base::async_test(threads)]
 async fn concurrent_calls_are_send_and_database_is_not_locked_during_network() {
     let d = Data::new();
     let core = d.core();
     let mut jobs = Vec::new();
     for n in 0..24 {
         let c = core.clone();
-        jobs.push(tokio::spawn(async move{c.execute(json!({"op":"set_library","type":"anime","id":format!("kitsu:{n}"),"addon_url":"https://example.test/manifest.json","saved":true})).await.unwrap()}));
+        jobs.push(task::spawn(async move{c.execute(json!({"op":"set_library","type":"anime","id":format!("kitsu:{n}"),"addon_url":"https://example.test/manifest.json","saved":true})).await.unwrap()}));
     }
     for job in jobs {
         job.await.unwrap();
@@ -622,17 +623,15 @@ async fn concurrent_calls_are_send_and_database_is_not_locked_during_network() {
     install(&core, &s).await;
     let c = core.clone();
     let url = s.url();
-    let net = tokio::spawn(async move {
+    let net = task::spawn(async move {
         c.execute(json!({"op":"catalog","addon_url":url,"type":"movie","id":"top"}))
             .await
             .unwrap()
     });
-    tokio::task::spawn_blocking(move || {
-        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap()
-    })
-    .await
-    .unwrap();
-    tokio::time::timeout(
+    task::spawn_blocking(move || rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap())
+        .await
+        .unwrap();
+    task::timeout(
         std::time::Duration::from_millis(100),
         core.execute(json!({"op":"diagnostics"})),
     )
@@ -642,7 +641,7 @@ async fn concurrent_calls_are_send_and_database_is_not_locked_during_network() {
     net.await.unwrap();
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn metadata_refresh_ttl_and_inline_stream_security() {
     let version = Arc::new(AtomicUsize::new(1));
     let current = version.clone();
@@ -716,7 +715,7 @@ async fn metadata_refresh_ttl_and_inline_stream_security() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[veylo_base::async_test(threads)]
 async fn addon_errors_are_independent_and_fanout_is_bounded() {
     let active = Arc::new(AtomicUsize::new(0));
     let maximum = Arc::new(AtomicUsize::new(0));
@@ -769,7 +768,7 @@ async fn addon_errors_are_independent_and_fanout_is_bounded() {
     assert_eq!(active.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn episode_progress_feedback_validation_and_transaction_rollback() {
     let d = Data::new();
     let core = d.core();
@@ -824,7 +823,7 @@ async fn episode_progress_feedback_validation_and_transaction_rollback() {
 
 /// "Remove from Continue watching" on a saved, liked film clears what was watched, on this device
 /// and on the others, and keeps it saved and liked. A title that is neither is deleted.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn forgetting_keeps_saved_and_liked_titles_on_every_device() {
     let (here, there) = (Data::new(), Data::new());
     let (here, there) = (here.core(), there.core());
@@ -884,7 +883,7 @@ async fn forgetting_keeps_saved_and_liked_titles_on_every_device() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn curated_relationships_keep_addon_provenance_when_known_ids_merge() {
     let d = Data::new();
     let core = d.core();
@@ -917,7 +916,7 @@ async fn curated_relationships_keep_addon_provenance_when_known_ids_merge() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn progress_with_zero_position_or_duration_keeps_stored_values_unless_reset() {
     let d = Data::new();
     let core = d.core();
@@ -957,7 +956,7 @@ async fn progress_with_zero_position_or_duration_keeps_stored_values_unless_rese
     assert_eq!(item["position_ms"], 0);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn subtitle_download_errors_never_carry_the_url() {
     let d = Data::new();
     let core = d.core();
@@ -970,7 +969,7 @@ async fn subtitle_download_errors_never_carry_the_url() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn playback_lookup_is_episode_type_and_opaque_addon_scoped() {
     let d = Data::new();
     let core = d.core();
@@ -1049,7 +1048,7 @@ fn continue_items(library: &Value) -> Vec<Value> {
     items.filter(going).cloned().collect()
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior() {
     let d = Data::new();
     let core = d.core();
@@ -1120,7 +1119,7 @@ async fn completion_is_per_video_uses_retained_evidence_and_keeps_movie_behavior
     assert_eq!(core.execute(json!({"op":"playback","type":"series","id":"opaque","addon_url":addon,"video_id":"ep1"})).await.unwrap(),json!({"video_id":"ep1","position_ms":1000,"duration_ms":100000,"watched_ms":85000,"watched":true,"again":true}));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[veylo_base::async_test(threads)]
 async fn refresh_does_not_resurrect_remove_or_overwrite_reinstall() {
     for action in ["remove", "remove-reinstall", "upsert"] {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1149,8 +1148,8 @@ async fn refresh_does_not_resurrect_remove_or_overwrite_reinstall() {
         install(&core, &s).await;
         let c = core.clone();
         let refresh =
-            tokio::spawn(async move { c.execute(json!({"op":"refresh_addons"})).await.unwrap() });
-        tokio::task::spawn_blocking(move || {
+            task::spawn(async move { c.execute(json!({"op":"refresh_addons"})).await.unwrap() });
+        task::spawn_blocking(move || {
             started_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap()
@@ -1188,7 +1187,7 @@ async fn refresh_does_not_resurrect_remove_or_overwrite_reinstall() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn repeated_cache_control_headers_apply_restrictive_policy_to_disk_and_memory() {
     for control in [
         "max-age=3600\r\nCache-Control: no-store",
@@ -1240,7 +1239,7 @@ async fn repeated_cache_control_headers_apply_restrictive_policy_to_disk_and_mem
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn exact_last_position_survives_restart_for_movies_series_and_anime() {
     let d = Data::new();
     let core = d.core();
@@ -1286,7 +1285,7 @@ async fn exact_last_position_survives_restart_for_movies_series_and_anime() {
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn the_library_holds_what_is_somebodys_and_recommendations_obey_their_limit() {
     let d = Data::new();
     let core = d.core();
@@ -1369,7 +1368,7 @@ async fn the_library_holds_what_is_somebodys_and_recommendations_obey_their_limi
     }
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn metadata_free_mutations_preserve_exact_json_provenance_and_return_state() {
     let d = Data::new();
     let core = d.core();
@@ -1438,7 +1437,7 @@ async fn metadata_free_mutations_preserve_exact_json_provenance_and_return_state
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn metadata_free_new_rows_return_minimal_items_and_remain_identity_scoped() {
     let d = Data::new();
     let core = d.core();
@@ -1481,7 +1480,7 @@ async fn metadata_free_new_rows_return_minimal_items_and_remain_identity_scoped(
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn large_metadata_replacement_fits_the_resulting_row_budget() {
     let data = Data::new();
     let core = data.core();
@@ -1497,7 +1496,7 @@ async fn large_metadata_replacement_fits_the_resulting_row_budget() {
     assert_eq!(oversized["item"]["description"], "B".repeat(600_000));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn measured_time_adds_up_across_sessions_and_unmarking_resets_the_total() {
     let d = Data::new();
     let core = d.core();
@@ -1548,7 +1547,7 @@ async fn measured_time_adds_up_across_sessions_and_unmarking_resets_the_total() 
         .all(|i| i["seen"].as_i64().unwrap() > 0 && i["type"].is_string()));
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn removing_an_addon_drops_its_cached_responses() {
     let s = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -1580,7 +1579,7 @@ async fn removing_an_addon_drops_its_cached_responses() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn an_unmarked_film_is_not_marked_again_by_the_next_report() {
     let d = Data::new();
     let core = d.core();
@@ -1614,7 +1613,7 @@ async fn an_unmarked_film_is_not_marked_again_by_the_next_report() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn removing_an_addon_keeps_its_neighbours_cache() {
     let d = Data::new();
     let core = d.core();
@@ -1645,7 +1644,7 @@ async fn removing_an_addon_keeps_its_neighbours_cache() {
     );
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn interactive_requests_retry_a_transient_failure_once() {
     let streams = Arc::new(AtomicUsize::new(0));
     let (stream_calls, catalog_calls) = (streams.clone(), Arc::new(AtomicUsize::new(0)));
@@ -1702,7 +1701,7 @@ async fn interactive_requests_retry_a_transient_failure_once() {
     assert_eq!(catalog_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn concurrent_identical_requests_share_one_fetch() {
     let s = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -1729,7 +1728,7 @@ async fn concurrent_identical_requests_share_one_fetch() {
 }
 
 async fn futures_join(core: &Core, request: &Value, n: usize) -> Vec<Value> {
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = task::JoinSet::new();
     for _ in 0..n {
         let (core, request) = (core.clone(), request.clone());
         tasks.spawn(async move { core.execute(request).await.unwrap() });
@@ -1743,7 +1742,7 @@ async fn futures_join(core: &Core, request: &Value, n: usize) -> Vec<Value> {
 
 /// Titles of an add-on that was taken out, or set up again under another link, keep their page:
 /// another add-on that knows the id is asked, else what the store has is told.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_title_outlives_its_add_on() {
     let own = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -1787,7 +1786,7 @@ async fn a_title_outlives_its_add_on() {
 }
 
 /// A line that has gone silent does not leave a series' page empty for half a minute.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[veylo_base::async_test(threads)]
 async fn a_series_kept_details_do_not_wait_for_a_silent_line() {
     let asked = Arc::new(AtomicUsize::new(0));
     let n = asked.clone();
@@ -1818,7 +1817,7 @@ async fn a_series_kept_details_do_not_wait_for_a_silent_line() {
 }
 
 /// What Go and others write for an empty list.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn null_is_an_empty_answer() {
     let s = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -1851,7 +1850,7 @@ async fn null_is_an_empty_answer() {
 
 /// Each add-on's titles are told as they come; one left out is not asked; and who gives the
 /// search up gives its requests up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[veylo_base::async_test(threads)]
 async fn a_search_tells_each_answer_as_it_comes() {
     let quick = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -1894,7 +1893,7 @@ async fn a_search_tells_each_answer_as_it_comes() {
 }
 
 /// Details asked for by something nobody waits for hold up neither Play nor a page.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[veylo_base::async_test(threads)]
 async fn play_never_waits_behind_details() {
     let s = Server::new(|p| {
         if p.contains("manifest.json") {
@@ -1910,13 +1909,13 @@ async fn play_never_waits_behind_details() {
     let core = d.core();
     empty(&core).await;
     install(&core, &s).await;
-    let mut asked = tokio::task::JoinSet::new();
+    let mut asked = task::JoinSet::new();
     for n in 0..8 {
         let core = core.clone();
         let req = json!({"op":"meta","addon_url":s.url(),"type":"series","id":format!("tt{n}")});
         asked.spawn(async move { core.execute(req).await.is_ok() });
     }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    task::sleep(std::time::Duration::from_millis(100)).await;
     let started = std::time::Instant::now();
     let streams = core
         .execute(json!({"op":"streams","type":"series","id":"tt99"}))
@@ -1927,7 +1926,7 @@ async fn play_never_waits_behind_details() {
     while asked.join_next().await.is_some() {}
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn another_store_takes_this_ones_place_while_the_app_runs() {
     let d = Data::new();
     let core = d.core();
@@ -1951,7 +1950,7 @@ async fn another_store_takes_this_ones_place_while_the_app_runs() {
     assert_eq!(saved(core.clone()).await, 1);
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn an_addon_that_must_be_configured_first_is_not_installed() {
     let s = Server::new(|p| {
         let mut m = manifest();

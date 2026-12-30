@@ -3,6 +3,7 @@
 use super::*;
 use crate::picks_rules::{goes_on, GoesOn};
 use std::collections::HashMap;
+use veylo_base::task;
 
 /// A series left alone for longer than this is not waited for any more (seconds).
 const FOLLOWED: i64 = 400 * DAY;
@@ -110,12 +111,12 @@ impl App {
                 return Msg::NextUp(id, found);
             }
             jobs.post(Msg::NextUp(id, found.clone()));
-            let gate = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
-            let mut asked = tokio::task::JoinSet::new();
+            let gate = Arc::new(task::Semaphore::new(AT_ONCE));
+            let mut asked = task::JoinSet::new();
             for (m, watched, seen) in open {
                 let gate = gate.clone();
                 asked.spawn(async move {
-                    let _turn = gate.acquire().await.ok()?;
+                    let _turn = gate.acquire().await;
                     let meta = backend::title_meta(&m).await.ok()?;
                     Some((m.key(), after(&m, &meta.episodes, &watched, seen, now)?))
                 });

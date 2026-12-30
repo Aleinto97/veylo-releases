@@ -1,18 +1,16 @@
 //! Checks that a link really delivers a film before it is played, and keeps the download speed
 //! those checks measured. See README for the rules a link is held to.
-use reqwest::{
-    header::{HeaderMap, HeaderName, HeaderValue},
-    Client, Response,
-};
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::time::timeout;
-use url::Url;
-use veylo_base::error::{ensure, error, Context, Result};
+use veylo_base::error::{ensure, error, Context, Error, Result};
 use veylo_base::json;
 use veylo_base::json::Value;
+use veylo_base::task::timeout;
+use veylo_base::url::Url;
+use veylo_http::header::{HeaderMap, HeaderName, HeaderValue};
+use veylo_http::{Client, Redirects, Response};
 
 const HEADER_LIMIT: usize = 8192;
 /// Connection setup must be prompt.
@@ -124,22 +122,15 @@ impl Default for MediaProxy {
 impl MediaProxy {
     pub fn new() -> Self {
         let client = || {
-            veylo_http::client()
-                .redirect(reqwest::redirect::Policy::none())
-                // Explicit even if another workspace dependency enables these features.
-                .no_gzip()
-                .no_brotli()
-                .no_deflate()
-                .no_zstd()
-                .http1_only()
+            Client::builder()
+                .redirects(Redirects::None)
                 .pool_max_idle_per_host(8)
                 .pool_idle_timeout(Duration::from_secs(30))
                 .connect_timeout(CONNECT_TIMEOUT)
         };
-        let built = |b: reqwest::ClientBuilder| b.build().expect("rustls client initialization");
         Self {
-            client: built(client()),
-            here: built(client().no_proxy()),
+            client: client().build(),
+            here: client().no_proxy().build(),
             bandwidth: BandwidthTracker::default(),
         }
     }
@@ -180,7 +171,7 @@ impl MediaProxy {
     pub async fn probe(&self, url: &str, headers: &Value) -> Result<Value> {
         let original = Url::parse(url.trim()).map_err(|_| error!("invalid media URL"))?;
         ensure!(
-            matches!(original.scheme(), "https" | "http") && original.has_host(),
+            matches!(original.scheme(), "https" | "http") && original.host().is_some(),
             "unsupported media URL"
         );
         let check = Check {
@@ -245,7 +236,7 @@ impl MediaProxy {
 /// is, spaces and all). A public link does not lead into the home network.
 fn next_hop(url: &Url, location: &str) -> Result<Url> {
     let mut next = url.join(location.trim())?;
-    next.set_fragment(None);
+    next.drop_fragment();
     ensure!(
         veylo_http::may_lead(url, &next),
         "redirect leaves the internet"
@@ -269,11 +260,6 @@ pub fn is_public_header(name: &str) -> bool {
             | "dnt"
             | "x-requested-with"
     ) || name.starts_with("sec-")
-}
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host() == b.host()
-        && a.port_or_known_default() == b.port_or_known_default()
 }
 /// A header that a request for a part of a file sets itself. Some add-ons copy a browser's whole
 /// request: its own ones are left out, and the link is as good.
@@ -328,7 +314,7 @@ impl Check<'_> {
         let mut url = self.original.clone();
         for hop in 0..=8 {
             let mut headers = self.headers.clone();
-            if !same_origin(&self.original, &url) {
+            if !self.original.is_same_origin(&url) {
                 let private: Vec<HeaderName> = headers
                     .keys()
                     .filter(|k| !is_public_header(k.as_str()))
@@ -344,7 +330,7 @@ impl Check<'_> {
             let response = timeout(FIRST_BYTE_TIMEOUT, req.send())
                 .await
                 .context("upstream response timeout")?
-                .map_err(upstream_error)?;
+                .map_err(Error::new)?;
             ensure!(
                 safe_response_headers(response.headers()),
                 "unsafe/oversized upstream headers"
@@ -363,11 +349,6 @@ impl Check<'_> {
         }
         unreachable!()
     }
-}
-/// A reqwest error without its URL: debrid and add-on stream URLs carry account tokens, and
-/// errors reach logs and the UI.
-fn upstream_error(e: reqwest::Error) -> veylo_base::error::Error {
-    veylo_base::error::Error::new(e.without_url())
 }
 /// Read a small response to its end so its connection is reused; a large or slow body is
 /// dropped instead (closing that connection).
@@ -406,7 +387,7 @@ fn safe_response_headers(headers: &HeaderMap) -> bool {
             "location",
         ]
         .iter()
-        .all(|name| headers.get_all(*name).iter().count() <= 1)
+        .all(|name| headers.get_all(*name).count() <= 1)
 }
 /// Debrid add-ons (Torrentio, MediaFusion, Comet…) redirect to a status video
 /// such as /videos/downloading_v2.mp4 or /videos/failed_access_v2.mp4 when a

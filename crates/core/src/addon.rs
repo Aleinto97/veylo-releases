@@ -1,9 +1,11 @@
-use reqwest::{header, Client, StatusCode};
 use std::time::Duration;
-use url::Url;
 use veylo_base::error::{bail, ensure, error, Context, Result};
 use veylo_base::json;
 use veylo_base::json::{Map, Value};
+use veylo_base::task;
+use veylo_base::url::Url;
+use veylo_http::Redirects;
+use veylo_http::{header, Client, StatusCode};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Addon {
@@ -147,7 +149,7 @@ pub fn normalize(input: &str, allow_http: bool) -> Result<String> {
         url.username().is_empty() && url.password().is_none(),
         "URL credentials are unsupported; use configured addon paths"
     );
-    url.set_fragment(None);
+    url.drop_fragment();
     // `/manifest.json/` is the same manifest as `/manifest.json`.
     let trimmed = url.path().trim_end_matches('/');
     let path = if trimmed.ends_with("/manifest.json") {
@@ -227,7 +229,7 @@ pub(crate) fn endpoint(
     }
     path.push_str(".json");
     url.set_path(&path);
-    url.set_fragment(None);
+    url.drop_fragment();
     Ok(url.to_string())
 }
 pub(crate) fn validate_manifest(mut v: Value) -> Result<Value> {
@@ -346,7 +348,7 @@ pub(crate) async fn fetch(
     max_ttl: i64,
     budget: Duration,
 ) -> Result<Fetched> {
-    tokio::time::timeout(
+    task::timeout(
         budget,
         fetch_hops(client, target, allow_http, default_ttl, max_ttl),
     )
@@ -364,7 +366,6 @@ async fn fetch_hops(
     let mut url = Url::parse(target).map_err(|_| error!("Invalid addon URL"))?;
     for redirects in 0..=3 {
         validate_transport(&url, allow_http)?;
-        // reqwest errors name their URL (with the add-on's key in it): keep only the kind.
         let request = veylo_http::packed::ask(client.get(url.clone()));
         let mut response = request.send().await.map_err(|e| {
             if e.is_timeout() {
@@ -412,7 +413,6 @@ async fn fetch_hops(
         let directives = response
             .headers()
             .get_all(header::CACHE_CONTROL)
-            .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|line| line.split(','))
             .map(|directive| {
@@ -484,13 +484,13 @@ async fn fetch_hops(
     }
     bail!("Too many addon redirects")
 }
-pub(crate) fn client() -> Result<Client> {
-    Ok(veylo_http::client()
-        .redirect(reqwest::redirect::Policy::none())
+pub(crate) fn client() -> Client {
+    Client::builder()
+        .redirects(Redirects::None)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
         .user_agent("RustMedia/0.1 (Stremio addon protocol)")
-        .build()?)
+        .build()
 }
 
 #[cfg(test)]
@@ -556,7 +556,7 @@ mod deadline_tests {
     use super::*;
     use std::io::Read;
 
-    #[tokio::test]
+    #[veylo_base::async_test]
     async fn one_deadline_covers_a_server_that_never_answers() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/manifest.json", listener.local_addr().unwrap());
@@ -568,17 +568,10 @@ mod deadline_tests {
             std::thread::sleep(Duration::from_millis(600));
         });
         let started = std::time::Instant::now();
-        let error = fetch(
-            &client().unwrap(),
-            &url,
-            false,
-            0,
-            0,
-            Duration::from_millis(200),
-        )
-        .await
-        .err()
-        .expect("deadline");
+        let error = fetch(&client(), &url, false, 0, 0, Duration::from_millis(200))
+            .await
+            .err()
+            .expect("deadline");
         assert!(started.elapsed() < Duration::from_millis(550));
         let transient = error.downcast_ref::<Transient>().expect("transient");
         assert_eq!(transient.to_string(), "Addon request timed out");

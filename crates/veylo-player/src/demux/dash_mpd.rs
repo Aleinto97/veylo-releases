@@ -1026,7 +1026,7 @@ fn join_base_url(base: Option<&str>, relative: &str) -> String {
     // An absolute base joins like a browser would (RFC 3986): `../`, `/x`,
     // `?q` and the like resolve properly.
     if let Some(joined) = base
-        .and_then(|b| url::Url::parse(b).ok())
+        .and_then(|b| veylo_base::url::Url::parse(b).ok())
         .and_then(|b| b.join(relative).ok())
     {
         return joined.to_string();

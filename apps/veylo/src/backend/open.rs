@@ -14,14 +14,14 @@ const OPEN_UA: &str = concat!(
     env!("CARGO_PKG_VERSION"),
     " (+https://github.com/Aleinto97/veylo-releases)"
 );
-static WIKIDATA_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-static TVMAZE_GATE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static WIKIDATA_GATE: OnceLock<Arc<task::Semaphore>> = OnceLock::new();
+static TVMAZE_GATE: OnceLock<Arc<task::Semaphore>> = OnceLock::new();
 static WIKIDATA_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static TVMAZE_COOLDOWN_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> i64 {
+fn retry_after_secs(headers: &veylo_http::header::HeaderMap) -> i64 {
     headers
-        .get(reqwest::header::RETRY_AFTER)
+        .get(veylo_http::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
         .unwrap_or(15)
@@ -43,9 +43,9 @@ async fn get_json_ruled(
     rule: answers::Rule,
     way: answers::Ask,
 ) -> Option<Arc<Value>> {
-    let mut url = url::Url::parse(&url).ok()?;
+    let mut url = veylo_base::url::Url::parse(&url).ok()?;
     if !query.is_empty() {
-        url.query_pairs_mut().extend_pairs(query);
+        url.push_query(query);
     }
     answers::answer_by(url.into(), rule, way, answers::anything).await
 }
@@ -79,8 +79,8 @@ async fn gated(url: String, wait: Duration, queued: bool) -> Option<Packed> {
     };
     let _permit = match gate {
         Some((gate, places)) => {
-            let gate = gate.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(places)));
-            Some(gate.clone().acquire_owned().await.ok()?)
+            let gate = gate.get_or_init(|| Arc::new(task::Semaphore::new(places)));
+            Some(gate.clone().acquire_owned().await)
         }
         None => None,
     };
@@ -88,12 +88,12 @@ async fn gated(url: String, wait: Duration, queued: bool) -> Option<Packed> {
         return None;
     }
     let response = packed::ask(backend().http.get(url))
-        .header(reqwest::header::USER_AGENT, OPEN_UA)
+        .header(veylo_http::header::USER_AGENT, OPEN_UA)
         .timeout(wait)
         .send()
         .await
         .ok()?;
-    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    if response.status() == veylo_http::StatusCode::TOO_MANY_REQUESTS {
         let until = now_secs() + retry_after_secs(response.headers());
         if is_wikidata {
             WIKIDATA_COOLDOWN_UNTIL.store(until, std::sync::atomic::Ordering::Relaxed);
@@ -110,7 +110,7 @@ async fn gated(url: String, wait: Duration, queued: bool) -> Option<Packed> {
 async fn post_json(url: String, body: Value) -> Option<Value> {
     on_runtime(async move {
         let response = veylo_http::json::tell(backend().http.post(url), &body)
-            .header(reqwest::header::USER_AGENT, OPEN_UA)
+            .header(veylo_http::header::USER_AGENT, OPEN_UA)
             .timeout(Duration::from_secs(12))
             .send()
             .await
@@ -124,7 +124,7 @@ async fn post_json(url: String, body: Value) -> Option<Value> {
     .flatten()
 }
 
-type Shared = HashMap<String, Arc<tokio::sync::OnceCell<Arc<Value>>>>;
+type Shared = HashMap<String, Arc<task::OnceCell<Arc<Value>>>>;
 /// Answers kept open here: a few whole ones, for the page on show and those before it (a long
 /// series' is more than a megabyte), more of those that are some lines. All of them lie on the
 /// disk, see `answers.rs`.
@@ -142,7 +142,7 @@ async fn once<V: Into<Arc<Value>>>(
         match c.get(&key) {
             Some(cell) => cell.clone(),
             None => {
-                let cell = Arc::new(tokio::sync::OnceCell::new());
+                let cell = Arc::new(task::OnceCell::new());
                 cache_insert(&mut c, keep, key, cell.clone());
                 cell
             }
@@ -516,7 +516,7 @@ pub(super) async fn anime_stills(m: &Media, season: i64) -> HashMap<i64, String>
     };
     let target_ids: Vec<i64> = ids.iter().copied().take(3).collect();
     let mappings = on_runtime(async move {
-        let mut set = tokio::task::JoinSet::new();
+        let mut set = task::JoinSet::new();
         for (idx, id) in target_ids.into_iter().enumerate() {
             set.spawn(async move {
                 let m = once(
@@ -651,7 +651,7 @@ pub async fn new_episodes() -> Vec<Media> {
     let today = now_secs().div_euclid(86_400);
     let days = [today, today - 1, today - 2].map(day_label);
     let mut shows: Vec<Value> = on_runtime(async move {
-        let mut set = tokio::task::JoinSet::new();
+        let mut set = task::JoinSet::new();
         for day in days {
             for (url, country) in [
                 ("https://api.tvmaze.com/schedule/web", None),
@@ -1148,7 +1148,7 @@ pub async fn open_series_free(m: &Media) -> Option<Artwork> {
     if let Some(hit) = cached_series_free(m) {
         return Some(hit);
     }
-    let (show, anime) = tokio::join!(tvmaze_show(m), anime_artwork(m));
+    let (show, anime) = task::all_of!(tvmaze_show(m), anime_artwork(m));
     let out = match (show.map(|s| tvmaze_production(&s)), anime) {
         (Some(t), Some(a)) => with_extras(t, a),
         (Some(t), None) => t,
@@ -1181,7 +1181,7 @@ pub async fn open_wikidata(m: &Media) -> Option<Artwork> {
 /// All free keyless material for a title: fast sources first, then Wikidata filling any gaps.
 #[cfg(test)]
 pub async fn open_production(m: &Media) -> Option<Artwork> {
-    let (bp, series, wiki) = tokio::join!(bp_artwork(m), open_series_free(m), open_wikidata(m));
+    let (bp, series, wiki) = task::all_of!(bp_artwork(m), open_series_free(m), open_wikidata(m));
     let mut art = bp.unwrap_or_default();
     if let Some(s) = series {
         art = with_extras(art, s);
@@ -1410,7 +1410,7 @@ pub(super) async fn cinemeta_candidates(
         }
     }
     let answers = on_runtime(async move {
-        let mut set = tokio::task::JoinSet::new();
+        let mut set = task::JoinSet::new();
         for req in requests {
             set.spawn(exec(req));
         }
@@ -1822,10 +1822,7 @@ mod tests {
         init().unwrap();
         let film = Media::from_json(&json!({"id":"tt1375666","type":"movie","name":"Inception","releaseInfo":"2010","genres":["Sci-Fi","Action"]}), CINEMETA).unwrap();
         let series = Media::from_json(&json!({"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008–2013","genres":["Drama","Crime"]}), CINEMETA).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = task::Runtime::alone();
         rt.block_on(async {
             let t = std::time::Instant::now();
             let f = open_production(&film).await.unwrap();

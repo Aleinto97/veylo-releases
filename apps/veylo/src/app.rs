@@ -19,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use veylo_base::channel::{self, Receiver, Sender};
+use veylo_base::task;
 type Film = Arc<Media>;
 type Films = Vec<Film>;
 /// Home's shelves by their place: the name of each and its titles.
@@ -188,7 +189,7 @@ impl Opener {
         failed: &'static str,
     ) -> Msg {
         let id = self.id;
-        let opened = tokio::task::spawn_blocking(move || {
+        let opened = task::spawn_blocking(move || {
             let mut launch = launch;
             let mut tried_others = false;
             let (held, length) = (lineup.held, lineup.length);
@@ -768,7 +769,7 @@ pub struct App {
     searching: bool,
     search_id: u64,
     submitted: String,
-    search_job: Option<tokio::task::JoinHandle<()>>,
+    search_job: Option<task::JoinHandle<()>>,
     /// Live search-as-you-type debounce timer `(typed_at, trimmed_query)`.
     search_debounce: Option<(Instant, String)>,
     /// Add-ons that timed out or failed on the latest search, for the retry banner.
@@ -808,7 +809,7 @@ pub struct App {
     opening: bool,
     /// What Play chose did not open: the title's next source is being tried.
     opening_next: bool,
-    play_job: Option<tokio::task::JoinHandle<()>>,
+    play_job: Option<task::JoinHandle<()>>,
     /// Ends the open under way: aborting `play_job` does not stop the thread it waits for.
     open_ticket: OpenTicket,
     source_id: u64,
@@ -825,7 +826,7 @@ pub struct App {
     path: String,
     history: backend::History,
     /// The ranking under way, and whether another was asked for meanwhile.
-    ranking: Option<tokio::task::JoinHandle<()>>,
+    ranking: Option<task::JoinHandle<()>>,
     rank_again: bool,
     /// The titles a change of which is being stored, and what else was asked of them meanwhile.
     pending: std::collections::HashMap<String, std::collections::VecDeque<Change>>,
@@ -845,7 +846,7 @@ pub struct App {
     before: Rows,
     failed_rows: Vec<(usize, String)>,
     /// The Home load under way (aborted when another replaces it).
-    shelf_load: Option<tokio::task::JoinHandle<()>>,
+    shelf_load: Option<task::JoinHandle<()>>,
     rows_done: bool,
     home_loaded: bool,
     selection: Option<Film>,
@@ -1048,8 +1049,8 @@ impl App {
         // The search index is made ready once Home has had the processor to itself.
         if let Ok(runtime) = backend::runtime() {
             runtime.spawn(async {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let _ = tokio::task::spawn_blocking(crate::atlas::warm).await;
+                task::sleep(Duration::from_secs(5)).await;
+                let _ = task::spawn_blocking(crate::atlas::warm).await;
             });
         }
         // Only a release build installed the way releases install looks for updates: a build run
@@ -1140,7 +1141,7 @@ impl App {
         // shelves the last launch saved show straight away.
         if !self.home_loaded {
             self.jobs.run(async move {
-                let rows = tokio::task::spawn_blocking(backend::saved_home_rows)
+                let rows = task::spawn_blocking(backend::saved_home_rows)
                     .await
                     .unwrap_or_default();
                 let rows = rows
@@ -1158,7 +1159,7 @@ impl App {
             task.abort();
         }
         self.shelf_load = Some(backend::runtime().unwrap().spawn(async move {
-            let mut shelves = tokio::task::JoinSet::new();
+            let mut shelves = task::JoinSet::new();
             let j = jobs.clone();
             shelves.spawn(async move {
                 let mut list = backend::discover_candidates(
@@ -1180,7 +1181,7 @@ impl App {
                 ));
             });
             let rows = backend::home_rows().await.unwrap_or_default();
-            let cap = Arc::new(tokio::sync::Semaphore::new(4));
+            let cap = Arc::new(task::Semaphore::new(4));
             for (i, row) in rows.into_iter().take(16).enumerate() {
                 let j = jobs.clone();
                 let guard = cap.clone();
@@ -1191,10 +1192,7 @@ impl App {
                     let _permit = if name == backend::NEW_DIGITAL_RELEASES {
                         None
                     } else {
-                        let Ok(permit) = guard.acquire().await else {
-                            return;
-                        };
-                        Some(permit)
+                        Some(guard.acquire().await)
                     };
                     match backend::catalog(row).await {
                         Ok(mut items) => {
@@ -1234,7 +1232,7 @@ impl App {
     /// Asks for the details of `m`, after a while.
     fn ask_details(&self, m: Film, after: Duration) {
         self.jobs.run(async move {
-            tokio::time::sleep(after).await;
+            task::sleep(after).await;
             Msg::Detail(m.key(), backend::title_meta(&m).await.ok().map(Box::new))
         });
     }
@@ -1243,7 +1241,7 @@ impl App {
         self.library_asked.set(asked);
         self.jobs.run(async move {
             backend::flush_progress().await;
-            let read = tokio::join!(backend::library(), backend::viewing_history());
+            let read = task::all_of!(backend::library(), backend::viewing_history());
             let (Ok(library), Ok(mut history)) = read else {
                 return Msg::Library(asked, None);
             };
@@ -1303,7 +1301,7 @@ impl App {
         self.ranking = Some(backend::runtime().unwrap().spawn(async move {
             let rec = films(backend::picks().await.map(|p| p.items).unwrap_or_default());
             let rank = move || ranked_picks(&library, &rec, &pool, taste, session);
-            let made = tokio::task::spawn_blocking(rank).await.ok();
+            let made = task::spawn_blocking(rank).await.ok();
             jobs.post(Msg::Picks(id, made.map(Box::new)));
         }));
     }
@@ -1462,7 +1460,7 @@ impl App {
                 Some(known) => known,
                 None => {
                     let words = query.clone();
-                    tokio::task::spawn_blocking(move || finder::Beyond::typed(&words))
+                    task::spawn_blocking(move || finder::Beyond::typed(&words))
                         .await
                         .unwrap_or_default()
                 }
@@ -1470,7 +1468,7 @@ impl App {
             let wider = beyond.unsure;
             // Slower than the catalogs, so their answer does not wait for it; given up with this
             // search, as everything in here is.
-            let mut beside = tokio::task::JoinSet::new();
+            let mut beside = task::JoinSet::new();
             if wider {
                 let (jobs, words) = (jobs.clone(), query.clone());
                 beside.spawn(async move {
@@ -1560,7 +1558,7 @@ impl App {
                     runtime.spawn(async move {
                         // (Nobody there: once or twice more, for a set that is just waking up.)
                         for pause in [0, 4, 20] {
-                            tokio::time::sleep(Duration::from_secs(pause)).await;
+                            task::sleep(Duration::from_secs(pause)).await;
                             if let Ok(meta) = backend::title_meta(&m).await {
                                 return jobs.post(Msg::Stage(m.key(), Box::new(meta)));
                             }
@@ -1637,7 +1635,7 @@ impl App {
                 let mut studios = art.as_ref().map(|a| a.studios.clone()).unwrap_or_default();
                 let n = m.clone();
                 self.jobs.run(async move {
-                    let (scores, rank, wiki, collection, series, series_status) = tokio::join!(
+                    let (scores, rank, wiki, collection, series, series_status) = task::all_of!(
                         backend::review_scores(&n),
                         backend::today_rank(&n),
                         backend::open_wikidata(&n),
@@ -1910,7 +1908,7 @@ impl App {
                 let l = launch.clone();
                 let (presenter, ctx_ui) = (presenter.clone(), ctx_ui.clone());
                 let ticket = ticket.clone();
-                let session = tokio::task::spawn_blocking(move || {
+                let session = task::spawn_blocking(move || {
                     ticket.open(|cancel| {
                         Session::open(
                             l.link, l.title, None, 0., hardware, &presenter, ctx_ui, cancel,

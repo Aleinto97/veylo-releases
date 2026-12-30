@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use veylo_base::channel::{self, Receiver, Sender};
 use veylo_base::error::{Context as _, Result};
 use veylo_base::qr;
+use veylo_base::task;
 
 /// How often the signed-in state is read again from the backend while the app runs.
 const REFRESH: Duration = Duration::from_millis(1500);
@@ -106,7 +107,7 @@ pub(crate) fn browser_url_ok(url: &str) -> bool {
     if url.len() > 4096 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    url::Url::parse(url).is_ok_and(|u| {
+    veylo_base::url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "https"
             && u.host_str().is_some_and(|h| !h.is_empty())
             && u.username().is_empty()
@@ -853,7 +854,7 @@ impl AccountState {
         }
         self.spawn(Some(Busy::Google), async move {
             for _ in 0..1200 {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                task::sleep(Duration::from_millis(150)).await;
                 match crate::android::account_result() {
                     Some(r) if r.starts_with("token:") => {
                         let token = r["token:".len()..].to_owned();
@@ -1111,7 +1112,7 @@ impl AccountState {
         runtime.spawn(async move {
             let started = Instant::now();
             loop {
-                tokio::time::sleep(POLL_STEP).await;
+                task::sleep(POLL_STEP).await;
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
@@ -1137,7 +1138,7 @@ impl AccountState {
                     Err(e) if backend::is_transient(&e) => {
                         let _ = tx.send(Done::Waiting(id, Some(words(&e))));
                         repaint();
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        task::sleep(Duration::from_secs(3)).await;
                         let _ = tx.send(Done::Waiting(id, None));
                     }
                     Err(e) => {

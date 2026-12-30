@@ -11,4 +11,13 @@ pub mod library;
 pub mod log;
 pub mod pattern;
 pub mod qr;
+pub mod task;
 pub mod temp;
+pub mod url;
+
+/// `#[veylo_base::async_test]` makes a test of an `async fn`. With `(timeless)` its clock stands still, and goes on
+/// to the next time that is waited for whenever there is nothing else to do; with `(threads)` there are four.
+pub use veylo_base_macros::async_test;
+// (Its own tests use the macros by this name, too.)
+#[cfg(test)]
+extern crate self as veylo_base;

@@ -152,7 +152,7 @@ pub(super) async fn local_words(m: &Media) -> Option<Answer> {
     let kind = if m.kind == "movie" { "movie" } else { "series" };
     on_runtime(async move {
         let ask = elfhosted_meta(kind, &imdb);
-        let answer = tokio::time::timeout(Duration::from_secs(4), ask).await;
+        let answer = task::timeout(Duration::from_secs(4), ask).await;
         answer.ok().flatten()
     })
     .await

@@ -74,29 +74,23 @@ pub async fn online_segments(video_id: &str, duration: f64) -> Option<Vec<crate:
     }
     let found = on_runtime(async move {
         let http = backend_http();
-        let get = |url: url::Url| {
+        let get = |url: veylo_base::url::Url| {
             let http = http.clone();
             async move {
                 let r = http.get(url).send().await?;
                 // AniSkip answers 404 when it has nothing; that is an answer, not a failure.
-                if r.status() == reqwest::StatusCode::NOT_FOUND {
+                if r.status() == veylo_http::StatusCode::NOT_FOUND {
                     return Ok::<Value, veylo_base::error::Error>(Value::Null);
                 }
                 veylo_http::json::read(r.error_for_status()?).await
             }
         };
         let aniskip = |mal: u64, episode: u32| async move {
-            let mut url = url::Url::parse(ANISKIP)?;
-            url.path_segments_mut()
-                .map_err(|_| error!("bad url"))?
-                .extend([mal.to_string(), episode.to_string()]);
-            {
-                let mut q = url.query_pairs_mut();
-                for t in ["op", "ed", "mixed-op", "mixed-ed", "recap"] {
-                    q.append_pair("types", t);
-                }
-                q.append_pair("episodeLength", &format!("{:.3}", duration.max(0.0)));
-            }
+            let mut url = veylo_base::url::Url::parse(ANISKIP)?;
+            url.push_steps([&*mal.to_string(), &episode.to_string()]);
+            let types = ["op", "ed", "mixed-op", "mixed-ed", "recap"];
+            url.push_query(types.map(|t| ("types", t)));
+            url.push_query([("episodeLength", format!("{:.3}", duration.max(0.0)))]);
             Ok::<_, veylo_base::error::Error>(aniskip_segments(&get(url).await?, duration))
         };
         match lookup {
@@ -105,21 +99,19 @@ pub async fn online_segments(video_id: &str, duration: f64) -> Option<Vec<crate:
                 season,
                 episode,
             } => {
-                let mut url = url::Url::parse(INTRODB)?;
-                url.query_pairs_mut()
-                    .append_pair("imdb_id", &imdb)
-                    .append_pair("season", &season.to_string())
-                    .append_pair("episode", &episode.to_string());
+                let mut url = veylo_base::url::Url::parse(INTRODB)?;
+                url.push_query([
+                    ("imdb_id", imdb),
+                    ("season", season.to_string()),
+                    ("episode", episode.to_string()),
+                ]);
                 Ok(introdb_segments(&get(url).await?, duration))
             }
             SkipLookup::Mal { id, episode } => aniskip(id, episode).await,
             SkipLookup::Kitsu { id, episode } => {
-                let mut url = url::Url::parse(KITSU_API)?;
-                url.path_segments_mut()
-                    .map_err(|_| error!("bad url"))?
-                    .extend([id.to_string(), "mappings".into()]);
-                url.query_pairs_mut()
-                    .append_pair("filter[externalSite]", "myanimelist/anime");
+                let mut url = veylo_base::url::Url::parse(KITSU_API)?;
+                url.push_steps([&*id.to_string(), "mappings"]);
+                url.push_query([("filter[externalSite]", "myanimelist/anime")]);
                 match mal_of(&get(url).await?) {
                     Some(mal) => aniskip(mal, episode).await,
                     None => Ok(Vec::new()),
@@ -257,8 +249,8 @@ impl SubtitlesFor {
         let mut extra = veylo_base::json::Map::new();
         if let Some(file) = self.file.clone() {
             let at_hand = !self.asked;
-            let read = tokio::task::spawn_blocking(move || file.mark(at_hand));
-            let read = tokio::time::timeout(PATIENCE, read).await;
+            let read = task::spawn_blocking(move || file.mark(at_hand));
+            let read = task::timeout(PATIENCE, read).await;
             if let Ok(Ok(Some(mark))) = read {
                 extra.insert("videoHash".into(), json!(format!("{:016x}", mark.sum)));
                 extra.insert("videoSize".into(), json!(mark.bytes.to_string()));
@@ -294,7 +286,7 @@ pub async fn online_subtitles(
     // OpenSubtitles is always asked too, alongside the add-ons: they usually carry only a few
     // languages, and a viewer searching the list for another one must be able to find it.
     let imdb = valid_imdb(video_id.split(':').next().unwrap_or(""));
-    let (v, os) = tokio::join!(exec(req), async {
+    let (v, os) = task::all_of!(exec(req), async {
         match imdb {
             true => Some(opensubtitles(kind, video_id, &extra).await),
             false => None,
@@ -391,15 +383,11 @@ fn opensubtitles_url(
     kind: &str,
     video_id: &str,
     extra: &veylo_base::json::Map<String, Value>,
-) -> Result<url::Url> {
-    let mut url = url::Url::parse(OPENSUBTITLES)?;
-    url.path_segments_mut()
-        .map_err(|_| error!("Invalid subtitle add-on"))?
-        .extend(["subtitles", kind, video_id]);
+) -> Result<veylo_base::url::Url> {
+    let mut url = veylo_base::url::Url::parse(OPENSUBTITLES)?;
+    url.push_steps(["subtitles", kind, video_id]);
     let said = extra.iter().filter_map(|(k, v)| Some((k, v.as_str()?)));
-    let said = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(said)
-        .finish();
+    let said = veylo_base::url::form::written(said);
     let path = match said.as_str() {
         "" => format!("{}.json", url.path()),
         said => format!("{}/{said}.json", url.path()),
@@ -759,10 +747,7 @@ mod release_sync_tests {
             file: Some(FilmFile::local(path.clone())),
             ..Default::default()
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
+        let runtime = task::Runtime::alone();
         let extra = runtime.block_on(film.extra());
         let _ = std::fs::remove_file(path);
         let url = opensubtitles_url("series", "tt1:2:3", &extra).unwrap();

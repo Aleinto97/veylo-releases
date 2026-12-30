@@ -12,8 +12,5 @@ workspace = true
 name = "rustmedia_core"
 
 [dependencies]
-reqwest = { version = "0.13", default-features = false }
 veylo-base = { path = "../base" }
 veylo-http = { path = "../http" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-url = "2"

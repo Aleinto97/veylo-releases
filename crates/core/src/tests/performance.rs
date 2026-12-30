@@ -4,7 +4,7 @@ use crate::store::Title;
 use std::{hint::black_box, time::Instant};
 use veylo_base::json;
 
-#[tokio::test]
+#[veylo_base::async_test]
 #[ignore = "tells times; run it by name with --ignored --nocapture"]
 async fn what_the_app_asks_most() {
     const ROWS: usize = 6000;
@@ -61,7 +61,7 @@ async fn what_the_app_asks_most() {
 }
 
 /// Somebody who watched much: what is said of each title is looked at for Picks.
-#[tokio::test]
+#[veylo_base::async_test]
 #[ignore = "tells times; run it by name with --ignored --nocapture"]
 async fn picks_for_somebody_who_watched_much() {
     let data = Data::new();

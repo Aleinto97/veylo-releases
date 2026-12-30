@@ -521,7 +521,7 @@ impl fmt::Debug for RedactedHeaders<'_> {
 /// (no credentials, query or fragment), the file name for local paths.
 fn redact_source(source: &str) -> String {
     if source.contains("://") {
-        return match url::Url::parse(source) {
+        return match veylo_base::url::Url::parse(source) {
             Ok(url) => redact_url(&url),
             Err(_) => "<unparsable url>".into(),
         };
@@ -529,7 +529,7 @@ fn redact_source(source: &str) -> String {
     redact_path(Path::new(source))
 }
 
-fn redact_url(url: &url::Url) -> String {
+fn redact_url(url: &veylo_base::url::Url) -> String {
     let mut out = format!("{}://", url.scheme());
     if let Some(host) = url.host_str() {
         out.push_str(host);

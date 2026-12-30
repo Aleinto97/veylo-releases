@@ -3,6 +3,7 @@
 //! for. The catalogs' answer joins it when it arrives, each title where its name puts it.
 use super::*;
 use crate::atlas::{self, Browse, Person, Theme};
+use veylo_base::task;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Answer {
@@ -372,7 +373,7 @@ impl App {
                 let others = library.into_iter().chain(shown).collect();
                 by_vibe(&words, &others, &taste)
             };
-            let found = tokio::task::spawn_blocking(find).await;
+            let found = task::spawn_blocking(find).await;
             Msg::Results(id, Ok((found.unwrap_or_default(), vec![])), false)
         });
     }

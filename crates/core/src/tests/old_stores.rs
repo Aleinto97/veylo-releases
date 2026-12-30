@@ -54,7 +54,7 @@ async fn about(core: &Core, op: &str) -> Value {
     answer
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn an_old_store_is_taken_over_as_it_was() {
     let mut seen = 0;
     for folder in std::fs::read_dir(stores()).unwrap().flatten() {
@@ -114,7 +114,7 @@ async fn an_old_store_is_taken_over_as_it_was() {
 
 /// Somebody goes back to 0.35 for a while and comes again: what was done there counts, and so does what was done
 /// here before; of two things done to the same, the later one.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn what_an_older_version_did_meanwhile_comes_over() {
     let data = Data::new();
     put(&stores().join("went-on/before"), &data);
@@ -186,7 +186,7 @@ async fn what_an_older_version_did_meanwhile_comes_over() {
     }
 }
 /// The same old file with another date, as a copy of all the data has it, is no reason to look at it again.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_copy_of_the_data_brings_nothing_back() {
     let data = Data::new();
     put(&stores().join("went-on/before"), &data);
@@ -197,7 +197,7 @@ async fn a_copy_of_the_data_brings_nothing_back() {
     assert_eq!(addons["addons"].as_array().unwrap().len(), 3);
 }
 /// A store that lost something finds it in the old file again.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn what_damage_took_is_looked_for_in_the_old_file() {
     let data = Data::new();
     put(&stores().join("went-on/before"), &data);
@@ -224,7 +224,7 @@ async fn what_damage_took_is_looked_for_in_the_old_file() {
     );
 }
 /// Of an old store that is damaged everything is there that can still be read, and Veylo starts.
-#[tokio::test]
+#[veylo_base::async_test]
 async fn what_can_be_read_of_a_damaged_old_store_is_taken_over() {
     let folder = stores().join("0.26.0");
     let said: Value = json::from_slice(&std::fs::read(folder.join("said.json")).unwrap()).unwrap();

@@ -150,11 +150,7 @@ fn link(port: u16, path: &str, name: &str, gb: f64) -> Source {
 
 fn run<T>(work: impl Future<Output = T>) -> T {
     crate::init_test_backend();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(work)
+    task::Runtime::alone().block_on(work)
 }
 
 fn names(list: &[Source]) -> Vec<&str> {

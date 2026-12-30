@@ -23,7 +23,7 @@ async fn asked(core: &Core, request: Value, field: &str) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+#[veylo_base::async_test]
 async fn a_registration_of_the_embedded_addon_is_never_asked() {
     const OLD: &str = "http://127.0.0.1:7099/manifest.json?v=6";
     const OWN: &str = "http://127.0.0.1:7201/manifest.json";

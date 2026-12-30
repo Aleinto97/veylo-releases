@@ -1,0 +1,15 @@
+[package]
+name = "veylo-base-macros"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "The macros of veylo-base that the compiler wants in a crate of their own"
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true
+
+[dependencies]

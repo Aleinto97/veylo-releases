@@ -14,11 +14,7 @@ use veylo_base::json::Value;
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 
 fn run<T>(f: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("runtime")
-        .block_on(f)
+    veylo_base::task::Runtime::alone().block_on(f)
 }
 
 /// A public film's public catalogue fields: what Cinemeta itself serves for it.

@@ -2,7 +2,7 @@
 //! wrote (an add-on's pictures, films and subtitles, a redirect).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use url::{Host, Url};
+use veylo_base::url::{Host, Url};
 
 /// The kind of place a host is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

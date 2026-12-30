@@ -298,7 +298,7 @@ pub async fn popular_in(genre: &str) -> (Vec<Media>, Vec<Media>) {
             json!({"op":"catalog","addon_url":CINEMETA,"type":kind,"id":"top","extra":{"genre":genre}}),
         )
     };
-    let (films, series) = tokio::join!(ask("movie"), ask("series"));
+    let (films, series) = task::all_of!(ask("movie"), ask("series"));
     let list = |v: Result<Value>| -> Vec<Media> {
         v.map(|v| metas(&v, CINEMETA))
             .unwrap_or_default()
@@ -445,10 +445,6 @@ mod tests {
         println!("popular: {} films, {} series", films.len(), series.len());
     }
     fn futures_lite<T>(f: impl Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(f)
+        task::Runtime::alone().block_on(f)
     }
 }

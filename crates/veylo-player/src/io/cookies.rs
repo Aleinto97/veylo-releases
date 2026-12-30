@@ -9,8 +9,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE, SET_COOKIE};
-use url::Url;
+use veylo_base::url::Url;
+use veylo_http::header::{HeaderMap, HeaderValue, COOKIE, SET_COOKIE};
 
 /// Most cookies kept, and the longest one taken.
 const MOST: usize = 50;

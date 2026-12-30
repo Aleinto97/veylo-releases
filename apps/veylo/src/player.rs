@@ -1,3 +1,4 @@
+use veylo_base::task;
 /// Rank cropped widescreen sources by width as well as height.
 pub fn resolution_class(width: i64, height: i64) -> &'static str {
     match () {
@@ -1261,7 +1262,7 @@ impl Session {
             let mut found = backend::online_segments(&video, dur).await;
             if found.is_none() {
                 // One retry after a transient failure.
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                task::sleep(Duration::from_secs(3)).await;
                 found = backend::online_segments(&video, dur).await;
             }
             let found = found.unwrap_or_default();

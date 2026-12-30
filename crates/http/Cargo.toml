@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
-description = "HTTP clients for Veylo: rustls with ring and Mozilla's root certificates on every platform"
+description = "Veylo's own HTTP client: rustls with ring and Mozilla's root certificates on every platform"
 
 [lints]
 workspace = true
@@ -12,19 +12,7 @@ workspace = true
 [lib]
 name = "veylo_http"
 
-[features]
-blocking = ["reqwest/blocking"]
-
 [dependencies]
 veylo-base = { path = "../base" }
-# No OS verifier (it needs JNI set-up and Java classes on Android) and no aws-lc: ring and the
-# bundled Mozilla roots behave the same on every platform.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-root-certs = "1"
-url = "2"
-
-# The proxy that is set in the system, with the exceptions it names. (Elsewhere the environment
-# says it, which reqwest reads anyway.)
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["system-proxy"] }
+webpki-roots = "1"

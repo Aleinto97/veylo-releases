@@ -10,3 +10,4 @@ description = "What every part of Veylo needs and the standard library does not 
 workspace = true
 
 [dependencies]
+veylo-base-macros = { path = "macros" }

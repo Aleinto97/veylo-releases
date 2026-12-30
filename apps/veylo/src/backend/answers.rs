@@ -59,7 +59,7 @@ type Asking = std::pin::Pin<Box<dyn Future<Output = Option<Packed>> + Send>>;
 pub(super) type Ask = fn(String, Duration) -> Asking;
 
 /// What an address says, once it has been asked. (The map's lock is never held while waiting.)
-type Coming = tokio::sync::watch::Receiver<Option<Option<Answer>>>;
+type Coming = task::watch::Receiver<Option<Option<Answer>>>;
 static ASKING: OnceLock<Mutex<HashMap<String, Coming>>> = OnceLock::new();
 /// One request for everybody who wants `url` now. It goes on by itself: whoever gives up only
 /// stops waiting, and the others, and the disk, have the answer when it comes.
@@ -75,7 +75,7 @@ fn begin(
         return Some(coming.clone());
     }
     let runtime = RUNTIME.get()?;
-    let (tell, coming) = tokio::sync::watch::channel(None);
+    let (tell, coming) = task::watch::channel(None);
     all.insert(url.to_owned(), coming.clone());
     // Out of the map whatever happens to the request, a panic included.
     struct Asked(String);
@@ -90,14 +90,12 @@ fn begin(
     runtime.spawn(async move {
         let said = fetch.await;
         drop(asked);
-        let _ = tell.send(Some(said));
+        tell.send_replace(Some(said));
     });
     Some(coming)
 }
 async fn said(coming: Option<Coming>) -> Option<Answer> {
-    let mut coming = coming?;
-    let said = coming.wait_for(Option::is_some).await.ok()?;
-    said.clone().flatten()
+    coming?.wait_until(Clone::clone).await.ok()?
 }
 /// When it was given (none: nobody answered) and what it was.
 #[derive(Clone)]
@@ -151,7 +149,7 @@ fn plainly(url: String, wait: Duration) -> Asking {
     Box::pin(async move { sent(backend().http.get(url), wait).await })
 }
 /// The answer to a request of ours, compressed on the way.
-pub(super) async fn sent(request: reqwest::RequestBuilder, wait: Duration) -> Option<Packed> {
+pub(super) async fn sent(request: veylo_http::RequestBuilder, wait: Duration) -> Option<Packed> {
     let response = packed::ask(request).timeout(wait).send().await.ok()?;
     packed::read(response.error_for_status().ok()?, SENT).await
 }
@@ -197,7 +195,7 @@ pub(super) async fn answer_by(url: String, rule: Rule, way: Ask, says: Says) -> 
             if rule.patience.is_zero() {
                 return Some(v);
             }
-            let newer = tokio::time::timeout(rule.patience, said(newer)).await;
+            let newer = task::timeout(rule.patience, said(newer)).await;
             newer.ok().flatten().or(Some(v))
         }
         None => said(begin(&url, ask(url.clone(), rule, way, says))).await,
@@ -236,7 +234,7 @@ async fn ask(url: String, rule: Rule, way: Ask, says: Says) -> Option<Answer> {
             }
             Some(said)
         };
-        tokio::task::spawn_blocking(keep).await.ok().flatten()
+        task::spawn_blocking(keep).await.ok().flatten()
     })
     .await
     .ok()
@@ -313,7 +311,7 @@ mod tests {
     fn an_answer_is_asked_for_once_and_outlives_the_memory() {
         let (url, asked) = service(vec![r#"{"meta":{"name":"Il sorpasso"}}"#]);
         run(async {
-            let (a, b) = tokio::join!(answer(url.clone(), TITLE), answer(url.clone(), TITLE));
+            let (a, b) = task::all_of!(answer(url.clone(), TITLE), answer(url.clone(), TITLE));
             assert_eq!(a.unwrap()["meta"]["name"], "Il sorpasso");
             assert!(b.is_some());
             assert_eq!(
@@ -342,13 +340,13 @@ mod tests {
                 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                task::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(answer(url.clone(), TITLE).await.unwrap()["rating"], "7.8");
             // Not asked again and again behind it.
             answer(url.clone(), NOW).await;
             answer(url.clone(), NOW).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            task::sleep(Duration::from_millis(80)).await;
             assert_eq!(asked.load(Ordering::SeqCst), 2);
         });
     }

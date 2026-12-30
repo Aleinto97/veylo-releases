@@ -182,7 +182,7 @@ impl SourceChoices {
 /// Direct, a well-formed http(s) link with a host, and headers that can be sent.
 fn is_direct(s: &Source) -> bool {
     s.kind == SourceKind::Direct
-        && url::Url::parse(&s.url).is_ok_and(|u| {
+        && veylo_base::url::Url::parse(&s.url).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
         })
         && s.headers.iter().all(|(k, v)| {
@@ -194,9 +194,9 @@ fn is_direct(s: &Source) -> bool {
 
 /// The link a duplicate is recognised by: parsed, without its fragment.
 fn link_key(raw: &str) -> String {
-    match url::Url::parse(raw) {
+    match veylo_base::url::Url::parse(raw) {
         Ok(mut u) => {
-            u.set_fragment(None);
+            u.drop_fragment();
             u.into()
         }
         Err(_) => raw.to_owned(),
@@ -240,7 +240,7 @@ fn file_name(s: &Source) -> Option<String> {
     if let Some(name) = release_text(given, 96) {
         return Some(name);
     }
-    let url = url::Url::parse(s.opens_at()).ok()?;
+    let url = veylo_base::url::Url::parse(s.opens_at()).ok()?;
     let last = url.path_segments()?.next_back()?;
     let last = percent_decode(last)?;
     VIDEO_EXT
@@ -608,7 +608,7 @@ impl ClipChoices {
 
 /// An https link with a host whose path ends in a video file, on no YouTube host.
 fn native_clip(raw: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw) else {
+    let Ok(url) = veylo_base::url::Url::parse(raw) else {
         return false;
     };
     let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
@@ -628,7 +628,7 @@ fn native_clip(raw: &str) -> bool {
 
 /// "MP4": the container a clip's link names.
 fn clip_format(raw: &str) -> String {
-    url::Url::parse(raw)
+    veylo_base::url::Url::parse(raw)
         .ok()
         .and_then(|u| {
             let path = u.path().to_ascii_lowercase();

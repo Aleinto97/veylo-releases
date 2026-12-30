@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use url::Url;
+use veylo_base::url::Url;
 
 use super::dash_mpd::{
     base_url_layers, expand_segments_relative, fill_period_durations, parse_byte_range, parse_mpd,
@@ -76,12 +76,7 @@ fn join_ref(base: &Location, reference: &str) -> Result<Location> {
             // next layer joins inside it rather than next to it.
             let raw = abs.as_os_str().to_string_lossy();
             let is_dir = raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR);
-            let file_url = if is_dir {
-                Url::from_directory_path(&abs)
-            } else {
-                Url::from_file_path(&abs)
-            };
-            let Ok(file_url) = file_url else {
+            let Some(file_url) = Url::of_file(&abs, is_dir) else {
                 return base.resolve(r);
             };
             let joined = file_url
@@ -93,7 +88,7 @@ fn join_ref(base: &Location, reference: &str) -> Result<Location> {
                     joined
                         .to_file_path()
                         .map(|p| Location::Path(if dir { p.join("") } else { p }))
-                        .map_err(|_| err("invalid file:// URI in DASH manifest"))
+                        .ok_or_else(|| err("invalid file:// URI in DASH manifest"))
                 }
                 "http" | "https" => Ok(Location::Url(joined)),
                 s => Err(err(format!(

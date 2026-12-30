@@ -25,6 +25,7 @@ use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
+use veylo_base::task;
 use veylo_player::engine::{EngineCommand as Cmd, PlayerHandle};
 
 /// Rows shown at most, like the Flutter sheet (the preferred language, ranked
@@ -54,7 +55,7 @@ const NOT_CONFIRMED: &str = word!("Could not confirm the subtitle");
 pub(super) struct Job<T> {
     generation: u64,
     rx: mpsc::Receiver<T>,
-    task: tokio::task::JoinHandle<()>,
+    task: task::JoinHandle<()>,
 }
 
 impl<T> Drop for Job<T> {
@@ -1295,7 +1296,7 @@ mod tests {
         let ctx = egui::Context::default();
         let job = Job::spawn(1, &ctx, async move {
             let _flag = flag;
-            tokio::time::sleep(Duration::from_secs(600)).await;
+            task::sleep(Duration::from_secs(600)).await;
         })
         .expect("backend runtime");
         assert!(matches!(job.take(), Taken::Pending));
