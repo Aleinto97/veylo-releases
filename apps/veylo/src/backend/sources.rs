@@ -1366,12 +1366,13 @@ impl Shows {
 
 static_re!(
     ten_bit_tag,
-    r"(?i)\b(?:10[ ._-]?BITS?|HI10P?|MAIN[ ._-]?10)\b"
+    r"(?i)\b(?:10[ ._-]?BITS?|HI10P?|HI(?:422|444)P{0,2}|MAIN[ ._-]?10)\b"
 );
 
 /// Whether a source's video is 10-bit: as its header says, where Play's check read one that does.
 /// Else any HDR or Dolby Vision picture is, and so is a release tagged 10bit / Hi10P; untagged SDR
-/// counts as 8-bit.
+/// counts as 8-bit. (Hi422P and Hi444PP count too: what they have more is chroma, but no chip takes
+/// those either.)
 pub(super) fn is_ten_bit(s: &Source) -> bool {
     let told = s.picture.and_then(|p| p.ten_bit);
     told.unwrap_or_else(|| verified_hdr_tier(s) >= 1 || s.label.tags().ten_bit)
@@ -4115,6 +4116,14 @@ mod unit_tests {
         };
         assert_eq!(decode_path(&hi10, Some(&caps)), DecodePath::Software);
         assert_eq!(decode_path(&avc, Some(&caps)), DecodePath::Hardware);
+        for kind in ["Hi422P", "Hi444PP", "Hi444P"] {
+            let more = named(&format!("Film 2025 1080p BD {kind} x264 💾 6 GB"));
+            assert_eq!(
+                decode_path(&more, Some(&caps)),
+                DecodePath::Software,
+                "{kind}"
+            );
+        }
         // Unknown capabilities never move a source.
         assert_eq!(decode_path(&hi10, None), DecodePath::Hardware);
         assert_eq!(

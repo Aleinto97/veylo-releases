@@ -61,9 +61,11 @@ fn makes(sps: &Sps) -> Result<()> {
         return Err(unsupported("of more than 14 bits"));
     }
     let size = sps.pic_width_in_mbs() * sps.frame_height_in_mbs();
-    // (With as much chroma as luma a macroblock takes twice the room.)
-    let room = if sps.chroma_format_idc == 3 { 2 } else { 1 };
-    if size > MOST || size * sps.max_num_ref_frames * room > MOST_KEPT {
+    let kept = size * sps.max_num_ref_frames;
+    // (With as much chroma as luma a macroblock takes twice the room, and so it does with more than 8 bits: of
+    // these two only one may be so where that many are kept.)
+    let room = u32::from(sps.chroma_format_idc == 3) + u32::from(depth_of(sps) != [8; 2]);
+    if size > MOST || kept > MOST_KEPT || room == 2 && kept > MOST_KEPT / 2 {
         return Err(unsupported("of that size"));
     }
     Ok(())
