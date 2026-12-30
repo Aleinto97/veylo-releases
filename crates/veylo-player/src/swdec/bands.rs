@@ -715,11 +715,10 @@ impl<S: Sample, N> Frame<S, N> {
         many: usize,
         own: &'a mut [S],
     ) -> (&'a [S], usize) {
-        let (plane, from) = self.field(field, c);
-        match self.as_it_is::<W>((c, plane, from), at, many) {
-            Some(there) => there,
-            None => (self.made_of_field::<W>((c, plane, from), at, many, own), W),
-        }
+        // Beyond an edge it is one line again and again: that of the whole picture, for its fields, too.
+        let last = self.planes[c].high.max(1) - 1;
+        let edge = move |y| if y < 0 { 0 } else { last };
+        self.of_field_by::<W>(field, c, at, many, own, edge)
     }
     /// A plane, or one of its fields, and where its first line begins.
     #[inline(always)]
@@ -752,7 +751,7 @@ impl<S: Sample, N> Frame<S, N> {
         Some((&band[c][line * plane.stride + from + x..], plane.stride))
     }
     /// The same for whoever wants something else beyond the edges: `line` says for each line that is not
-    /// there as it is, of a field by itself, which one it is of the whole picture.
+    /// there, of a field by itself, which one it is of the whole picture.
     #[inline(always)]
     pub fn of_field_by<'a, const W: usize>(
         &'a self,
@@ -764,40 +763,29 @@ impl<S: Sample, N> Frame<S, N> {
         line: impl Fn(i32) -> usize,
     ) -> (&'a [S], usize) {
         let (plane, from) = self.field(field, c);
-        if let Some(there) = self.as_it_is::<W>((c, plane, from), at, many) {
-            return there;
+        match self.as_it_is::<W>((c, plane, from), at, many) {
+            Some(there) => there,
+            None => {
+                let own = own[..many * W].as_chunks_mut::<W>().0;
+                self.gathered((c, plane, from), at, own, line);
+                (own.as_flattened(), W)
+            }
         }
-        let own = &mut own[..many * W];
-        for (out, y) in own.as_chunks_mut::<W>().0.iter_mut().zip(at.1..) {
-            *out = some_of(self.line(c, line(y)), at.0);
-        }
-        (own, W)
     }
     #[inline(never)]
-    fn made_of_field<'a, const W: usize>(
+    fn gathered<const W: usize>(
         &self,
         (c, plane, from): (usize, Plane, usize),
-        (x, y): (i32, i32),
-        many: usize,
-        own: &'a mut [S],
-    ) -> &'a [S] {
-        let own = &mut own[..many * W];
+        (x, mut y): (i32, i32),
+        mut left: &mut [[S; W]],
+        beyond: impl Fn(i32) -> usize,
+    ) {
         let last = plane.high as i32 - 1;
-        let mut left = own.as_chunks_mut::<W>().0;
-        let mut y = y;
         while !left.is_empty() {
             if y < 0 || y > last {
-                // Beyond an edge it is one again and again: that of the whole picture, for its fields, too.
-                let all = self.planes[c].high;
-                let line = some_of(self.line(c, if y < 0 { 0 } else { all.max(1) - 1 }), x);
-                let here = if y < 0 {
-                    y.unsigned_abs() as usize
-                } else {
-                    many
-                };
-                let (now, rest) = left.split_at_mut(here.min(left.len()));
-                now.fill(line);
-                y += now.len() as i32;
+                let (now, rest) = left.split_at_mut(1);
+                now[0] = some_of(self.line(c, beyond(y)), x);
+                y += 1;
                 left = rest;
                 continue;
             }
@@ -823,7 +811,6 @@ impl<S: Sample, N> Frame<S, N> {
                 }
             }
         }
-        own
     }
 }
 impl Plane {

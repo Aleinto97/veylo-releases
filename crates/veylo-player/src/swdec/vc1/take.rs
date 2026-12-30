@@ -1,6 +1,6 @@
 //! Pieces of other pictures, taken from between their samples (8.3.6.5 of SMPTE ST 421).
 
-use super::super::lanes::{I16x8, U8x16};
+use super::super::lanes::{I16x8, Times, U8x16};
 use super::super::rows::{Rows, RowsMut};
 
 /// Where a piece goes: the lines of what is made, from its first sample on; how far it is from one to the
@@ -27,15 +27,28 @@ fn put<const W: usize, const SECOND: bool>(out: &mut [u8; W], v: [I16x8; 2]) {
     }
     out.copy_from_slice(&line[..W]);
 }
-/// Eight samples from place `at` on, and the eight after them, if the piece has as many.
+/// Adds eight samples from place `at` on, times `by`, or takes them away (`less`); and the eight after them, if
+/// the piece has as many.
 #[inline(always)]
-fn load<const W: usize>(line: &[u8], at: usize) -> [I16x8; 2] {
-    let of = |at: usize| {
-        let eight = line[at..].first_chunk::<8>().expect("eight at least");
-        I16x8::of_bytes(*eight)
+fn more<const W: usize, const LESS: bool>(
+    [one, other]: [I16x8; 2],
+    line: &[u8],
+    at: usize,
+    by: Times,
+) -> [I16x8; 2] {
+    if W == 16 {
+        let v = *line[at..].first_chunk().expect("sixteen");
+        return match LESS {
+            false => I16x8::add_bytes_twice([one, other], v, by),
+            true => I16x8::sub_bytes_twice([one, other], v, by),
+        };
+    }
+    let v = *line[at..].first_chunk().expect("eight at least");
+    let one = match LESS {
+        false => one.add_bytes(v, by),
+        true => one.sub_bytes(v, by),
     };
-    let first = of(at);
-    [first, if W == 16 { of(at + 8) } else { first }]
+    [one, one]
 }
 
 /// Samples as they are. `from`: `W` to a line.
@@ -75,12 +88,13 @@ fn linear_way<const W: usize, const L: usize, const SECOND: bool>(
     to: To,
 ) {
     let by = |v: usize| I16x8::all(v as i16);
-    let (right, left) = (by(across), by(4 - across));
+    let (right, left) = (Times::of(across as u8), Times::of(4 - across as u8));
     let (below, above) = (by(down), by(4 - down));
     let round = I16x8::all(8 - i16::from(less));
+    let none = [I16x8::all(0); 2];
     let line = |line: &[u8; L]| {
-        let (one, other) = (load::<W>(line, 0), load::<W>(line, 1));
-        [0, 1].map(|i| one[i].mul(left).add(other[i].mul(right)))
+        let sum = more::<W, false>(none, line, 0, left);
+        more::<W, false>(sum, line, 1, right)
     };
     let mut lines = Rows::<u8, L>::new(from, apart, to.high + 1);
     let Some(mut over) = lines.next().map(line) else {
@@ -126,6 +140,24 @@ pub(super) fn cubic<const W: usize, const L: usize>(
 }
 #[derive(Clone, Copy)]
 struct Weights([I16x8; 4]);
+/// How often each of four samples counts: the inner two are added, the outer two taken away.
+#[derive(Clone, Copy)]
+struct Often([Times; 4]);
+impl Often {
+    #[inline(always)]
+    fn of(part: usize) -> Self {
+        Self(CUBIC[part & 3].map(|v| Times::of(v.unsigned_abs() as u8)))
+    }
+    /// The sum of the four and of what is added to round it, of samples from place `at` of each line on.
+    #[inline(always)]
+    fn sum<const W: usize>(&self, lines: [(&[u8], usize); 4], round: I16x8) -> [I16x8; 2] {
+        let ([a, b, c, d], by) = (lines, self.0);
+        let sum = more::<W, false>([round; 2], b.0, b.1, by[1]);
+        let sum = more::<W, false>(sum, c.0, c.1, by[2]);
+        let sum = more::<W, true>(sum, a.0, a.1, by[0]);
+        more::<W, true>(sum, d.0, d.1, by[3])
+    }
+}
 impl Weights {
     #[inline(always)]
     fn of(part: usize) -> Self {
@@ -146,13 +178,12 @@ fn across<const W: usize, const L: usize, const SECOND: bool>(
     less: bool,
     to: To,
 ) {
-    let (by, bits) = (Weights::of(part), BITS[part & 3]);
+    let (by, bits) = (Often::of(part), BITS[part & 3]);
     let round = I16x8::all((1 << (bits - 1)) - i16::from(less));
     let out = RowsMut::<u8, W>::new(to.out, to.stride, to.high);
     for (line, out) in Rows::<u8, L>::new(from, apart, to.high).onto(out) {
-        let near = [0, 1, 2, 3].map(|at| load::<W>(line, at));
-        let v = [0, 1].map(|i| by.sum(near.map(|near| near[i]), round).down_by(bits));
-        put::<W, SECOND>(out, v);
+        let sums = by.sum::<W>([0, 1, 2, 3].map(|at| (&line[..], at)), round);
+        put::<W, SECOND>(out, sums.map(|sum| sum.down_by(bits)));
     }
 }
 #[inline(never)]
@@ -162,18 +193,18 @@ fn down<const W: usize, const L: usize, const SECOND: bool>(
     less: bool,
     to: To,
 ) {
-    let (by, bits) = (Weights::of(part), BITS[part & 3]);
+    let (by, bits) = (Often::of(part), BITS[part & 3]);
     // (Here it is rounded the other way.)
     let round = I16x8::all((1 << (bits - 1)) - 1 + i16::from(less));
-    let mut lines = Rows::<u8, L>::new(from, apart, to.high + 3).map(|line| load::<W>(line, 1));
+    let mut lines = Rows::<u8, L>::new(from, apart, to.high + 3);
     let Some(mut near) = first_three(&mut lines) else {
         return;
     };
-    for (next, out) in lines.zip(RowsMut::<u8, W>::new(to.out, to.stride, to.high)) {
+    for (next, out) in lines.onto(RowsMut::<u8, W>::new(to.out, to.stride, to.high)) {
         let [a, b, c] = near;
-        let v = [0, 1].map(|i| by.sum([a[i], b[i], c[i], next[i]], round).down_by(bits));
+        let sums = by.sum::<W>([a, b, c, next].map(|line| (&line[..], 1)), round);
         near = [b, c, next];
-        put::<W, SECOND>(out, v);
+        put::<W, SECOND>(out, sums.map(|sum| sum.down_by(bits)));
     }
 }
 fn first_three<T>(lines: &mut impl Iterator<Item = T>) -> Option<[T; 3]> {
@@ -186,32 +217,24 @@ fn both<const W: usize, const L: usize, const SECOND: bool>(
     less: bool,
     to: To,
 ) {
-    let (by, by_down) = (Weights::of(part), Weights::of(part_down));
+    let (by, by_down) = (Weights::of(part), Often::of(part_down));
     // Down first, and only as far that seven bits are left for the other way. The numbers in between are
     // moved to lie around nothing: so 16 bits hold the sums of them, of which these 128 are missing then.
     let bits = BITS[part & 3] + BITS[part_down & 3] - 7;
     let round = I16x8::all((1 << (bits - 1)) - 1 + i16::from(less));
     let middle = I16x8::all(16_384 >> BITS[part & 3]);
     let last = I16x8::all(64 - i16::from(less));
-    // (Eight, eight more, and the last eight there are.)
-    let load = |line: &[u8; L]| -> [I16x8; 3] {
-        [0, L - 8, 8].map(|at| {
-            let at = if W == 16 || at < 8 { at } else { 0 };
-            I16x8::of_bytes(*line[at..].first_chunk::<8>().expect("eight at least"))
-        })
-    };
-    let mut lines = Rows::<u8, L>::new(from, apart, to.high + 3).map(load);
+    let mut lines = Rows::<u8, L>::new(from, apart, to.high + 3);
     let Some(mut near) = first_three(&mut lines) else {
         return;
     };
-    for (next, out) in lines.zip(RowsMut::<u8, W>::new(to.out, to.stride, to.high)) {
+    for (next, out) in lines.onto(RowsMut::<u8, W>::new(to.out, to.stride, to.high)) {
         let [a, b, c] = near;
-        let line = |i: usize| {
-            let sum = by_down.sum([a[i], b[i], c[i], next[i]], round);
-            sum.down_by(bits).sub(middle)
-        };
-        let (first, end) = (line(0), line(1));
-        // (The three behind the last whole eight.)
+        let four = |at: usize| [a, b, c, next].map(|line| (&line[..], at));
+        let settled = |sum: I16x8| sum.down_by(bits).sub(middle);
+        let [first, second] = by_down.sum::<W>(four(0), round).map(settled);
+        // (The last eight there are, of which the three behind the last whole eight count.)
+        let [end, _] = by_down.sum::<8>(four(L - 8), round).map(settled);
         let end = end.slide::<3>(end);
         let of = |one: I16x8, other: I16x8| {
             let near = [
@@ -223,10 +246,7 @@ fn both<const W: usize, const L: usize, const SECOND: bool>(
             by.sum(near, last).down::<7>().add(I16x8::all(128))
         };
         let v = match W {
-            16 => {
-                let second = line(2);
-                [of(first, second), of(second, end)]
-            }
+            16 => [of(first, second), of(second, end)],
             _ => {
                 let v = of(first, end);
                 [v, v]
