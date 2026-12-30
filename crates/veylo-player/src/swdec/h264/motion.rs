@@ -235,7 +235,7 @@ impl<'r> Model<'r> {
     }
 }
 
-impl<S: Sample> Slice<'_, '_, S> {
+impl<S: Sample, const FILM: bool> Slice<'_, '_, S, FILM> {
     /// Looks at the macroblocks around the one at hand.
     pub fn find_near(&mut self) {
         // Which of its cells the blocks of a neighbour are.
@@ -568,10 +568,9 @@ impl<S: Sample> Slice<'_, '_, S> {
         let header = &self.job.header;
         let mut room = self.room.take().unwrap_or_else(|| Box::new(Room::new()));
         let Room { made, work } = &mut *room;
-        let full = self.maker.size.full();
+        let full = self.full();
         for c in 0..self.maker.size.planes {
-            let ([wide_c, high_c], top) =
-                (self.maker.size.side(c), self.maker.top[usize::from(c > 0)]);
+            let ([wide_c, high_c], top) = (self.side(c), self.maker.top[usize::from(c > 0)]);
             let (nx, ny) = (wide_c / 4, high_c / 4);
             let size = (wide * nx, high * ny);
             for list in 0..2 {

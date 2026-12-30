@@ -3,7 +3,7 @@
 use super::super::bands::Sample;
 use super::frame::{field_of, Band, Motion, Size};
 use super::picture::{Maker, Mb};
-use super::slice::Slice;
+use super::slice::chroma_qp;
 use super::tables::{ALPHA, BETA, TC0};
 use crate::bitstream::h264::{Pps, SliceHeader};
 use crate::bitstream::h264_dpb::Part;
@@ -24,7 +24,7 @@ impl Smooth {
     pub fn new(header: &SliceHeader, pps: &Pps) -> Self {
         let mut chroma = [[0; 88]; 2];
         for qp in -36..52 {
-            let both = Slice::<u8>::chroma_qp(pps, qp, 36);
+            let both = chroma_qp(pps, qp, 36);
             for c in 0..2 {
                 chroma[c][(qp + 36) as usize] = both[c] as i8;
             }
@@ -138,8 +138,18 @@ fn apart(p: (&Motion, usize), q: (&Motion, usize), most: i32) -> bool {
 }
 
 impl<S: Sample> Maker<'_, S> {
-    /// The row at hand, whose motion has gone to the picture, and the lowest lines of the one above.
-    pub(super) fn smooth_row(&mut self) {
+    /// The row at hand, or the two of pairs, whose motion has gone to the picture, and the lowest lines of the one
+    /// above.
+    pub(super) fn smooth_rows(&mut self) {
+        // (Films have chroma of half the size, or none: known beforehand, that is quicker.)
+        match (self.pairs, self.size.halved == [1, 1]) {
+            (false, true) => self.smooth_row::<true>(),
+            (false, false) => self.smooth_row::<false>(),
+            (true, true) => self.smooth_pairs::<true>(),
+            (true, false) => self.smooth_pairs::<false>(),
+        }
+    }
+    fn smooth_row<const HALF: bool>(&mut self) {
         let columns = self.size.columns;
         let field = field_of(self.part);
         let motion = self.frame.motion(field, self.row);
@@ -151,7 +161,7 @@ impl<S: Sample> Maker<'_, S> {
             Part::Whole => (4, 4),
             _ => (3, 2),
         };
-        let mut bands = Bands {
+        let mut bands = Bands::<S, HALF> {
             band: &mut self.band,
             above: self.above.as_mut(),
             stride: [0, 1, 2].map(|c| self.size.stride(c)),
@@ -192,13 +202,13 @@ impl<S: Sample> Maker<'_, S> {
     }
 
     /// The same for two rows of pairs. The upper macroblock of a pair comes before the lower one.
-    pub(super) fn smooth_pairs(&mut self) {
+    fn smooth_pairs<const HALF: bool>(&mut self) {
         let columns = self.size.columns;
         let motion = [0, 1].map(|i| self.frame.motion(0, self.row + i));
         let above = (self.row > 0).then(|| [2, 1].map(|i| self.frame.motion(0, self.row - i)));
         let first = self.row * columns;
         let (mbs, slices) = (&self.mbs, &self.slices);
-        let mut bands = Bands {
+        let mut bands = Bands::<S, HALF> {
             band: &mut self.band,
             above: self.above.as_mut(),
             stride: [0, 1, 2].map(|c| self.size.stride(c)),
@@ -305,8 +315,8 @@ struct Lines {
     first: usize,
     apart: usize,
 }
-/// The band at hand and the one above it.
-struct Bands<'a, S> {
+/// The band at hand and the one above it. `HALF`: chroma has half the samples to a line, and half the lines.
+struct Bands<'a, S, const HALF: bool> {
     band: &'a mut Band<S>,
     above: Option<&'a mut Band<S>>,
     stride: [usize; 3],
@@ -316,7 +326,16 @@ struct Bands<'a, S> {
     depth: [u32; 2],
     top: [i32; 2],
 }
-impl<S: Sample> Bands<'_, S> {
+impl<S: Sample, const HALF: bool> Bands<'_, S, HALF> {
+    /// Samples to a line of a macroblock in plane `c`, and its lines.
+    #[inline(always)]
+    fn side(&self, c: usize) -> [usize; 2] {
+        match (HALF, c) {
+            (_, 0) => [16; 2],
+            (true, _) => [8; 2],
+            _ => self.size.side(c),
+        }
+    }
     /// The edges of its transform inside a macroblock.
     fn inside(&mut self, x: usize, q: Side, across: bool, how: &Smooth, far: i32, lines: Lines) {
         let whole = q.mb.one && !q.mb.hard;
@@ -338,7 +357,7 @@ impl<S: Sample> Bands<'_, S> {
         for edge in 1..4 {
             // (Chroma that has as many lines as luma, and half the samples to a line, has edges of its own
             // where one transform goes on in luma.)
-            let own = across && self.size.halved == [1, 0];
+            let own = !HALF && across && self.size.halved == [1, 0];
             if q.mb.eight && edge % 2 == 1 && !own {
                 continue;
             }
@@ -380,12 +399,17 @@ impl<S: Sample> Bands<'_, S> {
         qp: (i8, i8),
         lines: Lines,
     ) {
-        for c in first..self.size.planes {
-            let [wide, high] = self.size.side(c);
+        // (An odd one of luma is within a block of chroma of half the size.)
+        let planes = if HALF && edge % 2 == 1 {
+            1
+        } else {
+            self.size.planes
+        };
+        for c in first..planes {
+            let [wide, high] = self.side(c);
             // How far the edge is from the first one of the macroblock.
             let from = edge * 4 * if across { high } else { wide } / 16;
-            if from % 4 > 0 {
-                // (Within a block of chroma.)
+            if !HALF && from % 4 > 0 {
                 break;
             }
             let Some(filter) = self.filter(c, strength, how, qp) else {
@@ -427,7 +451,7 @@ impl<S: Sample> Bands<'_, S> {
                     cut.columns::<S, i32, 16, 8, 128, false>(own, |v| luma_deep(v, &filter));
                 }
                 (_, true, true) => cut.lines::<S, i16, 8, 4>(own, above, 1, |v| chroma(v, &filter)),
-                (_, true, false) if high == 16 => {
+                (_, true, false) if !HALF && high == 16 => {
                     cut.columns::<S, i16, 16, 4, 64, false>(own, |v| twice(v, &filter, chroma));
                 }
                 (_, true, false) => {
@@ -436,7 +460,7 @@ impl<S: Sample> Bands<'_, S> {
                 (_, false, true) => {
                     cut.lines::<S, i32, 8, 4>(own, above, 1, |v| chroma_deep(v, &filter));
                 }
-                (_, false, false) if high == 16 => {
+                (_, false, false) if !HALF && high == 16 => {
                     cut.columns::<S, i32, 16, 4, 64, false>(own, |v| {
                         twice(v, &filter, chroma_deep)
                     });
@@ -462,7 +486,7 @@ impl<S: Sample> Bands<'_, S> {
             let Some(filter) = self.filter(c, strength, how, qp) else {
                 continue;
             };
-            let ([wide, high], stride) = (self.size.side(c), self.stride[c]);
+            let ([wide, high], stride) = (self.side(c), self.stride[c]);
             let cut = Cut {
                 stride: 2 * stride,
                 at: (self.unit + half * high + line) * stride + x * wide,
@@ -474,10 +498,10 @@ impl<S: Sample> Bands<'_, S> {
                 (16, false) => {
                     cut.columns::<S, i32, 16, 8, 128, true>(own, |v| luma_deep(v, &filter))
                 }
-                (_, true) if high == 16 => {
+                (_, true) if !HALF && high == 16 => {
                     cut.columns::<S, i16, 16, 4, 64, true>(own, |v| twice(v, &filter, chroma));
                 }
-                (_, false) if high == 16 => {
+                (_, false) if !HALF && high == 16 => {
                     cut.columns::<S, i32, 16, 4, 64, true>(own, |v| twice(v, &filter, chroma_deep));
                 }
                 (_, true) => cut.columns::<S, i16, 8, 4, 32, true>(own, |v| chroma(v, &filter)),

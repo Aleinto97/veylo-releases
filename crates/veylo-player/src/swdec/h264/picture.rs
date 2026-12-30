@@ -249,7 +249,11 @@ impl<'a, S: Sample> Maker<'a, S> {
                 continue;
             }
             // (One whose slice is damaged is as if it had not come: the next one goes on.)
-            let _ = Slice::new(job, &mut self).and_then(|mut slice| slice.run());
+            let _ = if job.of_films(self.size) && !self.plain {
+                Slice::<S, true>::new(job, &mut self).and_then(|mut slice| slice.run())
+            } else {
+                Slice::<S, false>::new(job, &mut self).and_then(|mut slice| slice.run())
+            };
         }
         self.gather();
         // (It ends with an error: there is none after the last one.)
@@ -403,10 +407,8 @@ impl<'a, S: Sample> Maker<'a, S> {
                 next
             }
         };
-        match (self.smooth, self.pairs) {
-            (false, _) => {}
-            (true, true) => self.smooth_pairs(),
-            (true, false) => self.smooth_row(),
+        if self.smooth {
+            self.smooth_rows();
         }
         let made = std::mem::replace(&mut self.band, next);
         if let Some(done) = self.above.replace(made) {

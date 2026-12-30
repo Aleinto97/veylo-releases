@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::super::bands::Sample;
 use super::bits::{levels, Bits, Damaged, Done};
-use super::frame::{Frame, Motion};
+use super::frame::{Frame, Motion, Size};
 use super::inter::{Room, Weight};
 use super::motion::{Near, Shape};
 use super::picture::{Kind, Maker, Mb};
@@ -80,6 +80,15 @@ pub(super) struct Job<S> {
     pub apart: Option<Rest>,
     /// One pair of lists, or three ([`lists_of_pairs`]).
     pub lists: Vec<Lists<S>>,
+}
+impl<S> Job<S> {
+    /// It is like those of all films: its coefficients come with the rest, nothing in it is for going over to
+    /// another stream, and `size` has chroma of half the size or none. (That its picture has no macroblocks
+    /// without a transform is for that one to say.)
+    pub fn of_films(&self, size: Size) -> bool {
+        let switches = matches!(self.header.slice_type, SliceType::Sp | SliceType::Si);
+        self.apart.is_none() && !switches && size.halved == [1, 1]
+    }
 }
 
 /// The two ways the bits are written.
@@ -207,7 +216,9 @@ pub(super) struct Seen {
     pub up_right: bool,
 }
 
-pub(super) struct Slice<'a, 'p, S: Sample> {
+/// The macroblocks of a slice, one after the other. `FILM`: it has only what films have ([`Job::of_films`]). Known
+/// beforehand for all that is done, this leaves the rest out of their way.
+pub(super) struct Slice<'a, 'p, S: Sample, const FILM: bool> {
     pub job: &'a Job<S>,
     pub maker: &'a mut Maker<'p, S>,
     pub coded: Coded<'a>,
@@ -251,7 +262,7 @@ pub(super) struct Slice<'a, 'p, S: Sample> {
     pub room: Option<Box<Room<S>>>,
 }
 
-impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
+impl<'a, 'p, S: Sample, const FILM: bool> Slice<'a, 'p, S, FILM> {
     pub fn new(job: &'a Job<S>, maker: &'a mut Maker<'p, S>) -> Done<Self> {
         let (header, pps) = (&job.header, &job.pps);
         let qp = pps
@@ -293,7 +304,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
                 1 + header.cabac_init_idc as usize
             };
             let states = first_states(table, qp);
-            if maker.size.full() {
+            if !FILM && maker.size.full() {
                 more = Some([states.clone(), states.clone()]);
             }
             Coded::Arithmetic(
@@ -341,13 +352,30 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
     pub fn lists(&self) -> &'a Lists<S> {
         &self.job.lists[self.set]
     }
+    /// Chroma has as many samples as luma, and is made like it.
+    pub fn full(&self) -> bool {
+        !FILM && self.maker.size.full()
+    }
+    /// Samples to a line of a macroblock in plane `c`, and its lines.
+    #[inline(always)]
+    pub fn side(&self, c: usize) -> [usize; 2] {
+        match (FILM, c) {
+            (_, 0) => [16; 2],
+            (true, _) => [8; 2],
+            _ => self.maker.size.side(c),
+        }
+    }
     /// The picture has chroma of fewer samples than luma has, which is made in its own way.
     fn colours(&self) -> bool {
-        self.maker.size.planes > 1 && !self.maker.size.full()
+        self.maker.size.planes > 1 && !self.full()
     }
     /// The macroblock at hand has no transform: what it says is what each sample gets.
     pub fn plain(&self) -> bool {
-        self.maker.plain && self.qp + self.maker.deeper(0) == 0
+        !FILM && self.maker.plain && self.qp + self.maker.deeper(0) == 0
+    }
+    /// The macroblock at hand is of a slice that switches streams.
+    fn switch(&self) -> Option<Switch> {
+        self.switch.filter(|_| !FILM)
     }
     pub fn is_b(&self) -> bool {
         self.job.header.slice_type.is_b()
@@ -448,7 +476,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         } else {
             self.qp as i8
         };
-        self.now.hard = self.now.kind != Kind::Inter || self.switch.is_some();
+        self.now.hard = self.now.kind != Kind::Inter || self.switch().is_some();
         self.maker.mbs[self.at] = self.now;
         let row = self.y - self.maker.row;
         self.maker.motion[row * self.maker.size.columns + self.x] = self.moves;
@@ -462,7 +490,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         self.line = self.y * 16;
         if !self.maker.pairs {
             for c in 0..3 {
-                self.first[c] = self.step[c] + self.x * self.maker.size.side(c)[0];
+                self.first[c] = self.step[c] + self.x * self.side(c)[0];
             }
         } else {
             (self.set, self.part) = match (self.field, lower) {
@@ -471,7 +499,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
                 (true, _) => (2, Part::Bottom),
             };
             for c in 0..3 {
-                let ([wide, high], stride) = (self.maker.size.side(c), self.maker.size.stride(c));
+                let ([wide, high], stride) = (self.side(c), self.maker.size.stride(c));
                 let (line, apart) = if self.field {
                     (lower, 2)
                 } else {
@@ -661,7 +689,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
             self.find_near();
             self.go_as_skipped();
             self.take(0, 0, 4, 4);
-            if let Some(switch) = self.switch {
+            if let Some(switch) = self.switch() {
                 self.switch_luma(switch, None)?;
                 self.switch_chroma(switch)?;
             }
@@ -1035,13 +1063,13 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         } else {
             self.changed = false;
         }
-        if let Some(switch) = self.switch {
+        if let Some(switch) = self.switch() {
             self.now.eight = false;
             self.switch_luma(switch, None)?;
             return self.switch_chroma(switch);
         }
         self.luma(0, None, None)?;
-        if self.maker.size.full() {
+        if self.full() {
             self.luma(1, None, None)?;
             return self.luma(2, None, None);
         }
@@ -1096,12 +1124,12 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         } else {
             self.changed = false;
         }
-        let switch = self.switch.filter(|_| self.now.switching);
+        let switch = self.switch().filter(|_| self.now.switching);
         match switch {
             Some(switch) => self.switch_luma(switch, Some(&modes))?,
             None => self.luma(0, whole, Some(&modes))?,
         }
-        if self.maker.size.full() {
+        if self.full() {
             self.luma(1, whole, Some(&modes))?;
             return self.luma(2, whole, Some(&modes));
         }
@@ -1320,7 +1348,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         let mut bit = start * 8;
         for c in 0..self.maker.size.planes {
             let bits = self.maker.depth[usize::from(c > 0)];
-            let [wide, high] = self.maker.size.side(c);
+            let [wide, high] = self.side(c);
             let (at, stride) = (self.first[c], self.step[c]);
             for r in 0..high {
                 for v in &mut self.maker.band.planes[c][at + r * stride..][..wide] {
@@ -1352,12 +1380,12 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
     fn counts_near(&self, c: usize, bx: usize, by: usize) -> [Option<u8>; 2] {
         let around = &self.around;
         // The place of the block, and of those beside and above it.
-        let (at, (mb, beside), above, back) = if c == 0 || self.maker.size.full() {
+        let (at, (mb, beside), above, back) = if c == 0 || self.full() {
             let (mb, row) = around.beside[by];
             (by * 4 + bx, (mb, row * 4 + 3), 12 + bx, 4)
         } else {
             // (Chroma has two blocks beside each other, and half the rows, or all of them.)
-            let half = self.maker.size.halved[1];
+            let half = u32::from(self.side(c)[1] == 8);
             let (mb, row) = around.beside[by << half];
             let beside = (row >> half) * 2 + 1;
             (by * 2 + bx, (mb, beside), (6 >> half) / 2 * 2 + bx, 2)
@@ -1365,7 +1393,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         // (Where the coefficients of inter macroblocks come apart they may be lost: an intra one that is to do
         // without such neighbours takes them for empty. The latest text of the standard has them as not there,
         // but the streams there are go by the older one.)
-        let alone = self.apart.is_some() && self.now.kind != Kind::Inter;
+        let alone = !FILM && self.apart.is_some() && self.now.kind != Kind::Inter;
         let of = |there: bool, mb: usize, block: usize| {
             there.then(|| match alone && !self.may_see(there, mb) {
                 true => 0,
@@ -1434,8 +1462,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
                 };
                 let mut read = [0i32; 16];
                 let count = match &mut self.apart {
-                    None => levels(bits, near, most, &mut read)?,
-                    Some(rest) => {
+                    Some(rest) if !FILM => {
                         // What of them is lost or damaged is done without.
                         let part = &mut rest[usize::from(inter)];
                         let count = part
@@ -1446,6 +1473,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
                         }
                         count.unwrap_or(0)
                     }
+                    _ => levels(bits, near, most, &mut read)?,
                 };
                 if count > 0 {
                     for (i, v) in read.iter().enumerate().filter(|(_, v)| **v != 0) {
@@ -1456,7 +1484,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
             }
             Coded::Arithmetic(cabac, states) => {
                 let states = match (&mut self.more, c) {
-                    (Some(more), 1..) => &mut more[(c - 1) & 1],
+                    (Some(more), 1..) if !FILM => &mut more[(c - 1) & 1],
                     _ => states,
                 };
                 let some = match kind {
@@ -1464,7 +1492,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
                     CHROMA_AVERAGES_8 => 85 + CHROMA_AVERAGES * 4,
                     kind => 85 + kind * 4,
                 };
-                if kind != LUMA_8X8 || self.maker.size.full() {
+                if kind != LUMA_8X8 || !FILM && self.maker.size.full() {
                     // What cannot be seen counts as having some for an intra block.
                     let [a, b] = near.map(|n| usize::from(n.map_or(!inter, |n| n > 0)));
                     if !cabac.bin(&mut states[some + a + 2 * b]) {
@@ -1514,7 +1542,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
     fn eight(&mut self, c: usize, i: usize, mut places: Places, out: &mut [i32; 64]) -> Done<bool> {
         let (bx, by) = (i % 2 * 2, i / 2 * 2);
         if self.arithmetic() {
-            let near = match self.maker.size.full() {
+            let near = match self.full() {
                 true => self.eights_near(c, bx, by),
                 false => [None; 2],
             };
@@ -1551,12 +1579,14 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         if self.plain() {
             return self.plain_luma(c, whole, modes);
         }
+        // (Of a film it is luma itself.)
+        let c = if FILM { 0 } else { c };
         let job = self.job;
         let qp = match c {
             0 => self.qp + self.maker.deeper(0),
             _ => {
                 let deeper = self.maker.deeper(1);
-                Self::chroma_qp(&job.pps, self.qp, deeper)[c - 1] + deeper
+                chroma_qp(&job.pps, self.qp, deeper)[c - 1] + deeper
             }
         };
         let (step, up, list) = ((qp % 6) as usize, qp / 6, self.weighed_as(c));
@@ -1753,8 +1783,8 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         }
         let job = self.job;
         let (told, kept) = (
-            Self::chroma_qp(&job.pps, self.qp, 0),
-            Self::chroma_qp(&job.pps, switch.kept, 0),
+            chroma_qp(&job.pps, self.qp, 0),
+            chroma_qp(&job.pps, switch.kept, 0),
         );
         let set = if self.now.kind == Kind::Inter { 4 } else { 1 };
         let (scan, _) = self.scans();
@@ -1800,22 +1830,6 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         Ok(())
     }
 
-    /// The chroma quantisers of a macroblock whose luma has `qp`, without what a deeper picture adds.
-    pub fn chroma_qp(pps: &Pps, qp: i32, deeper: i32) -> [i32; 2] {
-        [
-            pps.chroma_qp_index_offset,
-            pps.second_chroma_qp_index_offset,
-        ]
-        .map(|offset| {
-            let i = qp.saturating_add(offset).clamp(-deeper, 51);
-            if i < 0 {
-                i
-            } else {
-                i32::from(CHROMA_QP[i as usize])
-            }
-        })
-    }
-
     /// Chroma of fewer samples than luma. `mode`: of an intra macroblock.
     fn chroma(&mut self, mode: Option<u32>) -> Done {
         if self.now.chroma == 0 {
@@ -1824,7 +1838,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         // The averages of its two or four rows of blocks, two to each, and the order they come in.
         const FOUR: [usize; 4] = [0, 1, 2, 3];
         const EIGHT: [usize; 8] = [0, 2, 1, 4, 6, 3, 5, 7];
-        let high = self.maker.size.halved[1] == 0;
+        let high = self.side(1)[1] == 16;
         let (kind, order, blocks) = match high {
             false => (CHROMA_AVERAGES, &FOUR[..], 4),
             true => (CHROMA_AVERAGES_8, &EIGHT[..], 8),
@@ -1832,7 +1846,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
         let (job, plain) = (self.job, self.plain());
         let set = if self.now.kind == Kind::Inter { 4 } else { 1 };
         let deeper = self.maker.deeper(1);
-        let qp = Self::chroma_qp(&job.pps, self.qp, deeper).map(|qp| qp + deeper);
+        let qp = chroma_qp(&job.pps, self.qp, deeper).map(|qp| qp + deeper);
         let top = self.maker.top[1];
         let (scan, _) = self.scans();
         let mut averages = [[0i32; 8]; 2];
@@ -1877,7 +1891,7 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
                 },
             };
             // Without a transform: all of it.
-            let mut all = [0i32; 128];
+            let mut all = vec![0i32; if plain { blocks * 16 } else { 0 }];
             for (i, average) in averages[c].into_iter().enumerate().take(blocks) {
                 let (bx, by) = (i % 2, i / 2);
                 let at = corner + by * 4 * stride + bx * 4;
@@ -1905,11 +1919,26 @@ impl<'a, 'p, S: Sample> Slice<'a, 'p, S> {
             if plain {
                 let along = mode.filter(|mode| *mode < 2).map(|mode| mode == 1);
                 let out = &mut self.maker.band.planes[c + 1][corner..];
-                add_plain(out, stride, (&mut all[..blocks * 16], 8), along, top);
+                add_plain(out, stride, (&mut all, 8), along, top);
             }
         }
         Ok(())
     }
+}
+/// The chroma quantisers of a macroblock whose luma has `qp`, without what a deeper picture adds.
+pub(super) fn chroma_qp(pps: &Pps, qp: i32, deeper: i32) -> [i32; 2] {
+    [
+        pps.chroma_qp_index_offset,
+        pps.second_chroma_qp_index_offset,
+    ]
+    .map(|offset| {
+        let i = qp.saturating_add(offset).clamp(-deeper, 51);
+        if i < 0 {
+            i
+        } else {
+            i32::from(CHROMA_QP[i as usize])
+        }
+    })
 }
 /// The eight averages of chroma that has as many lines as luma, two to a row, before their quantiser is taken
 /// away (8-325).

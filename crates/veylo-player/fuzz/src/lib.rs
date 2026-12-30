@@ -156,9 +156,14 @@ pub fn h264_pictures(data: &[u8]) {
     let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
         Some(Box::new(H264Decoder::new(track).ok()?))
     };
+    // (Where three planes are made apart each has a first slice: so some streams are cut at every third of them.)
+    let together = if data.len().is_multiple_of(3) { 3 } else { 1 };
+    let begun = std::cell::Cell::new(0);
     let packets = annexb(data, |nal| {
-        let slice = matches!(nal.first().map(|b| b & 31), Some(1 | 5));
-        (slice, nal.get(1).is_some_and(|b| b & 0x80 != 0))
+        let kind = nal.first().map_or(0, |b| b & 31);
+        let first = matches!(kind, 1 | 2 | 5) && nal.get(1).is_some_and(|b| b & 0x80 != 0);
+        begun.set(begun.get() + usize::from(first));
+        ((1..=5).contains(&kind), first && begun.get() % together == 0)
     });
     pictures(VideoCodec::H264, packets, open);
 }

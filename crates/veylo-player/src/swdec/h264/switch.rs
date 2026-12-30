@@ -149,3 +149,97 @@ pub(super) fn chroma<S: Sample>(
         put(&mut out[place(block)..], stride, &made, top);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::residual::Factors;
+    use super::*;
+    use crate::bitstream::h264::Pps;
+    use crate::robust::Rng;
+
+    /// What it is all for: a slice that takes over comes to what the one it takes the place of came to, though it
+    /// is made from another picture.
+    #[test]
+    fn one_stream_takes_over_from_another() {
+        let mut rng = Rng(5);
+        let factors = Factors::new(&Pps::default());
+        for turn in 0..2000 {
+            let steps = |over: bool, told: usize, kept: usize| Steps {
+                told: told as i32,
+                kept: kept as i32,
+                over,
+                factors: &factors.of4[3],
+            };
+            let (told, kept) = (rng.below(52), rng.below(52));
+            let (here, there) = (steps(false, told, kept), steps(true, rng.below(52), kept));
+            let mut some =
+                |many: usize| -> Vec<u8> { (0..many).map(|_| rng.below(256) as u8).collect() };
+            let (mut one, mut two) = (some(64), some(64));
+            let mut level = || match rng.below(4) {
+                0 => rng.below(9) as i32 - 4,
+                _ => 0,
+            };
+            if turn % 2 == 0 {
+                let said: [i32; 16] = std::array::from_fn(|_| level());
+                // What the other stream has to say: what this block becomes, less what its own prediction is.
+                let (from, own) = (transformed(&one, 8), transformed(&two, 8));
+                let other = std::array::from_fn(|i| {
+                    here.join(from[i], said[i], i, 0) - there.join(own[i], 0, i, 0)
+                });
+                luma(&mut one, 8, &said, &here, 255);
+                luma(&mut two, 8, &other, &there, 255);
+                let block = |v: &[u8]| -> Vec<u8> {
+                    v.chunks(8)
+                        .take(4)
+                        .flat_map(|line| line[..4].to_vec())
+                        .collect()
+                };
+                assert_eq!(block(&one), block(&two), "{told} {kept}");
+            } else {
+                let averages: [i32; 4] = std::array::from_fn(|_| level());
+                let said: [[i32; 16]; 4] =
+                    std::array::from_fn(|_| std::array::from_fn(|_| level()));
+                let turn = |[a, b, c, d]: [i32; 4]| {
+                    [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
+                };
+                let blocks =
+                    |v: &[u8]| [0, 1, 2, 3].map(|i| transformed(&v[i / 2 * 32 + i % 2 * 4..], 8));
+                let (from, own) = (blocks(&one), blocks(&two));
+                let (a, b) = (from.map(|b| b[0]), own.map(|b| b[0]));
+                let (a, b) = (turn(a), turn(b));
+                let other_averages = std::array::from_fn(|i| {
+                    here.join(a[i], averages[i], 0, 1) - there.join(b[i], 0, 0, 1)
+                });
+                let other = std::array::from_fn(|n| {
+                    std::array::from_fn(|i| {
+                        here.join(from[n][i], said[n][i], i, 0) - there.join(own[n][i], 0, i, 0)
+                    })
+                });
+                chroma(&mut one, 8, averages, &said, &here, 255);
+                chroma(&mut two, 8, other_averages, &other, &there, 255);
+                assert_eq!(one, two, "{told} {kept}");
+            }
+        }
+    }
+
+    /// Where a stream says nothing the finest quantiser leaves a picture nearly as it is.
+    #[test]
+    fn nothing_is_lost_by_the_finest_steps() {
+        let mut rng = Rng(6);
+        let factors = Factors::new(&Pps::default());
+        let steps = Steps {
+            told: 0,
+            kept: 0,
+            over: false,
+            factors: &factors.of4[3],
+        };
+        for _ in 0..200 {
+            let was: Vec<u8> = (0..64).map(|_| rng.below(256) as u8).collect();
+            let (mut one, mut two) = (was.clone(), was.clone());
+            luma(&mut one, 8, &[0; 16], &steps, 255);
+            chroma(&mut two, 8, [0; 4], &[[0; 16]; 4], &steps, 255);
+            let near = |now: &[u8]| was.iter().zip(now).all(|(a, b)| a.abs_diff(*b) <= 1);
+            assert!(near(&one) && near(&two));
+        }
+    }
+}

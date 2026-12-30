@@ -3,15 +3,17 @@
 use super::super::bands::Sample;
 use super::slice::{Seen, Slice};
 
-impl<S: Sample> Slice<'_, '_, S> {
+impl<S: Sample, const FILM: bool> Slice<'_, '_, S, FILM> {
     /// A part of `n` x `n` samples of luma, or of chroma that is made like it, whose first 4 x 4 block is
     /// (`bx`, `by`).
     pub fn predict_part(&mut self, c: usize, bx: usize, by: usize, n: usize, mode: u8) {
+        // (Of a film it is luma itself.)
+        let c = if FILM { 0 } else { c };
         /// Where the corner stands among the neighbours: the row above goes on from it, the
         /// column to the left goes back from it.
         const O: usize = 8;
         let seen = &self.seen;
-        let as_it_is = self.maker.own_way && mode < 2 && self.plain();
+        let as_it_is = self.plain() && self.maker.own_way && mode < 2;
         let stride = self.step[c];
         let at = self.first[c] + by * 4 * stride + bx * 4;
         let depth = self.maker.depth[usize::from(c > 0)];
@@ -151,8 +153,8 @@ impl<S: Sample> Slice<'_, '_, S> {
             ..
         } = self.seen;
         let left = rows_beside == [true; 4];
-        let [wide, high] = self.maker.size.side(c);
-        let like_luma = c == 0 || self.maker.size.full();
+        let [wide, high] = self.side(c);
+        let like_luma = c == 0 || self.full();
         let (at, stride) = (self.first[c], self.step[c]);
         let depth = self.maker.depth[usize::from(c > 0)];
         let middle = 1i32 << (depth - 1);
