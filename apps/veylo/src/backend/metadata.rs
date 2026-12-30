@@ -273,15 +273,13 @@ async fn transparent_edges_inner(url: String) -> Option<bool> {
         bytes.extend_from_slice(&chunk);
     }
     task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-        let (w, h) = img.dimensions();
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let corner = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+        let logo = veylo_player::pictures::read(&bytes, |size, _| size)?.with_four();
+        let (points, wide) = (logo.points(), logo.wide);
+        let last = points.len() - 1;
+        let corner = [0, wide - 1, last + 1 - wide, last]
             .iter()
-            .any(|&(x, y)| img.get_pixel(x, y)[3] < 128);
-        let ink = img.pixels().filter(|p| p[3] >= 128).count() as f64 / (w as f64 * h as f64);
+            .any(|at| points[*at][3] < 128);
+        let ink = points.iter().filter(|p| p[3] >= 128).count() as f64 / points.len() as f64;
         Some(corner && ink < 0.55)
     })
     .await

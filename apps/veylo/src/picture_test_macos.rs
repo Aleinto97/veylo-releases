@@ -17,14 +17,12 @@ pub(super) fn capture(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
     if !status.success() {
         return Err(format!("screencapture failed ({status})"));
     }
-    let shot = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| format!("the screen capture cannot be opened: {e}"))?
-        .decode()
-        .map_err(|e| format!("the screen capture cannot be read: {e}"))?
-        .to_rgba8();
-    let (w, h) = shot.dimensions();
-    Ok((shot.into_raw(), w as usize, h as usize))
+    let file =
+        std::fs::read(path).map_err(|e| format!("the screen capture cannot be opened: {e}"))?;
+    let shot = veylo_player::pictures::read(&file, |size, _| size)
+        .ok_or("the screen capture cannot be read")?
+        .with_four();
+    Ok((shot.bytes, shot.wide, shot.high))
 }
 
 /// The size of the colour-bar picture fitted in a window of `window` pixels.

@@ -375,10 +375,13 @@ fn launch(mut opts: eframe::NativeOptions) {
         .with_app_id("veylo")
         .with_inner_size([1280., 820.])
         .with_min_inner_size([320., 400.]);
-    if let Ok(icon) =
-        eframe::icon_data::from_png_bytes(include_bytes!("../../../branding/veylo-icon.png"))
-    {
-        opts.viewport = opts.viewport.with_icon(icon);
+    let icon = include_bytes!("../../../branding/veylo-icon.png");
+    if let Some(icon) = veylo_player::pictures::read(icon, |size, _| size) {
+        opts.viewport = opts.viewport.with_icon(egui::IconData {
+            width: icon.wide as u32,
+            height: icon.high as u32,
+            rgba: icon.with_four().bytes,
+        });
     }
     #[cfg(feature = "webos")]
     if let Err(e) =

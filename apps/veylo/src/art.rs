@@ -2,7 +2,6 @@ use crate::{backend, kept::Kept};
 use egui::{
     pos2, vec2, Color32 as C, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId,
 };
-use image::{DynamicImage, GenericImageView, RgbaImage};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -10,6 +9,7 @@ use std::{
 };
 use veylo_base::task;
 use veylo_http::Client;
+use veylo_player::pictures::{self, Picture};
 pub const LOGO_SIZE: u32 = 800;
 type Art = (TextureHandle, C);
 type Key = (String, u32);
@@ -658,16 +658,7 @@ fn card_file(picture: &ColorImage, size: u32, sent: &[u8]) -> Option<Vec<u8>> {
     if size > CARD || picture.pixels().iter().any(|p| !p.is_opaque()) {
         return None;
     }
-    let rgb: Vec<u8> = picture
-        .pixels()
-        .iter()
-        .flat_map(|p| [p.r(), p.g(), p.b()])
-        .collect();
-    let [w, h] = picture.resolution().map(|n| n as u32);
-    let mut out = Vec::with_capacity(sent.len());
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92)
-        .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
-        .ok()?;
+    let out = colors_of(picture)?.as_jpeg(92);
     let jpeg = sent.starts_with(&[0xff, 0xd8]);
     let worth = if jpeg {
         out.len() * 4 < sent.len() * 3
@@ -675,6 +666,21 @@ fn card_file(picture: &ColorImage, size: u32, sent: &[u8]) -> Option<Vec<u8>> {
         out.len() < sent.len() * 2
     };
     worth.then_some(out)
+}
+/// The same picture to be written to a file, without what shows through.
+pub fn colors_of(picture: &ColorImage) -> Option<Picture> {
+    let [wide, high] = picture.resolution();
+    let points = picture.pixels().iter();
+    let bytes = points.flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+    Picture::new(wide, high, 3, bytes)
+}
+/// And one from a file to be shown.
+pub fn shown(picture: Picture) -> ColorImage {
+    let size = [picture.wide, picture.high];
+    match picture.parts {
+        3 => ColorImage::from_rgb(size, &picture.bytes),
+        _ => ColorImage::from_rgba_unmultiplied(size, &picture.bytes),
+    }
 }
 /// What a picture's service answered.
 enum Sent {
@@ -720,40 +726,37 @@ async fn download(http: &veylo_http::Client, url: &str, mark: Option<&str>) -> R
 }
 /// Decodes, scales and measures a downloaded picture. Blocking.
 fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(96 * 1024 * 1024);
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    reader.limits(limits);
-    let mut img = reader.decode().ok()?;
-    let decoded = img.as_bytes().len();
-    let alpha = size == LOGO_SIZE && img.color().has_alpha();
+    let side = fit_side(size, max_side) as usize;
+    let (mut decoded, mut alpha) = (0, false);
+    // It is made smaller while it is read. But logos often ship with wide transparent margins: those go
+    // first, so the texture keeps its resolution and layout sizes the visible mark.
+    let mut picture = pictures::read(bytes, |from, parts| {
+        decoded = from[0] * from[1] * parts;
+        alpha = size == LOGO_SIZE && parts == 4;
+        if alpha {
+            from
+        } else {
+            fitted(from, side)
+        }
+    })?;
     if alpha {
-        // Logos often ship with wide transparent margins; trim before scaling so
-        // the texture keeps its resolution and layout sizes the visible mark.
-        img = trim(img);
+        picture = trim(picture);
+        let to = fitted([picture.wide, picture.high], side);
+        if to != [picture.wide, picture.high] {
+            picture = picture.in_size(to);
+        }
     }
-    let side = fit_side(size, max_side);
-    if img.width() > side || img.height() > side {
-        img = img.thumbnail(side, side);
-    }
-    // No copy when the picture already is RGBA; the full-size decode is gone by now.
-    let mut rgba = img.into_rgba8();
-    let pixels: Vec<_> = rgba
-        .pixels()
-        .step_by((rgba.len() / 4000).max(1))
-        .map(|p| p.0)
-        .collect();
+    let mut picture = picture.with_four();
+    let all = picture.points();
+    let some = all.iter().step_by((picture.bytes.len() / 4000).max(1));
+    let pixels: Vec<_> = some.copied().collect();
     let lamp = backend::artwork_accent(&pixels);
     let (r, g, b) = lamp.unwrap_or((194, 210, 239));
     let accent = C::from_rgb(r.max(90), g.max(90), b.max(90));
     let mut scene = Scene {
         // Thumbnail grids use simple cover UVs. Reserve saliency analysis for features.
         focus: if size > LOGO_SIZE {
-            focus(&rgba)
+            focus(&picture)
         } else {
             Scene::default().focus
         },
@@ -761,14 +764,20 @@ fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
         ..Scene::default()
     };
     if size != LOGO_SIZE {
-        scene.wash = wash(&rgba);
+        scene.wash = wash(&picture);
     }
-    scene.logo_ok = alpha && judge_logo(&mut rgba);
-    let picture =
-        ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba);
-    drop(rgba);
+    scene.logo_ok = alpha && judge_logo(&mut picture);
+    let picture = shown(picture);
     release(decoded);
     Some((picture, accent, scene))
+}
+/// The largest size of that shape whose sides are no longer than this; none is made larger.
+fn fitted([wide, high]: [usize; 2], side: usize) -> [usize; 2] {
+    let by = side as f64 / wide.max(high) as f64;
+    if by >= 1. {
+        return [wide, high];
+    }
+    [wide, high].map(|n| ((n as f64 * by).round() as usize).max(1))
 }
 /// Hands the decoder's scratch back to the system after a large picture. glibc keeps
 /// freed blocks in the decoding thread's arena (and raises its mmap threshold after the
@@ -787,14 +796,13 @@ fn release(bytes: usize) {
     let _ = bytes;
 }
 /// Mean colour of each cell of a 6 x 4 grid over the picture, row by row.
-fn wash(img: &image::RgbaImage) -> [[u8; 3]; 24] {
-    let (w, h) = (img.width().max(1), img.height().max(1));
+fn wash(picture: &Picture) -> [[u8; 3]; 24] {
+    let (w, h) = (picture.wide, picture.high);
     let mut sums = [[0u64; 4]; 24];
     let step = (((w * h) as f32 / 20_000.).sqrt().ceil() as usize).max(1);
-    for y in (0..h).step_by(step) {
-        for x in (0..w).step_by(step) {
-            let cell = ((y * 4 / h).min(3) * 6 + (x * 6 / w).min(5)) as usize;
-            let px = img.get_pixel(x, y).0;
+    for (y, line) in picture.points().chunks_exact(w).enumerate().step_by(step) {
+        for (x, px) in line.iter().enumerate().step_by(step) {
+            let cell = (y * 4 / h).min(3) * 6 + (x * 6 / w).min(5);
             for c in 0..3 {
                 sums[cell][c] += px[c] as u64;
             }
@@ -907,53 +915,46 @@ pub fn full() -> Rect {
     Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
 }
 
-fn trim(img: DynamicImage) -> DynamicImage {
-    let (w, h) = img.dimensions();
-    let bbox = match img.as_rgba8() {
-        Some(b) => alpha_box(b.enumerate_pixels().map(|(x, y, p)| (x, y, p[3]))),
-        None => alpha_box(img.pixels().map(|(x, y, p)| (x, y, p[3]))),
-    };
-    let Some((x0, y0, x1, y1)) = bbox else {
-        return img;
-    };
-    let (x0, y0) = (x0.saturating_sub(2), y0.saturating_sub(2));
-    let (x1, y1) = ((x1 + 3).min(w), (y1 + 3).min(h));
-    if (x0, y0, x1, y1) == (0, 0, w, h) || x1 - x0 < 2 || y1 - y0 < 2 {
-        return img;
-    }
-    img.crop_imm(x0, y0, x1 - x0, y1 - y0)
-}
-/// Inclusive bounds of the pixels that are not (almost) fully transparent.
-fn alpha_box(it: impl Iterator<Item = (u32, u32, u8)>) -> Option<(u32, u32, u32, u32)> {
-    let mut b: Option<(u32, u32, u32, u32)> = None;
-    for (x, y, a) in it {
-        if a > 10 {
-            b = Some(match b {
-                None => (x, y, x, y),
-                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
-            });
+/// Without the margins where (almost) nothing is to be seen, but for two points.
+fn trim(picture: Picture) -> Picture {
+    let (w, h) = (picture.wide, picture.high);
+    let mut seen: Option<[usize; 4]> = None;
+    for (y, line) in picture.points().chunks_exact(w).enumerate() {
+        let is_some = |p: &[u8; 4]| p[3] > 10;
+        let ends = [
+            line.iter().position(is_some),
+            line.iter().rposition(is_some),
+        ];
+        if let [Some(first), Some(last)] = ends {
+            let [x0, y0, x1, _] = seen.unwrap_or([first, y, last, y]);
+            seen = Some([x0.min(first), y0, x1.max(last), y]);
         }
     }
-    b
+    let Some([x0, y0, x1, y1]) = seen else {
+        return picture;
+    };
+    let (x0, y0) = (x0.saturating_sub(2), y0.saturating_sub(2));
+    let size = [(x1 + 3).min(w) - x0, (y1 + 3).min(h) - y0];
+    if size == [w, h] || size[0] < 2 || size[1] < 2 {
+        return picture;
+    }
+    picture.cut([x0, y0], size)
 }
 
 /// Whether a transparent picture reads as a logo over dark artwork. A plain dark
 /// (near-colourless) logo is inverted in place to light so it can still be used.
-fn judge_logo(img: &mut RgbaImage) -> bool {
-    let total = img.width() as usize * img.height() as usize;
-    if total == 0 {
-        return false;
-    }
+fn judge_logo(picture: &mut Picture) -> bool {
+    let total = picture.wide * picture.high;
     let step = (total / 60_000).max(1);
     let (mut sampled, mut clear) = (0usize, 0usize);
     let (mut lums, mut sat, mut weight) = (Vec::new(), 0f32, 0f32);
-    for p in img.pixels().step_by(step) {
+    for p in picture.points().iter().step_by(step) {
         sampled += 1;
         if p[3] < 16 {
             clear += 1;
         }
         if p[3] >= 64 {
-            let c = rgb(p.0);
+            let c = rgb(*p);
             lums.push(luma(c));
             let (_, s, v) = hsv(c);
             let wv = (v * 4.).min(1.);
@@ -970,8 +971,8 @@ fn judge_logo(img: &mut RgbaImage) -> bool {
         return true;
     }
     if sat / weight.max(1e-6) < 0.25 {
-        for p in img.pixels_mut() {
-            for c in &mut p.0[..3] {
+        for p in picture.points_mut() {
+            for c in &mut p[..3] {
                 *c = 255 - *c;
             }
         }
@@ -1005,30 +1006,26 @@ const GRID: usize = 40;
 /// The centre of the picture's subject (0..1 both axes), from a saliency map on a coarse
 /// grid: what stands out from its neighbours and from the whole, near the middle, ignoring
 /// letterbox and pillarbox bars.
-fn focus(img: &RgbaImage) -> Pos2 {
+fn focus(picture: &Picture) -> Pos2 {
     let fallback = Scene::default().focus;
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return fallback;
-    }
+    let (w, h) = (picture.wide, picture.high);
     let side =
-        |a: u32, b: u32| ((GRID as f32 * a as f32 / b as f32).round() as usize).clamp(4, GRID);
+        |a: usize, b: usize| ((GRID as f32 * a as f32 / b as f32).round() as usize).clamp(4, GRID);
     let (cols, rows) = if w >= h {
         (GRID, side(h, w))
     } else {
         (side(w, h), GRID)
     };
-    let (cols, rows) = (cols.min(w as usize), rows.min(h as usize));
+    let (cols, rows) = (cols.min(w), rows.min(h));
     let n = cols * rows;
     // Box-sample about 160k pixels into the grid, colour weighted by alpha.
-    let step = ((w as f32 * h as f32 / 160_000.).sqrt() as u32).max(1);
+    let step = ((w as f32 * h as f32 / 160_000.).sqrt() as usize).max(1);
     let mut acc = vec![[0f32; 5]; n];
-    for y in (0..h).step_by(step as usize) {
-        let row = y as usize * rows / h as usize * cols;
-        for x in (0..w).step_by(step as usize) {
-            let p = img.get_pixel(x, y).0;
+    for (y, line) in picture.points().chunks_exact(w).enumerate().step_by(step) {
+        let row = y * rows / h * cols;
+        for (x, p) in line.iter().enumerate().step_by(step) {
             let a = p[3] as f32 / 255.;
-            let cell = &mut acc[row + x as usize * cols / w as usize];
+            let cell = &mut acc[row + x * cols / w];
             cell[0] += p[0] as f32 / 255. * a;
             cell[1] += p[1] as f32 / 255. * a;
             cell[2] += p[2] as f32 / 255. * a;
@@ -1148,16 +1145,15 @@ fn focus(img: &RgbaImage) -> Pos2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgba;
     use std::sync::Mutex;
 
     #[test]
     fn finds_bright_subject_on_the_right() {
-        let img = RgbaImage::from_fn(320, 180, |x, y| {
+        let img = Picture::drawn(320, 180, |x, y| {
             if (220..280).contains(&x) && (40..100).contains(&y) {
-                Rgba([250, 150, 40, 255])
+                [250, 150, 40, 255]
             } else {
-                Rgba([22, 24, 28, 255])
+                [22, 24, 28, 255]
             }
         });
         let f = focus(&img);
@@ -1167,19 +1163,18 @@ mod tests {
 
     #[test]
     fn letterbox_bars_do_not_pull_focus() {
-        let img = RgbaImage::from_fn(320, 240, |x, y| match y {
-            0..=39 | 200.. => Rgba([0, 0, 0, 255]),
-            _ if (140..180).contains(&x) && (100..140).contains(&y) => Rgba([240, 240, 255, 255]),
-            _ => Rgba([90, 100, 120, 255]),
+        let img = Picture::drawn(320, 240, |x, y| match y {
+            0..=39 | 200.. => [0, 0, 0, 255],
+            _ if (140..180).contains(&x) && (100..140).contains(&y) => [240, 240, 255, 255],
+            _ => [90, 100, 120, 255],
         });
         let f = focus(&img);
         assert!((f.y - 0.5).abs() < 0.1, "{f:?}");
     }
 
     #[test]
-    fn empty_and_black_pictures_are_safe() {
-        assert_eq!(focus(&RgbaImage::new(0, 0)), Scene::default().focus);
-        let f = focus(&RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 255])));
+    fn black_pictures_are_safe() {
+        let f = focus(&Picture::drawn(64, 64, |_, _| [0, 0, 0, 255]));
         assert!(f.x.is_finite() && f.y.is_finite());
         let (h, s, v) = hsv([1., 0., 0.]);
         assert_eq!((h, s, v), (0., 1., 1.));
@@ -1449,12 +1444,7 @@ mod tests {
                 });
                 let mut body = Vec::new();
                 if !same {
-                    DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([c, c, c, 255])))
-                        .write_to(
-                            &mut std::io::Cursor::new(&mut body),
-                            image::ImageFormat::Png,
-                        )
-                        .unwrap();
+                    body = Picture::drawn(8, 8, |_, _| [c, c, c, 255]).as_png();
                 }
                 {
                     let mut n = counted.lock().unwrap();
@@ -1529,10 +1519,7 @@ mod tests {
     /// waited in it too, so one server that never answered left all artwork blank for a minute.
     #[test]
     fn a_server_that_hangs_holds_up_only_its_own_pictures() {
-        let mut png = Vec::new();
-        DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([200, 40, 40, 255])))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let png = Picture::drawn(8, 8, |_, _| [200, 40, 40, 255]).as_png();
         let store = veylo_base::temp::folder().unwrap();
         let kept = crate::kept::pictures(store.path());
         let (dead, good) = (image_server(None), image_server(Some(png.clone())));
@@ -1697,25 +1684,25 @@ mod tests {
 
     #[test]
     fn trims_transparent_padding() {
-        let img = RgbaImage::from_fn(100, 50, |x, y| {
+        let img = Picture::drawn(100, 50, |x, y| {
             if (60..80).contains(&x) && (10..20).contains(&y) {
-                Rgba([255, 255, 255, 255])
+                [255, 255, 255, 255]
             } else {
-                Rgba([0, 0, 0, 0])
+                [0, 0, 0, 0]
             }
         });
-        let out = trim(DynamicImage::ImageRgba8(img));
-        assert_eq!(out.dimensions(), (24, 14));
-        let empty = trim(DynamicImage::ImageRgba8(RgbaImage::new(30, 10)));
-        assert_eq!(empty.dimensions(), (30, 10));
+        let out = trim(img);
+        assert_eq!((out.wide, out.high), (24, 14));
+        let empty = trim(Picture::drawn(30, 10, |_, _| [0; 4]));
+        assert_eq!((empty.wide, empty.high), (30, 10));
     }
 
-    fn logo(color: [u8; 3]) -> RgbaImage {
-        RgbaImage::from_fn(120, 40, |x, y| {
+    fn logo(color: [u8; 3]) -> Picture {
+        Picture::drawn(120, 40, |x, y| {
             if (10..110).contains(&x) && (8..32).contains(&y) && x % 12 < 8 {
-                Rgba([color[0], color[1], color[2], 255])
+                [color[0], color[1], color[2], 255]
             } else {
-                Rgba([0, 0, 0, 0])
+                [0, 0, 0, 0]
             }
         })
     }
@@ -1724,11 +1711,11 @@ mod tests {
     fn judges_logos() {
         let mut bright = logo([240, 230, 200]);
         assert!(judge_logo(&mut bright));
-        assert_eq!(bright.get_pixel(12, 10)[0], 240);
+        assert_eq!(bright.points()[10 * 120 + 12][0], 240);
         let mut black = logo([20, 20, 24]);
         assert!(judge_logo(&mut black));
         assert!(
-            black.get_pixel(12, 10)[0] > 200,
+            black.points()[10 * 120 + 12][0] > 200,
             "dark plain logo is inverted"
         );
         let mut navy = logo([10, 20, 90]);
@@ -1736,10 +1723,10 @@ mod tests {
             !judge_logo(&mut navy),
             "dark coloured logo falls back to text"
         );
-        let mut opaque = RgbaImage::from_pixel(60, 20, Rgba([255, 255, 255, 255]));
+        let mut opaque = Picture::drawn(60, 20, |_, _| [255; 4]);
         assert!(!judge_logo(&mut opaque));
-        let mut speck = RgbaImage::from_fn(200, 200, |x, y| {
-            Rgba([255, 255, 255, if x < 3 && y < 3 { 255 } else { 0 }])
+        let mut speck = Picture::drawn(200, 200, |x, y| {
+            [255, 255, 255, if x < 3 && y < 3 { 255 } else { 0 }]
         });
         assert!(!judge_logo(&mut speck));
     }

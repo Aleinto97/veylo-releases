@@ -230,12 +230,9 @@ fn vectors<
 const LAST_ONE_5: [i16; 8] = [9, -25, 38, -44, 44, -38, 25, -9];
 const LAST_ONE_3: [i16; 8] = [2, -6, 9, -11, 11, -9, 6, -2];
 
-/// Whatever the coefficients are, sum by sum: exactly enough for every number there may be.
-#[cold]
-#[inline(never)]
-fn exact(c: &[i16; 64], first: i32) -> [[i16; 8]; 8] {
-    // The same factors in parts of `2^30`.
-    const FINE: [i64; 8] = [
+/// What each wave is in each place (`WAVES[x][u]`), in parts of `2^30`.
+const WAVES: [[i32; 8]; 8] = {
+    const FINE: [i32; 8] = [
         1_073_741_824,
         1_489_322_693,
         1_402_911_301,
@@ -245,24 +242,43 @@ fn exact(c: &[i16; 64], first: i32) -> [[i16; 8]; 8] {
         581_104_888,
         296_244_703,
     ];
-    // (Of the wave `u` in place `x`: so many sixteenths of a half turn.)
-    let wave = |u: usize, x: usize| match (2 * x + 1) * u % 32 {
-        i @ 0..=7 => FINE[i],
-        8 | 24 => 0,
-        i @ 9..=23 => -FINE[i.abs_diff(16)],
-        i => FINE[32 - i],
-    };
-    let half: [[i64; 8]; 8] = std::array::from_fn(|x| {
-        std::array::from_fn(|v| {
-            let sum: i64 = (0..8).map(|u| wave(u, x) * i64::from(c[u * 8 + v])).sum();
-            // (20 bits behind the point.)
-            (sum + (1 << 9)) >> 10
-        })
+    let (mut waves, mut i) = ([[0; 8]; 8], 0);
+    while i < 64 {
+        // (So many sixteenths of a half turn.)
+        let (x, u) = (i / 8, i % 8);
+        waves[x][u] = match (2 * x + 1) * u % 32 {
+            i @ 0..=7 => FINE[i],
+            8 | 24 => 0,
+            i @ 9..=23 => -FINE[i.abs_diff(16)],
+            i => FINE[32 - i],
+        };
+        i += 1;
+    }
+    waves
+};
+/// Whatever the coefficients are, sum by sum: exactly enough for every number there may be. (Those of eight-bit
+/// samples have eleven bits and a sign. What a damaged file has beyond that is cut off.)
+#[cold]
+#[inline(never)]
+fn exact(c: &[i16; 64], first: i32) -> [[i16; 8]; 8] {
+    let c = c.map(|v| v.clamp(-2048, 2048));
+    let columns = c.as_chunks::<8>().0;
+    let half = WAVES.map(|waves| {
+        let mut sums = [0_i64; 8];
+        for (column, wave) in columns.iter().zip(waves) {
+            for (sum, c) in sums.iter_mut().zip(column) {
+                *sum += i64::from(wave) * i64::from(*c);
+            }
+        }
+        // (20 bits behind the point.)
+        sums.map(|sum| (sum + (1 << 9)) >> 10)
     });
-    std::array::from_fn(|y| {
-        std::array::from_fn(|x| {
-            let sum: i64 = (0..8).map(|v| (wave(v, y) >> 6) * half[x][v]).sum();
-            let sum = sum + (i64::from(first) << 44);
+    WAVES.map(|waves| {
+        half.map(|half| {
+            let mut sum = i64::from(first) << 44;
+            for (half, wave) in half.iter().zip(waves) {
+                sum += i64::from(wave >> 6) * half;
+            }
             let v = (sum + (1 << 46) - i64::from(sum < 0)) >> 47;
             v.clamp(-32768, 32767) as i16
         })

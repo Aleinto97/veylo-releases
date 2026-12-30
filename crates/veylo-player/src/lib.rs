@@ -33,6 +33,7 @@ mod robust;
 pub mod stills;
 pub mod subs;
 pub mod swdec;
+pub use swdec::pictures;
 pub mod sync;
 pub mod time;
 mod xml;

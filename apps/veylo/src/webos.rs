@@ -1108,13 +1108,9 @@ mod dev {
         let bytes: Vec<u8> = picture.pixels().iter().flat_map(|c| c.to_array()).collect();
         let path = std::path::Path::new(DIR).join(format!("{name}.png"));
         std::thread::spawn(move || {
-            let saved = image::save_buffer(
-                &path,
-                &bytes,
-                size[0],
-                size[1],
-                image::ExtendedColorType::Rgba8,
-            );
+            let [wide, high] = size.map(|n| n as usize);
+            let picture = veylo_player::pictures::Picture::new(wide, high, 4, bytes);
+            let saved = picture.map(|picture| std::fs::write(&path, picture.as_png()));
             log_line(&format!("shot {saved:?}"));
         });
     }

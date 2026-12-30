@@ -203,6 +203,22 @@ pub fn vp8_pictures(data: &[u8]) {
     };
     pictures(VideoCodec::Unknown("vp8".into()), told(data), open);
 }
+/// JPEG, PNG and WebP, as the app reads posters; and what comes out of it written again.
+pub fn web_pictures(data: &[u8]) {
+    use veylo_player::swdec::pictures::read;
+    // (The first byte says how large it is wanted.)
+    let Some((first, data)) = data.split_first() else {
+        return;
+    };
+    let most = usize::from(*first) * 4 + 1;
+    let Some(picture) = read(data, |size, _| size.map(|n| n.min(most))) else {
+        return;
+    };
+    let same = read(&picture.as_png(), |size, _| size);
+    assert_eq!(same.as_ref(), Some(&picture), "a PNG says something else");
+    let jpeg = read(&picture.as_jpeg(*first), |size, _| size).expect("a JPEG");
+    assert_eq!((jpeg.wide, jpeg.high), (picture.wide, picture.high));
+}
 /// Through that of MPEG-2 and MPEG-1.
 pub fn mpeg2_pictures(data: &[u8]) {
     let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {

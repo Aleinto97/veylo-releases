@@ -39,6 +39,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use veylo_player::pictures::Picture;
 
 /// How long pictures are drawn before the screenshot: the HUD hides after 3 s idle.
 const SETTLE: Duration = Duration::from_millis(4500);
@@ -238,13 +239,10 @@ impl PictureTest {
         );
         let (code, line) = if let Some(e) = capture_error {
             (1, format!("Veylo picture fail {head} {e}"))
-        } else if let Err(e) = image::save_buffer(
-            &self.path,
-            &rgba,
-            w as u32,
-            h as u32,
-            image::ExtendedColorType::Rgba8,
-        ) {
+        } else if let Err(e) = Picture::new(w, h, 4, rgba.clone())
+            .ok_or_else(|| "there is nothing in it".to_owned())
+            .and_then(|p| std::fs::write(&self.path, p.as_png()).map_err(|e| e.to_string()))
+        {
             (
                 1,
                 format!("Veylo picture fail {head} could not write the screenshot: {e}"),

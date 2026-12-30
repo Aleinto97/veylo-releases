@@ -69,26 +69,16 @@ struct Still {
 impl Still {
     /// As it is kept until somebody looks at it: its shape, its light, and a JPEG.
     fn pack(&self) -> Option<Vec<u8>> {
-        let [w, h] = self.image.resolution();
-        let bytes = self.image.pixels().iter();
-        let rgb: Vec<u8> = bytes.flat_map(|p| [p.r(), p.g(), p.b()]).collect();
-        let mut out = Vec::with_capacity(48 << 10);
-        out.extend(self.aspect.to_le_bytes());
-        out.extend(&self.light.to_array()[..3]);
-        let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
-        let kind = image::ExtendedColorType::Rgb8;
-        jpeg.encode(&rgb, w as u32, h as u32, kind).ok()?;
-        Some(out)
+        let jpeg = crate::art::colors_of(&self.image)?.as_jpeg(82);
+        let [r, g, b, _] = self.light.to_array();
+        Some([&self.aspect.to_le_bytes()[..], &[r, g, b], &jpeg].concat())
     }
     fn unpack(kept: &[u8]) -> Option<Self> {
         let (aspect, rest) = kept.split_first_chunk::<4>()?;
         let ([r, g, b], jpeg) = rest.split_first_chunk::<3>()?;
-        let kind = image::ImageFormat::Jpeg;
-        let image = image::load_from_memory_with_format(jpeg, kind).ok()?;
-        let image = image.into_rgb8();
-        let size = [image.width() as usize, image.height() as usize];
+        let picture = veylo_player::pictures::read(jpeg, |size, _| size)?;
         Some(Self {
-            image: Arc::new(egui::ColorImage::from_rgb(size, image.as_raw())),
+            image: Arc::new(crate::art::shown(picture)),
             light: C::from_rgb(*r, *g, *b),
             aspect: f32::from_le_bytes(*aspect),
         })

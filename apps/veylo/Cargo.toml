@@ -36,7 +36,6 @@ veylo-player = { path = "../../crates/veylo-player", default-features = false }
 rustmedia-core = { path = "../../crates/core" }
 # The same one-byte source check the Android app uses before Play (debrid clips, header scoping).
 rustmedia-media-proxy = { path = "../../crates/media-proxy" }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 veylo-base = { path = "../../crates/base" }
 veylo-http = { path = "../../crates/http" }
 # `tr!`: the interface's text in English and Italian, checked while the app is compiled.

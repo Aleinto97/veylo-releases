@@ -21,6 +21,7 @@ cargo +nightly fuzz run demux_mp4 # or any target below
 | `h264_pictures`, `hevc_pictures` | an Annex B stream through our own decoder, picture by picture, and its key pictures alone |
 | `mpeg2_pictures`, `mpeg4_pictures`, `vp8_pictures`, `vp9_pictures`, `av1_pictures` | packets, each after its length, through our own decoder, and its key pictures alone |
 | `vc1_pictures` | the same after four bytes, those a file has of Windows Media Video 9, or four zeros |
+| `web_pictures` | JPEG, PNG and WebP after a byte that says how large they are wanted, and what comes out written again |
 | `av1_stream` | OBUs: sequence/frame headers, tile groups, metadata |
 | `vp9_headers` | frame headers and superframe splitting |
 | `sei_and_nal_framing` | HDR SEI, HDR10+ T.35, Annex B / AVCC splitting, the seek pre-roll gate |
