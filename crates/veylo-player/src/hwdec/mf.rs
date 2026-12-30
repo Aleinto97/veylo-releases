@@ -432,7 +432,6 @@ pub fn decodes() -> Result<DecodeCaps> {
         ),
         av1: codec(MFVideoFormat_AV1, av1, Some(av1)),
         older: CodecDecode::default(),
-        vc1: CodecDecode::default(),
     })
 }
 

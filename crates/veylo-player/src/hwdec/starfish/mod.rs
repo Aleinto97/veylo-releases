@@ -1165,7 +1165,6 @@ pub fn decodes() -> Option<DecodeCaps> {
             ..CodecDecode::HARDWARE
         },
         older: CodecDecode::default(),
-        vc1: CodecDecode::default(),
         ..DecodeCaps::ALL_HARDWARE
     })
 }

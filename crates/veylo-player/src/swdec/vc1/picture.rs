@@ -91,7 +91,7 @@ pub(super) struct Own {
 }
 
 /// A macroblock as those beside and below it want to know it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Square {
     /// How far its blocks of luma go, to either side.
     pub far: [[Far; 4]; 2],
@@ -100,16 +100,6 @@ pub(super) struct Square {
     /// They are those of its fields: two for the upper lines, two for the lower ones.
     pub fields: bool,
     pub seen: Seen,
-}
-impl Default for Square {
-    fn default() -> Self {
-        Self {
-            far: Default::default(),
-            other: [0; 2],
-            fields: false,
-            seen: Seen::default(),
-        }
-    }
 }
 /// What a macroblock leaves for blocks of those below it or beside it that need no other picture: the edges
 /// of two of its blocks of luma, and of both of chroma, if these need none.
@@ -454,7 +444,7 @@ impl<'a> Maker<'a> {
 
     /// A row of macroblocks begins.
     fn begin(&mut self, row: usize, _own: &mut Own) {
-        if row > 0 && row % self.rows == 0 {
+        if row > 0 && row.is_multiple_of(self.rows) {
             let next = self.shelf.take(self.to.frame.shape);
             self.before = std::mem::replace(&mut self.now, next);
         }
@@ -500,11 +490,11 @@ impl<'a> Maker<'a> {
             let _ = self.began = bits.place();
             let told = match (picture.kind, lines) {
                 (Kind::Own | Kind::Alone, _) => self.told_own(bits, own)?,
+                (Kind::Same, _) => return Err(Damaged),
                 (Kind::After, Lines::All) => self.told_after(bits, cut, own)?,
                 (Kind::Between, Lines::All) => self.told_between(bits, cut)?,
                 (_, Lines::Woven) => self.told_woven(bits, cut)?,
                 (_, Lines::Fields) => self.told_field(bits, cut)?,
-                (Kind::Same, _) => return Err(Damaged),
             };
             self.made(bits, &told, own)?;
             if bits.lost() {

@@ -127,7 +127,7 @@ impl<'a> Source<'a> {
         let y = match (self.field, self.woven) {
             (None, false) => y.clamp(0, last),
             (None, true) if y < 0 => y & 1,
-            (None, true) if y > last => last - 1 + (y - last - 1 & 1),
+            (None, true) if y > last => last - 1 + ((y - last - 1) & 1),
             (None, true) => y,
             (Some(field), woven) => match y * 2 + field as i32 {
                 // (Lines of one moment go on as they are, for both fields.)

@@ -545,7 +545,6 @@ pub(crate) fn decodes() -> Result<DecodeCaps> {
             av1.filter(|(_, ten_bit)| *ten_bit).map(|(limit, _)| limit),
         ),
         older: CodecDecode::default(),
-        vc1: CodecDecode::default(),
     })
 }
 

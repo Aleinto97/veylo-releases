@@ -10,7 +10,8 @@ use veylo_player::demux;
 use veylo_player::stills::KeyPictures;
 use veylo_player::subs::{self, SubtitleEngine};
 use veylo_player::swdec::{
-    Av1Decoder, H264Decoder, HevcDecoder, Mpeg2Decoder, Mpeg4Decoder, Vp8Decoder, Vp9Decoder,
+    Av1Decoder, H264Decoder, HevcDecoder, Mpeg2Decoder, Mpeg4Decoder, Vc1Decoder, Vp8Decoder,
+    Vp9Decoder,
 };
 use veylo_player::{
     Demuxer, Packet, SubtitleCodec, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
@@ -211,6 +212,25 @@ pub fn mpeg4_pictures(data: &[u8]) {
     };
     pictures(VideoCodec::Unknown("mpeg4".into()), told(data), open);
 }
+/// Through that of VC-1, after four bytes: those a file has of Windows Media Video 9, or zeros where the
+/// stream says it all itself.
+pub fn vc1_pictures(data: &[u8]) {
+    let Some((config, data)) = data.split_first_chunk::<4>() else {
+        return;
+    };
+    let file = *config != [0; 4];
+    let name = if file { "wmv3" } else { "vc1" };
+    let track = VideoTrackInfo {
+        width: 176,
+        height: 144,
+        extra_data: if file { config.to_vec() } else { Vec::new() },
+        ..track(VideoCodec::Unknown(name.into()))
+    };
+    let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
+        Some(Box::new(Vc1Decoder::new(track).ok()?))
+    };
+    pictures_of(track, told(data), open);
+}
 /// And through that of AV1.
 pub fn av1_pictures(data: &[u8]) {
     let open = |track: &VideoTrackInfo| -> Option<Box<dyn VideoDecoder>> {
@@ -238,13 +258,9 @@ fn annexb(data: &[u8], kind: impl Fn(&[u8]) -> (bool, bool)) -> Vec<Vec<u8>> {
     }
     packets
 }
-/// A stream through a decoder, with a jump at the end of it, and its key pictures alone.
-fn pictures(
-    codec: VideoCodec,
-    packets: Vec<Vec<u8>>,
-    open: impl Fn(&VideoTrackInfo) -> Option<Box<dyn VideoDecoder>>,
-) {
-    let track = VideoTrackInfo {
+/// A track of which nothing is known but its codec.
+fn track(codec: VideoCodec) -> VideoTrackInfo {
+    VideoTrackInfo {
         track_id: 1,
         codec,
         width: 0,
@@ -262,7 +278,21 @@ fn pictures(
         rotation_deg: 0,
         dolby_vision_profile: None,
         dolby_vision_base: None,
-    };
+    }
+}
+/// A stream through a decoder, with a jump at the end of it, and its key pictures alone.
+fn pictures(
+    codec: VideoCodec,
+    packets: Vec<Vec<u8>>,
+    open: impl Fn(&VideoTrackInfo) -> Option<Box<dyn VideoDecoder>>,
+) {
+    pictures_of(track(codec), packets, open);
+}
+fn pictures_of(
+    track: VideoTrackInfo,
+    packets: Vec<Vec<u8>>,
+    open: impl Fn(&VideoTrackInfo) -> Option<Box<dyn VideoDecoder>>,
+) {
     let Some(mut decoder) = open(&track) else {
         return;
     };

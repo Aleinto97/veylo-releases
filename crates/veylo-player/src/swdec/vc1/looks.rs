@@ -17,8 +17,8 @@ pub(super) struct Run {
 }
 /// Codes of coefficients.
 pub(super) struct Runs {
-    /// The short ones, which are nearly all that come, by the next ten bits.
-    pub short: Box<[Run; 1024]>,
+    /// The short ones, which are nearly all that come, by the next [`SHORT`] bits.
+    pub short: Box<[Run; 1 << SHORT]>,
     /// What all of them stand for: how many zeros, times 256, and the coefficient as a byte with its sign.
     pub codes: Codes,
     /// How far from zero one is at most behind so many zeros: one that others come after, and the last one.
@@ -28,8 +28,8 @@ pub(super) struct Runs {
 }
 /// The code that says that the next ones say it in another way.
 pub(super) const OTHERWISE: u16 = u16::MAX;
-/// How many bits the longest code of a coefficient has, its sign with it.
-pub(super) const LONGEST: u32 = 16;
+/// By how many bits short codes are found.
+pub(super) const SHORT: u32 = 10;
 impl Runs {
     fn new(set: &Set) -> Self {
         let mut codes = vec![(set.codes[0], OTHERWISE)];
@@ -48,8 +48,8 @@ impl Runs {
             }
             farthest
         });
-        let codes = Codes::new(10, codes);
-        let mut short = Box::new([Run::default(); 1024]);
+        let codes = Codes::new(SHORT, codes);
+        let mut short = Box::new([Run::default(); 1 << SHORT]);
         for (run, code) in short.iter_mut().zip(codes.short()) {
             if let Some((v, bits)) = code.filter(|(v, _)| *v != OTHERWISE) {
                 let (zeros, v) = ((v >> 8) as u8, v as u8 as i8);
@@ -279,8 +279,6 @@ mod tests {
             assert_eq!(whole(codes), 1.0, "{codes:x?}");
         }
         for (set, i) in OWN.iter().chain(&OTHERS).zip(0..) {
-            let long = set.codes.iter().map(|code| code.ilog2()).max();
-            assert!(long.is_some_and(|long| long + 1 <= LONGEST));
             let least = if i % 4 == 2 { 0.998 } else { 1.0 };
             assert!((least..=1.0).contains(&whole(set.codes)));
             assert_eq!(

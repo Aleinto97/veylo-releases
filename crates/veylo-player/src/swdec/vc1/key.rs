@@ -58,7 +58,8 @@ pub(crate) fn key_picture(
         first_light: light[first].clone(),
     };
     let stop = AtomicBool::new(false);
-    if !make(&frame, &plan, &mut Own::default(), &shelf, &stop) && !one {
+    let sound = make(&frame, &plan, &mut Own::default(), &shelf, &stop);
+    if !frame.whole() || !(sound || one) {
         return Err(decode_error("VC-1: not a whole picture"));
     }
     let mut planes = frame.planes(128);

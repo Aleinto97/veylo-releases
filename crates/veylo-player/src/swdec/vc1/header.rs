@@ -10,8 +10,8 @@ use crate::ChromaLocation;
 pub(super) const SLICE: u8 = 0x0B;
 pub(super) const FIELD: u8 = 0x0C;
 pub(super) const FRAME: u8 = 0x0D;
-const ENTRY: u8 = 0x0E;
-const SEQUENCE: u8 = 0x0F;
+pub(super) const ENTRY: u8 = 0x0E;
+pub(super) const SEQUENCE: u8 = 0x0F;
 
 /// What holds for all pictures.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -20,7 +20,7 @@ pub(super) struct Sequence {
     /// a picture is, and have four bytes for all the rest.
     pub advanced: bool,
     /// The largest one there may be.
-    size: [usize; 2],
+    pub size: [usize; 2],
     /// Pictures may have fields.
     pub fields: bool,
     /// Though they came as two fields, both are of one moment.

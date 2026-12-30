@@ -20,6 +20,8 @@ mod picture;
 mod planes;
 mod tables;
 mod take;
+#[cfg(test)]
+mod tests;
 mod told;
 mod transform;
 mod woven;
@@ -33,9 +35,10 @@ use super::codes::Bits;
 use super::reel::{ahead, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room, Workers};
 use super::times::Times;
-use crate::bitstream::rbsp_from_ebsp;
+use crate::bitstream::{rbsp_from_ebsp, ColorSignal};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
-use header::{Entry, Front, Headers, Kind, Lines, Picture, Sequence, FIELD, FRAME, SLICE};
+use header::{Entry, Front, Headers, Kind, Lines, Picture, Sequence};
+use header::{FIELD, FRAME, SEQUENCE, SLICE};
 use motion::Far;
 use moves::{Light, Lights, Reference};
 use picture::{make, shape_of, Own, Part, Plan};
@@ -58,9 +61,13 @@ type Kept = Arc<Frame<u8, Notes>>;
 pub(crate) fn is_vc1(codec: &VideoCodec) -> bool {
     named(codec, &["vc1", "wvc1", "vc-1", "wmv3"])
 }
-/// Or one of its profiles that came before the standard: a file has them, and says how large pictures are.
+/// Or one of the simpler profiles: a file has them, and says how large pictures are.
 fn is_wmv3(codec: &VideoCodec) -> bool {
     named(codec, &["wmv3"])
+}
+/// Whether the four bytes a file has of such a stream are those of the standard.
+pub(crate) fn is_standard(config: &[u8]) -> bool {
+    Headers::of_file([0; 2], config).is_ok()
 }
 fn named(codec: &VideoCodec, names: &[&str]) -> bool {
     let VideoCodec::Unknown(name) = codec else {
@@ -79,6 +86,13 @@ pub(crate) fn has_fields(data: &[u8]) -> Option<bool> {
         }
     }
     headers.sequence.map(|sequence| sequence.fields)
+}
+
+/// How large pictures are, and what a stream says of their colours, by the first of its headers.
+pub(crate) fn shape(unit: &[u8]) -> Option<([usize; 2], ColorSignal)> {
+    let mut headers = Headers::default();
+    headers.read(&rbsp_from_ebsp(unit)).ok()?;
+    Some((headers.sequence?.size, headers.signal()))
 }
 
 /// The units of a packet, each from the last byte of its start code on. `plain`: what comes before the first
@@ -129,7 +143,11 @@ impl Coming {
             false => {
                 let mut headers = Headers::default();
                 for unit in units(config, false) {
-                    let _ = headers.read(&rbsp_from_ebsp(unit));
+                    // (A stream may bring others later, but one that begins like this has none of use.)
+                    let sound = headers.read(&rbsp_from_ebsp(unit)).is_ok();
+                    if !sound && unit[0] == SEQUENCE {
+                        return Err(unsupported("of a kind the standard has not"));
+                    }
                 }
                 headers
             }
@@ -186,6 +204,10 @@ impl Coming {
                 return None;
             }
             let picture = self.headers.rest(&mut bits, pending.front, true).ok()?;
+            if picture.size != pending.parts[0].picture.size {
+                // (A header between the two says something else.)
+                return None;
+            }
             let at = bits.place();
             pending.parts.push(Part::new(picture, data, at));
             return Some(());
@@ -203,7 +225,8 @@ impl Coming {
             1 => 0,
             _ => pending.parts[0].picture.blocks[1],
         };
-        let part = pending.parts.last_mut()?;
+        // (The last picture once more has none.)
+        let part = (pending.parts.last_mut()).filter(|part| part.picture.kind != Kind::Same)?;
         part.add(row.checked_sub(before)?, &data, at);
         Some(())
     }
@@ -308,9 +331,10 @@ impl Vc1Decoder {
         self.like = Some(shape);
         let kind = front.kinds[0];
         let between = matches!(kind, Kind::Between | Kind::Alone);
+        // (One that others are not made from is not the first one either.)
         let needs = match kind {
-            Kind::Own | Kind::Alone => [false; 2],
-            Kind::After | Kind::Same => [false, true],
+            Kind::Own => [false; 2],
+            Kind::Alone | Kind::After | Kind::Same => [false, true],
             Kind::Between => [true; 2],
         };
         let there = [0, 1].map(|i| self.kept[i].is_some());

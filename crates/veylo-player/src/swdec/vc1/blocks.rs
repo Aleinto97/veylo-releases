@@ -4,7 +4,7 @@
 use super::super::codes::{Bits, Codes, Damaged, Done};
 use super::super::lanes::I16x8;
 use super::header::{Lines, Parts, Picture};
-use super::looks::{Runs, Shape, Tables, ALL, LONGEST, OTHERWISE};
+use super::looks::{Runs, Shape, Tables, ALL, OTHERWISE, SHORT};
 use super::tables::{SCANS_4X4, SCANS_4X8, SCANS_8X4, SCANS_8X8, SCANS_OF_OWN};
 use super::transform::{Block, Reach};
 
@@ -197,8 +197,8 @@ impl Way {
         let mut own = *bits;
         let mut reach = 0;
         loop {
-            own.fill_to(LONGEST);
-            let run = runs.short[own.peek(10) as usize & 1023];
+            own.fill_to(SHORT);
+            let run = runs.short[own.peek(SHORT) as usize & ((1 << SHORT) - 1)];
             let (zeros, v) = if run.bits > 0 {
                 own.skip(run.bits.into());
                 (usize::from(run.zeros), i16::from(run.v))
@@ -211,7 +211,7 @@ impl Way {
             at += zeros & 63;
             let place = *scan.get(at).ok_or(Damaged)?;
             reach |= place;
-            block[usize::from(place) + first & 63] = with(v);
+            block[(usize::from(place) + first) & 63] = with(v);
             at += 1;
             if zeros > 63 {
                 *bits = own;
@@ -462,7 +462,9 @@ fn part(v: i16) -> i32 {
 }
 #[inline(always)]
 fn scaled(v: i16, from: i16, to: i16) -> i16 {
-    ((i32::from(v) * i32::from(from) * part(to) + 0x2_0000) >> 18) as i16
+    // (What does not fit is lost at the top, which no stream means.)
+    let v = (i32::from(v) * i32::from(from)).wrapping_mul(part(to));
+    (v.wrapping_add(0x2_0000) >> 18) as i16
 }
 impl Scale {
     /// A first coefficient of a block with this scale, as it would be with another one (8.1.3.9).

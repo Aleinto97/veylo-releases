@@ -40,6 +40,7 @@ use super::{
     h273_matrix, h273_transfer, hvcc_nal_length_size, is_eof, make_aac_config, reduce_ratio,
     Access, FAR_START_SECS,
 };
+use crate::swdec::vc1;
 use crate::{
     AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, Line, LineIndex,
     LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken,
@@ -1042,7 +1043,8 @@ fn parse_cues(b: &[u8], segment_start: u64) -> Vec<CueEntry> {
 /// one of the old ones, as [`VideoCodec::Unknown`] names them ("vp8", "mpeg2",
 /// "mpeg4", "vc1"). A film that was an AVI has Windows' name for it, in the
 /// BITMAPINFOHEADER of its `private` data: "wmv" and "msmpeg4" are decoded by
-/// nothing here.
+/// nothing here, "wmv3" (Windows Media Video 9 as the standard of VC-1 has it)
+/// is.
 pub fn codec_name(id: &str, private: &[u8]) -> Option<&'static str> {
     Some(match id {
         "V_MPEG4/ISO/AVC" => "avc",
@@ -1056,8 +1058,9 @@ pub fn codec_name(id: &str, private: &[u8]) -> Option<&'static str> {
         "V_MPEG4/MS/V3" => "msmpeg4",
         VFW => match &private.get(16..20)?.to_ascii_uppercase()[..] {
             b"WVC1" | b"WMVA" => "vc1",
-            b"WMV3" => "wmv3",
-            b"WMV1" | b"WMV2" => "wmv",
+            // (What was made before there was a standard is another format.)
+            b"WMV3" if private.get(VFW_HEADER..).is_some_and(vc1::is_standard) => "wmv3",
+            b"WMV1" | b"WMV2" | b"WMV3" => "wmv",
             // (Nearly every encoder had a name of its own for it.)
             b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"3IV2" | b"3IVX" | b"RMP4"
             | b"MP4S" | b"M4S2" | b"BLZ0" | b"DXGM" | b"FFDS" | b"FVFW" | b"SMP4" | b"SEDG"
@@ -4102,12 +4105,18 @@ pub(crate) mod tests {
             (b"3iv2", "mpeg4"),
             (b"WVC1", "vc1"),
             (b"WMV3", "wmv"),
+            (b"WMV2", "wmv"),
             (b"DIV3", "msmpeg4"),
         ] {
             let (codec, own) = video_codec(VFW, &private(fourcc));
             assert_eq!(codec, VideoCodec::Unknown(name.into()));
             assert_eq!(own, [0, 0, 1, 0x20, 7], "{name}: the header is not its own");
         }
+        // (The four bytes Windows Media Video 9 has say whether the standard has it.)
+        let mut standard = private(b"WMV3");
+        standard.truncate(40);
+        standard.extend([0x4F, 0x79, 0x38, 0x01]);
+        assert_eq!(codec_name(VFW, &standard), Some("wmv3"));
         assert_eq!(codec_name(VFW, &private(b"MJPG")), None);
         assert_eq!(codec_name(VFW, &[0; 10]), None);
         assert_eq!(

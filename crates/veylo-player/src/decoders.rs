@@ -118,11 +118,9 @@ pub struct DecodeCaps {
     pub hevc: CodecDecode,
     pub vp9: CodecDecode,
     pub av1: CodecDecode,
-    /// MPEG-2 (discs of the first years), MPEG-4 and VP8. No hardware path
-    /// here takes them; ours do, on every processor.
+    /// MPEG-2 and VC-1 (discs of the first years), MPEG-4 and VP8. No
+    /// hardware path here takes them; ours do, on every processor.
     pub older: CodecDecode,
-    /// VC-1, which only a library of the system decodes.
-    pub vc1: CodecDecode,
 }
 
 impl DecodeCaps {
@@ -133,7 +131,6 @@ impl DecodeCaps {
         vp9: CodecDecode::HARDWARE,
         av1: CodecDecode::HARDWARE,
         older: CodecDecode::HARDWARE,
-        vc1: CodecDecode::HARDWARE,
     };
 
     /// The same machine with its hardware decoders switched off.
@@ -149,18 +146,16 @@ impl DecodeCaps {
             vp9: sw(self.vp9),
             av1: sw(self.av1),
             older: sw(self.older),
-            vc1: sw(self.vc1),
         }
     }
 
-    fn by_name(&self) -> [(&'static str, CodecDecode); 6] {
+    fn by_name(&self) -> [(&'static str, CodecDecode); 5] {
         [
             ("H.264", self.h264),
             ("HEVC", self.hevc),
             ("VP9", self.vp9),
             ("AV1", self.av1),
-            ("MPEG-2", self.older),
-            ("VC-1", self.vc1),
+            ("older ones", self.older),
         ]
     }
 }
@@ -244,7 +239,6 @@ pub fn probe() -> DecodeCaps {
     }
     // These have no 10-bit pictures.
     caps.older.software = Some(limit);
-    caps.vc1.software = crate::swdec::decodes_all(&["vc1"]).then_some(limit);
     caps
 }
 
@@ -419,7 +413,6 @@ a line of something else";
         assert_eq!(old.av1.path(true, HD.0, HD.1), DecodePath::Software);
         // The player has no path to its MPEG-2 decoder, and one of its own.
         assert_eq!(caps.older.path(false, HD.0, HD.1), DecodePath::Software);
-        assert_eq!(caps.vc1.path(false, HD.0, HD.1), DecodePath::Unsupported);
         // An emulator plays with the software ones alone.
         let caps = from_android(&list, true).unwrap();
         assert_eq!(caps.hevc.path(false, HD.0, HD.1), DecodePath::Software);
@@ -445,7 +438,7 @@ a line of something else";
         assert_eq!(
             caps.to_string(),
             "H.264 hardware 4096x2304, 10-bit software; HEVC hardware; VP9 none; AV1 none; \
-             MPEG-2 none; VC-1 none"
+             older ones none"
         );
     }
 
@@ -456,7 +449,7 @@ a line of something else";
         println!("{caps}");
         for (name, codec) in caps.by_name() {
             let hw = codec.hardware.or(codec.hardware_10bit);
-            assert!(!matches!(name, "VC-1" | "MPEG-2") || hw.is_none(), "{caps}");
+            assert!(name != "older ones" || hw.is_none(), "{caps}");
         }
     }
 }
