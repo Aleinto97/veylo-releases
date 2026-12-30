@@ -556,6 +556,8 @@ impl Av1ColorConfig {
                 ColorRange::Limited
             }),
             chroma_location: Some(crate::ChromaLocation::from_av1(self.chroma_sample_position)),
+            // (Only 4:4:4 may say so.)
+            rgb: described && self.matrix_coefficients == 0 && self.num_planes() == 3,
             ..Default::default()
         }
     }

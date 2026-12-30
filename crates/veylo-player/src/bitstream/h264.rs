@@ -669,6 +669,8 @@ impl Sps {
             chroma_location: (self.vui.as_ref())
                 .and_then(|v| v.chroma_sample_loc_type)
                 .map(crate::ChromaLocation::from_h273),
+            rgb: self.chroma_format_idc == 3
+                && (self.vui.as_ref()).is_some_and(|v| v.matrix_coefficients == 0),
             ..Default::default()
         }
     }
@@ -868,6 +870,30 @@ impl Pps {
             second_chroma_qp_index_offset,
         })
     }
+}
+
+/// Whether a stream may use what no graphics chip has, though its driver may say nothing of it and show
+/// garbage: macroblocks dealt out to slice groups, or what only the Extended profile has.
+pub fn beyond_chips(sps: &Sps, pps: &Pps) -> bool {
+    // (Some of that profile say that they are of the Main one too.)
+    pps.num_slice_groups_minus1 > 0 || sps.profile_idc == 88 && !sps.constraint_set_flag(1)
+}
+/// The same by the units a container has of a stream: of any of its picture parameter sets.
+pub fn units_beyond_chips(units: &[Vec<u8>]) -> bool {
+    let of = |kind: u8| {
+        let parsed = units.iter().filter_map(|unit| ParsedNal::new(unit).ok());
+        parsed.filter(move |unit| unit.header.nal_unit_type == kind)
+    };
+    let sequences = of(NAL_SPS).filter_map(|unit| Sps::parse(&unit.rbsp).ok());
+    let sequences: Vec<Sps> = sequences.collect();
+    let mut both = of(NAL_PPS).flat_map(|unit| {
+        let pictures = sequences.iter().filter_map(move |sps| {
+            let pps = Pps::parse(&unit.rbsp, sps).ok()?;
+            Some((sps, pps))
+        });
+        pictures.collect::<Vec<_>>()
+    });
+    both.any(|(sps, pps)| beyond_chips(sps, &pps))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1534,6 +1560,34 @@ pub(crate) mod tests {
         let sps = Sps::parse(&baseline_sps(0)).unwrap();
         assert_eq!(sps.color_signal(), ColorSignal::default());
         assert_eq!(sps.guess_color_space(), ColorSpace::Bt601);
+    }
+
+    #[test]
+    fn what_no_chip_has_is_known_before_one_is_asked() {
+        let unit = |head: u8, rbsp: &[u8]| {
+            let mut unit = vec![head];
+            super::super::ebsp_from_rbsp(rbsp, &mut unit);
+            unit
+        };
+        let pps = |groups: u32| {
+            let mut w = BitWriter::new();
+            w.ue(0).ue(0).f(false).f(false).ue(groups);
+            if groups > 0 {
+                w.ue(1);
+            }
+            w.ue(0).ue(0).f(false).u(2, 0).se(0).se(0).se(0);
+            unit(0x68, &w.f(true).f(false).f(false).trailing())
+        };
+        let mut sps = baseline_sps(0);
+        let with = |sps: &[u8], pps: Vec<u8>| units_beyond_chips(&[unit(0x67, sps), pps]);
+        assert!(!with(&sps, pps(0)));
+        assert!(with(&sps, pps(1)), "slice groups");
+        // The Extended profile, and one of its streams that is of the Main one too.
+        (sps[0], sps[1]) = (88, 0x20);
+        assert!(with(&sps, pps(0)));
+        sps[1] |= 0x40;
+        assert!(!with(&sps, pps(0)));
+        assert!(!units_beyond_chips(&[]));
     }
 
     #[test]

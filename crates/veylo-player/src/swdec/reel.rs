@@ -8,7 +8,7 @@ use super::bands::{Frame, Sample};
 use super::below_seek_floor;
 use super::grain::Grain;
 use super::noise::{Noise, Work};
-use super::pack::{interleave_row_8, make_frame, Packed};
+use super::pack::{interleave_row_8, make_frame, FromRgb, Packed};
 use crate::bitstream::PictureColor;
 use crate::{PixelFormat, VideoFrame};
 
@@ -105,6 +105,37 @@ impl Packing {
     }
     /// Some lines of what is shown of it, from an even one on, and the chroma that belongs to them.
     fn lines<'a, S: Sample>(
+        &mut self,
+        kind: (usize, [u32; 2]),
+        these: std::ops::Range<usize>,
+        line: impl Fn(usize, usize) -> &'a [S],
+        looks: &Looks,
+    ) {
+        if !looks.color.rgb || kind != (3, [0; 2]) || looks.depth[0] != looks.depth[1] {
+            return self.put(kind, these, line, looks);
+        }
+        // Green, blue and red: some lines at a time, which are still at hand when they are packed.
+        let way = FromRgb::new(&looks.color, looks.depth[0]);
+        let (top, mut made) = (looks.crop[1], <[Vec<S>; 3]>::default());
+        for start in these.clone().step_by(32) {
+            let some = start..(start + 32).min(these.end);
+            made.iter_mut().for_each(Vec::clear);
+            for y in some.clone() {
+                let [green, blue, red] = [0, 1, 2].map(|c| line(c, top + y));
+                for ((g, b), r) in green.iter().zip(blue).zip(red) {
+                    let turned = way.turn(g.get(), b.get(), r.get());
+                    for (made, v) in made.iter_mut().zip(turned) {
+                        made.push(S::of(v));
+                    }
+                }
+            }
+            let wide = made[0].len() / some.len().max(1);
+            let line = |c: usize, y: usize| &made[c][(y - top - start) * wide..][..wide];
+            self.put(kind, some, line, looks);
+        }
+    }
+    /// The same of luma and chroma as they are.
+    fn put<'a, S: Sample>(
         &mut self,
         (planes, halved): (usize, [u32; 2]),
         these: std::ops::Range<usize>,
@@ -420,6 +451,99 @@ mod tests {
         check::<u8>(&mut rng, 8);
         for depth in [10, 12] {
             check::<u16>(&mut rng, depth);
+        }
+    }
+
+    /// Green, blue and red come to the luma and chroma that a screen turns back into them.
+    #[test]
+    fn a_screen_that_was_recorded_has_its_own_colours() {
+        use crate::{ColorRange, ColorSpace};
+        fn check<S: Sample>(depth: u32, color: PictureColor) {
+            let shape = Shape {
+                wide: 70,
+                high: 66,
+                planes: 3,
+                halved: [0, 0],
+                band: 3,
+                room: 0,
+            };
+            // Tones of one colour in each square of 10, so that chroma can be told at its middle.
+            let tone = |c: usize, x: usize, y: usize| {
+                let most = match color.color_range {
+                    ColorRange::Full => 255,
+                    ColorRange::Limited => 235,
+                };
+                let least = 255 - most;
+                let v = (x / 10 * 97 + y / 10 * 41 + c * 83) % 256;
+                (v.clamp(least, most) as i32) << (depth - 8)
+            };
+            let shelf: Arc<Shelf<S>> = Arc::default();
+            let frame = Frame::<S, ()>::new(shape, 1, 0, &shelf);
+            for i in 0..shape.bands() {
+                let mut band = shelf.take(shape);
+                for (c, plane) in band.iter_mut().enumerate() {
+                    for (at, v) in plane.iter_mut().enumerate() {
+                        *v = S::of(tone(c, at % 70, i * 8 + at / 70));
+                    }
+                }
+                frame.give(i, band);
+            }
+            let looks = Looks {
+                color,
+                crop: [10, 10, 60, 56],
+                depth: [depth; 2],
+                grain: None,
+                noise: None,
+                levels: None,
+            };
+            let packed = frame.pack(&looks);
+            let at = |plane: &[u8], i: usize| match S::SMALL {
+                true => f64::from(plane[i]),
+                false => {
+                    let two = [plane[2 * i], plane[2 * i + 1]];
+                    f64::from(u16::from_le_bytes(two) >> (16 - depth))
+                }
+            };
+            let (red, blue) = match color.color_space {
+                ColorSpace::Bt601 => (0.299, 0.114),
+                _ => (0.2126, 0.0722),
+            };
+            let unit = f64::from(1 << (depth - 8));
+            // From 0 to 1, and from -1/2 to 1/2.
+            let [luma, chroma] = match color.color_range {
+                ColorRange::Full => [
+                    (0.0, 256.0 * unit - 1.0),
+                    (128.0 * unit, 256.0 * unit - 1.0),
+                ],
+                ColorRange::Limited => [(16.0 * unit, 219.0 * unit), (128.0 * unit, 224.0 * unit)],
+            };
+            for (x, y) in (0..6).flat_map(|x| (0..5).map(move |y| (x * 10 + 4, y * 10 + 4))) {
+                let y_ = (at(&packed.y_plane, y * 60 + x) - luma.0) / luma.1;
+                let pair = y / 2 * 60 + x;
+                let u = (at(&packed.uv_plane, pair) - chroma.0) / chroma.1;
+                let v = (at(&packed.uv_plane, pair + 1) - chroma.0) / chroma.1;
+                let r = y_ + 2.0 * (1.0 - red) * v;
+                let b = y_ + 2.0 * (1.0 - blue) * u;
+                let g = (y_ - red * r - blue * b) / (1.0 - red - blue);
+                for (c, got) in [g, b, r].into_iter().enumerate() {
+                    let want = (f64::from(tone(c, x + 10, y + 10)) - luma.0) / luma.1;
+                    let off = (got - want).abs() * luma.1;
+                    assert!(off < 2.0, "{depth} {x} {y} {c}: {got} for {want}");
+                }
+            }
+        }
+        for (color_space, color_range) in [
+            (ColorSpace::Bt709, ColorRange::Full),
+            (ColorSpace::Bt601, ColorRange::Limited),
+        ] {
+            let color = PictureColor {
+                color_space,
+                color_range,
+                rgb: true,
+                ..PictureColor::default()
+            };
+            check::<u8>(8, color);
+            check::<u16>(10, color);
         }
     }
 }

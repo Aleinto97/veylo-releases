@@ -235,6 +235,10 @@ pub fn check_dolby_vision(track: &VideoTrackInfo) -> Result<()> {
     Ok(())
 }
 
+fn beyond_chips() -> PlayerError {
+    PlayerError::UnsupportedCodec("H.264 of a kind no graphics chip has".into())
+}
+
 #[cfg(target_os = "linux")]
 /// What the VA-API driver on this machine offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,9 +283,16 @@ pub fn probe_vaapi_dmabuf_with(
 /// [`crate::ColorSpace::DolbyVisionIpt`] / PQ / full range, for the
 /// renderer's IPT-PQ-c2 → BT.2020 path; profiles 7 and 8 decode their
 /// HDR10 / SDR / HLG base layer normally. Profile 5 on any other codec is
-/// refused with [`PlayerError::UnsupportedCodec`] before any backend work.
+/// refused with [`PlayerError::UnsupportedCodec`] before any backend work, and
+/// so is H.264 of a kind no chip has.
 pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecoder>> {
     check_dolby_vision(track)?;
+    if track.codec == VideoCodec::H264 {
+        let units = crate::bitstream::TrackUnits::of(track).unwrap_or_default();
+        if crate::bitstream::h264::units_beyond_chips(&units.nals) {
+            return Err(beyond_chips());
+        }
+    }
     #[cfg(feature = "webos")]
     if let Some(dec) = starfish::create_video_decoder(track).map_or_else(
         // Off a television (the interface run on a computer) VA-API goes on.

@@ -1496,6 +1496,7 @@ fn dolby_vision_profile_5_opens_on_hevc_only() {
 #[test]
 fn dolby_vision_ipt_colour_overrides_the_vui() {
     let vui = crate::bitstream::PictureColor {
+        rgb: false,
         color_space: ColorSpace::Bt2020,
         transfer: TransferFunction::Sdr,
         color_range: crate::ColorRange::Limited,

@@ -1,7 +1,7 @@
 //! Pictures as the renderer takes them: a plane of luma, and one of chroma in pairs.
 
 use crate::bitstream::PictureColor;
-use crate::{PixelFormat, VideoFrame};
+use crate::{ColorRange, ColorSpace, PixelFormat, VideoFrame};
 
 /// A picture packed into one of [`VideoFrame`]'s layouts. Planes that are
 /// dropped without becoming a [`VideoFrame`] go back to [`crate::pool`].
@@ -57,6 +57,52 @@ pub(super) fn make_frame(
         uv_stride: packed.uv_stride,
         chroma_location: color.chroma_location,
         dovi: None,
+    }
+}
+
+/// Luma and chroma of what a stream has as green, blue and red: by the matrix the screen turns them back with.
+/// (In 14 bits after the point, which leaves room for samples of 16.)
+pub(crate) struct FromRgb {
+    /// How much of luma is red, and how much blue.
+    red: i32,
+    blue: i32,
+    /// What the difference of blue and of red to luma is multiplied by.
+    far: [i32; 2],
+    middle: i32,
+    top: i32,
+}
+impl FromRgb {
+    pub fn new(color: &PictureColor, depth: u32) -> Self {
+        let (red, blue) = match color.color_space {
+            ColorSpace::Bt601 => (0.299, 0.114),
+            ColorSpace::Bt2020 => (0.2627, 0.0593),
+            _ => (0.2126, 0.0722),
+        };
+        // (Of the smaller range, chroma has 224 steps where luma has 219.)
+        let more = match color.color_range {
+            ColorRange::Limited => 224.0 / 219.0,
+            ColorRange::Full => 1.0,
+        };
+        let whole = |v: f64| (v * 16384.0).round() as i32;
+        Self {
+            red: whole(red),
+            blue: whole(blue),
+            far: [blue, red].map(|own| whole(more / (2.0 * (1.0 - own)))),
+            middle: 1 << (depth - 1),
+            top: (1 << depth) - 1,
+        }
+    }
+    #[inline(always)]
+    pub fn turn(&self, green: i32, blue: i32, red: i32) -> [i32; 3] {
+        const HALF: i32 = 1 << 13;
+        let own = 16384 - self.red - self.blue;
+        let luma = (self.red * red + own * green + self.blue * blue + HALF) >> 14;
+        let far = |v: i32, by: i32| {
+            (((v - luma) * by + HALF) >> 14)
+                .saturating_add(self.middle)
+                .clamp(0, self.top)
+        };
+        [luma, far(blue, self.far[0]), far(red, self.far[1])]
     }
 }
 
