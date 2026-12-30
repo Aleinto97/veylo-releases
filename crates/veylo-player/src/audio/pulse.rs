@@ -17,7 +17,7 @@
 //! so that the sink can rest, headphones included.
 //!
 //! No build-time C library: the five functions are resolved with
-//! `libloading`, so a system without libpulse simply falls back to cpal.
+//! our own `Library`, so a system without libpulse simply falls back to cpal.
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use veylo_base::{library::Library, log};
 
 use crate::{PlayerError, Result};
 
@@ -181,7 +182,7 @@ type FlushFn = unsafe extern "C" fn(*mut PaSimple, *mut c_int) -> c_int;
 type FreeFn = unsafe extern "C" fn(*mut PaSimple);
 type StrErrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
 
-/// The resolved entry points; the library stays loaded while this lives.
+/// The resolved entry points.
 struct Api {
     new: NewFn,
     write: WriteFn,
@@ -189,33 +190,22 @@ struct Api {
     flush: FlushFn,
     free: FreeFn,
     strerror: Option<StrErrorFn>,
-    _lib: Option<libloading::Library>,
 }
 
 impl Api {
-    fn load() -> Result<Self> {
-        let err = |e: libloading::Error| PlayerError::Audio(format!("libpulse-simple: {e}"));
+    fn load() -> std::result::Result<Self, String> {
         // SAFETY: loading a system library whose initialisers are benign;
         // every symbol is cast to its exact `<pulse/simple.h>` signature.
         unsafe {
-            let lib = libloading::Library::new("libpulse-simple.so.0").map_err(err)?;
-            let new = *lib.get::<NewFn>(b"pa_simple_new\0").map_err(err)?;
-            let write = *lib.get::<WriteFn>(b"pa_simple_write\0").map_err(err)?;
-            let get_latency = *lib
-                .get::<LatencyFn>(b"pa_simple_get_latency\0")
-                .map_err(err)?;
-            let flush = *lib.get::<FlushFn>(b"pa_simple_flush\0").map_err(err)?;
-            let free = *lib.get::<FreeFn>(b"pa_simple_free\0").map_err(err)?;
-            // From libpulse.so.0, a dependency: dlsym on this handle finds it.
-            let strerror = lib.get::<StrErrorFn>(b"pa_strerror\0").ok().map(|s| *s);
+            let lib = Library::open("libpulse-simple.so.0")?;
             Ok(Self {
-                new,
-                write,
-                get_latency,
-                flush,
-                free,
-                strerror,
-                _lib: Some(lib),
+                new: lib.get::<NewFn>("pa_simple_new")?,
+                write: lib.get::<WriteFn>("pa_simple_write")?,
+                get_latency: lib.get::<LatencyFn>("pa_simple_get_latency")?,
+                flush: lib.get::<FlushFn>("pa_simple_flush")?,
+                free: lib.get::<FreeFn>("pa_simple_free")?,
+                // From libpulse.so.0, a dependency: it is found through this one.
+                strerror: lib.get::<StrErrorFn>("pa_strerror").ok(),
             })
         }
     }
@@ -548,7 +538,7 @@ impl PulseStream {
     {
         let rate = rate.clamp(8_000, 192_000);
         let channels = channels.clamp(1, PA_CHANNELS_MAX as u8);
-        let api = Arc::new(Api::load()?);
+        let api = Arc::new(Api::load().map_err(PlayerError::Audio)?);
         let params = ConnParams {
             spec: sample_spec(rate, channels),
             attr: buffer_attr(rate, channels),
@@ -1208,7 +1198,6 @@ mod tests {
                 flush,
                 free,
                 strerror: None,
-                _lib: None,
             })
         }
     }

@@ -1387,11 +1387,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn media(v: serde_json::Value) -> Media {
+    fn media(v: veylo_base::json::Value) -> Media {
         Media::from_json(&v, "test").unwrap()
     }
     fn film(kind: &str, id: &str) -> Film {
-        Arc::new(media(serde_json::json!({"id": id, "type": kind})))
+        Arc::new(media(veylo_base::json!({"id": id, "type": kind})))
     }
     #[test]
     fn search_tally_wording() {
@@ -1418,7 +1418,7 @@ mod tests {
     }
     fn named(kind: &str, id: &str, name: &str) -> Film {
         Arc::new(media(
-            serde_json::json!({"id": id, "type": kind, "name": name}),
+            veylo_base::json!({"id": id, "type": kind, "name": name}),
         ))
     }
     #[test]
@@ -1464,7 +1464,7 @@ mod tests {
     fn mood_pictures_carry_their_genre_and_differ() {
         let film = |id: &str, genres: &[&str], background: &str| -> Film {
             Arc::new(media(
-                serde_json::json!({"id": id, "type": "movie", "genres": genres, "background": background}),
+                veylo_base::json!({"id": id, "type": "movie", "genres": genres, "background": background}),
             ))
         };
         let shelf = [
@@ -1488,15 +1488,15 @@ mod tests {
     }
     #[test]
     fn search_score_only_when_listed() {
-        assert_eq!(score_of(&media(serde_json::json!({"id": "a"}))), None);
+        assert_eq!(score_of(&media(veylo_base::json!({"id": "a"}))), None);
         assert_eq!(
             score_of(&media(
-                serde_json::json!({"id": "a", "imdbRating": " 8.1 "})
+                veylo_base::json!({"id": "a", "imdbRating": " 8.1 "})
             )),
             Some("8.1")
         );
         assert_eq!(
-            score_of(&media(serde_json::json!({"id": "a", "imdbRating": ""}))),
+            score_of(&media(veylo_base::json!({"id": "a", "imdbRating": ""}))),
             None
         );
     }

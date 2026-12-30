@@ -8,6 +8,7 @@
 //! wrongly tried is noticed.
 
 use std::fmt;
+use veylo_base::log;
 
 /// The largest picture a decoder takes, either way round (0: no limit known).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

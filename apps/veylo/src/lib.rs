@@ -116,7 +116,7 @@ fn open_external(url: &str) -> bool {
     #[cfg(feature = "webos")]
     return false;
     #[cfg(not(any(target_os = "android", feature = "webos")))]
-    open::that_detached(url).is_ok()
+    system::open(url).is_ok()
 }
 /// What a `stremio://` or `veylo://` link opened Veylo for, once: from the command line on Windows
 /// and Linux (the installers register `veylo-dx.exe "%1"` and `veylo %u`; while Veylo runs,
@@ -150,6 +150,8 @@ mod light;
 mod probe;
 mod reward;
 mod roll;
+mod secrets;
+mod system;
 mod touch;
 /// LG televisions: the window, the remote and the event loop.
 #[cfg(feature = "webos")]
@@ -515,11 +517,11 @@ pub(crate) fn run_headless(
 
 #[cfg(test)]
 pub(crate) fn init_test_backend() -> std::path::PathBuf {
-    static INIT: std::sync::OnceLock<(Option<tempfile::TempDir>, std::path::PathBuf)> =
+    static INIT: std::sync::OnceLock<(Option<veylo_base::temp::Folder>, std::path::PathBuf)> =
         std::sync::OnceLock::new();
     INIT.get_or_init(|| {
         let temp = if std::env::var_os("VEYLO_DX_DATA").is_none() {
-            let dir = tempfile::tempdir().expect("tempdir for isolated test store");
+            let dir = veylo_base::temp::folder().expect("tempdir for isolated test store");
             std::env::set_var("VEYLO_DX_DATA", dir.path());
             Some(dir)
         } else {

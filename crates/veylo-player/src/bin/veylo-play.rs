@@ -26,9 +26,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
-use anyhow::{bail, Context};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
+use veylo_base::channel::{self, Receiver, RecvTimeoutError, Sender, TrySendError};
+use veylo_base::error::{bail, Context};
 
 use veylo_player::audio::AudioDecoder;
 use veylo_player::diag::{decoder_label, PlaybackDiagnostics, Ring};
@@ -143,7 +144,7 @@ impl Default for BenchOptions {
     }
 }
 
-fn set_input(input: &mut Option<String>, value: &str) -> anyhow::Result<()> {
+fn set_input(input: &mut Option<String>, value: &str) -> veylo_base::error::Result<()> {
     if input.is_some() {
         // Neither value is echoed: either may be a URL with a token.
         bail!("more than one file or URL given\n\n{USAGE}");
@@ -154,7 +155,7 @@ fn set_input(input: &mut Option<String>, value: &str) -> anyhow::Result<()> {
 
 /// Parses `Name: Value`. The value is never echoed in errors: it may be a
 /// credential.
-fn parse_header(raw: &str) -> anyhow::Result<(String, String)> {
+fn parse_header(raw: &str) -> veylo_base::error::Result<(String, String)> {
     let Some((name, value)) = raw.split_once(':') else {
         bail!("invalid --header: expected \"Name: Value\"");
     };
@@ -169,7 +170,7 @@ fn parse_header(raw: &str) -> anyhow::Result<(String, String)> {
     Ok((name.to_string(), value.to_string()))
 }
 
-fn parse_args(args: &[String]) -> anyhow::Result<Mode> {
+fn parse_args(args: &[String]) -> veylo_base::error::Result<Mode> {
     let mut standalone: Option<(&str, Mode)> = None;
     // `--headless-decode` or `--headless-zerocopy`.
     let mut headless: Option<&str> = None;
@@ -326,7 +327,7 @@ fn source_host(input: &str) -> Option<String> {
     })
 }
 
-fn open_source(source: &SourceArgs) -> anyhow::Result<Box<dyn Demuxer>> {
+fn open_source(source: &SourceArgs) -> veylo_base::error::Result<Box<dyn Demuxer>> {
     let name = display_name(&source.input);
     if let Some(host) = source_host(&source.input) {
         log::info!("streaming {name} from {host}");
@@ -334,7 +335,9 @@ fn open_source(source: &SourceArgs) -> anyhow::Result<Box<dyn Demuxer>> {
     demux::open_source(&source.input, &source.headers).with_context(|| format!("opening {name}"))
 }
 
-fn load_external_subtitles(source: &SourceArgs) -> anyhow::Result<Option<SubtitleEngine>> {
+fn load_external_subtitles(
+    source: &SourceArgs,
+) -> veylo_base::error::Result<Option<SubtitleEngine>> {
     let Some(path) = &source.subtitle else {
         return Ok(None);
     };
@@ -343,8 +346,10 @@ fn load_external_subtitles(source: &SourceArgs) -> anyhow::Result<Option<Subtitl
     Ok(Some(engine))
 }
 
-fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+fn main() -> veylo_base::error::Result<()> {
+    let most = std::env::var("VEYLO_LOG").ok();
+    let most = most.and_then(|name| log::Level::named(&name));
+    log::print(most.unwrap_or(log::Level::Warn));
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args)? {
         Mode::Help => {
@@ -593,7 +598,7 @@ fn describe_dmabuf(label: &str, export: &DmaBufExport) -> Vec<String> {
     lines
 }
 
-fn probe_vaapi() -> anyhow::Result<()> {
+fn probe_vaapi() -> veylo_base::error::Result<()> {
     let info = hwdec::probe_vaapi().context("VA-API probe failed")?;
     println!("VA-API device : {}", info.device_path);
     println!("Driver vendor : {}", info.vendor);
@@ -681,10 +686,10 @@ fn pattern_status(pattern: Pattern, idx: u32, speed: f64, paused: bool) -> Strin
     line
 }
 
-fn test_pattern(pattern: Pattern) -> anyhow::Result<()> {
-    let (frame_tx, frame_rx) = crossbeam_channel::bounded::<VideoFrame>(FRAME_CHANNEL_DEPTH);
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
-    let (status_tx, status_rx) = crossbeam_channel::unbounded::<String>();
+fn test_pattern(pattern: Pattern) -> veylo_base::error::Result<()> {
+    let (frame_tx, frame_rx) = channel::bounded::<VideoFrame>(FRAME_CHANNEL_DEPTH);
+    let (cmd_tx, cmd_rx) = channel::unbounded::<PlayerCommand>();
+    let (status_tx, status_rx) = channel::unbounded::<String>();
 
     let producer = thread::Builder::new()
         .name("veylo-test-pattern".into())
@@ -1050,7 +1055,10 @@ impl HeadlessReport {
 
 /// Decodes every packet of the selected video and audio tracks and of the
 /// first subtitle track, without output.
-fn decode_all(demuxer: &mut dyn Demuxer, info: &MediaInfo) -> anyhow::Result<HeadlessReport> {
+fn decode_all(
+    demuxer: &mut dyn Demuxer,
+    info: &MediaInfo,
+) -> veylo_base::error::Result<HeadlessReport> {
     let mut report = HeadlessReport::default();
     let mut video_dec = match &info.video {
         Some(track) => {
@@ -1131,7 +1139,7 @@ fn decode_all(demuxer: &mut dyn Demuxer, info: &MediaInfo) -> anyhow::Result<Hea
     Ok(report)
 }
 
-fn headless_decode(source: &SourceArgs) -> anyhow::Result<()> {
+fn headless_decode(source: &SourceArgs) -> veylo_base::error::Result<()> {
     let external = load_external_subtitles(source)?;
     let mut demuxer = open_source(source)?;
     let info = demuxer.info().clone();
@@ -1408,7 +1416,7 @@ fn zerocopy_all(
     demuxer: &mut dyn Demuxer,
     info: &MediaInfo,
     renderer: &mut EglDmaBufRenderer,
-) -> anyhow::Result<ZeroCopyReport> {
+) -> veylo_base::error::Result<ZeroCopyReport> {
     let Some(track) = &info.video else {
         bail!("no video track to decode");
     };
@@ -1426,7 +1434,7 @@ fn zerocopy_all(
     let mut draw = |frames: Vec<ZeroCopyFrame>,
                     report: &mut ZeroCopyReport,
                     renderer: &mut EglDmaBufRenderer|
-     -> anyhow::Result<()> {
+     -> veylo_base::error::Result<()> {
         for frame in frames {
             let started = Instant::now();
             let rgba = renderer
@@ -1472,7 +1480,7 @@ fn zerocopy_all(
     };
 
     let no_export = |name: &str| {
-        anyhow::anyhow!(
+        veylo_base::error!(
             "{name} cannot export DMA-BUF frames for this stream: zero-copy unavailable"
         )
     };
@@ -1507,7 +1515,7 @@ fn zerocopy_all(
     Ok(report)
 }
 
-fn headless_zerocopy(source: &SourceArgs) -> anyhow::Result<ZeroCopyReport> {
+fn headless_zerocopy(source: &SourceArgs) -> veylo_base::error::Result<ZeroCopyReport> {
     let external = load_external_subtitles(source)?;
     let mut demuxer = open_source(source)?;
     let info = demuxer.info().clone();
@@ -1570,7 +1578,7 @@ fn print_engine_info(name: &str, host: Option<&str>, state: &EngineState) {
     println!("Subtitle: {} track(s)", state.subtitle_tracks.len());
 }
 
-fn play(source: &SourceArgs) -> anyhow::Result<()> {
+fn play(source: &SourceArgs) -> veylo_base::error::Result<()> {
     let name = display_name(&source.input);
     // Check the --sub file up front: the engine would only report it in its state.
     if let Some(engine) = load_external_subtitles(source)? {
@@ -1587,9 +1595,9 @@ fn play(source: &SourceArgs) -> anyhow::Result<()> {
         &handle.state(),
     );
 
-    let (frame_tx, frame_rx) = crossbeam_channel::bounded::<VideoFrame>(FRAME_CHANNEL_DEPTH);
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<PlayerCommand>();
-    let (status_tx, status_rx) = crossbeam_channel::unbounded::<String>();
+    let (frame_tx, frame_rx) = channel::bounded::<VideoFrame>(FRAME_CHANNEL_DEPTH);
+    let (cmd_tx, cmd_rx) = channel::unbounded::<PlayerCommand>();
+    let (status_tx, status_rx) = channel::unbounded::<String>();
 
     let bridge = EngineBridge::new(handle, engine_frames, engine_states, frame_tx, cmd_rx)
         .with_status(status_tx);
@@ -1603,7 +1611,7 @@ fn play(source: &SourceArgs) -> anyhow::Result<()> {
         render::run_window_with_status(format!("Veylo — {name}"), frame_rx, status_rx, cmd_tx);
     let playback_result = worker
         .join()
-        .map_err(|_| anyhow::anyhow!("playback thread panicked"))?;
+        .map_err(|_| veylo_base::error!("playback thread panicked"))?;
     window_result.context("window")?;
     playback_result
 }
@@ -1763,11 +1771,14 @@ impl EngineBridge {
         self
     }
 
-    fn run(mut self) -> anyhow::Result<()> {
+    fn run(mut self) -> veylo_base::error::Result<()> {
         self.on_state(self.state.clone());
         let user_quit = loop {
-            crossbeam_channel::select! {
-                recv(self.cmd_rx) -> cmd => match cmd {
+            match channel::first(
+                &[&self.cmd_rx, &self.engine_states, &self.engine_frames],
+                None,
+            ) {
+                Some(0) => match self.cmd_rx.recv() {
                     Ok(cmd) => {
                         if !self.on_command(cmd) {
                             break true;
@@ -1776,7 +1787,12 @@ impl EngineBridge {
                     // The window is gone.
                     Err(_) => break true,
                 },
-                recv(self.engine_frames) -> frame => match frame {
+                Some(1) => match self.engine_states.recv() {
+                    Ok(state) => self.on_state(state),
+                    // The engine worker ended.
+                    Err(_) => break false,
+                },
+                _ => match self.engine_frames.recv() {
                     Ok(EngineFrame::Cpu(frame)) => match self.frame_tx.try_send(frame) {
                         Ok(()) => {}
                         Err(TrySendError::Full(frame)) => {
@@ -1787,11 +1803,6 @@ impl EngineBridge {
                     Ok(EngineFrame::ZeroCopy(frame)) => {
                         log::debug!("zero-copy frame at {:.3}s not shown", frame.pts_secs);
                     }
-                    // The engine worker ended.
-                    Err(_) => break false,
-                },
-                recv(self.engine_states) -> state => match state {
-                    Ok(state) => self.on_state(state),
                     Err(_) => break false,
                 },
             }
@@ -2133,7 +2144,7 @@ impl BenchSamples {
 /// `--bench`: plays `source` through the real [`PlayerEngine`] (audio on
 /// the default device, muted) into a headless sink that shows the newest
 /// picture at every 60 Hz refresh, then grades the run.
-fn bench(source: &SourceArgs, options: BenchOptions) -> anyhow::Result<()> {
+fn bench(source: &SourceArgs, options: BenchOptions) -> veylo_base::error::Result<()> {
     let name = display_name(&source.input);
     let config = EngineConfig {
         headers: source.headers.clone(),
@@ -2494,7 +2505,7 @@ mod tests {
 
     #[test]
     fn status_throttle_dedups_and_limits() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         let mut status = StatusThrottle::new(Some(tx));
         let t0 = Instant::now();
         assert!(status.due(t0));
@@ -2622,9 +2633,9 @@ mod tests {
     /// The HDR10 test pattern streams P010 PQ frames and answers every command.
     #[test]
     fn hdr10_test_pattern_loop_handles_commands() {
-        let (frame_tx, frame_rx) = crossbeam_channel::bounded(FRAME_CHANNEL_DEPTH);
-        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-        let (status_tx, status_rx) = crossbeam_channel::unbounded();
+        let (frame_tx, frame_rx) = channel::bounded(FRAME_CHANNEL_DEPTH);
+        let (cmd_tx, cmd_rx) = channel::unbounded();
+        let (status_tx, status_rx) = channel::unbounded();
         let worker = thread::spawn(move || {
             test_pattern_loop(Pattern::Hdr10, &frame_tx, &cmd_rx, Some(status_tx));
         });
@@ -2803,7 +2814,7 @@ mod tests {
         frame_rx: Receiver<VideoFrame>,
         cmd_tx: Sender<PlayerCommand>,
         status_rx: Receiver<String>,
-        worker: thread::JoinHandle<anyhow::Result<()>>,
+        worker: thread::JoinHandle<veylo_base::error::Result<()>>,
     }
 
     impl BridgeRig {
@@ -2837,9 +2848,9 @@ mod tests {
                 return None;
             }
         };
-        let (frame_tx, frame_rx) = crossbeam_channel::bounded(FRAME_CHANNEL_DEPTH);
-        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
-        let (status_tx, status_rx) = crossbeam_channel::unbounded();
+        let (frame_tx, frame_rx) = channel::bounded(FRAME_CHANNEL_DEPTH);
+        let (cmd_tx, cmd_rx) = channel::unbounded();
+        let (status_tx, status_rx) = channel::unbounded();
         let bridge =
             EngineBridge::new(handle, frames, states, frame_tx, cmd_rx).with_status(status_tx);
         let worker = thread::spawn(move || bridge.run());

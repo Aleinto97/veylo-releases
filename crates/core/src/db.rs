@@ -1,13 +1,14 @@
 //! What Veylo knows of titles, and what is yours of them: asked of the store ([`crate::store`]) and changed there.
 
-use anyhow::Result;
-use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
     sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+use veylo_base::error::Result;
+use veylo_base::json;
+use veylo_base::json::{Map, Value};
 
 use crate::fields::fields;
 use crate::store::{is_no_room, Change, Installed, Store, Tables, Text, Title, Video};
@@ -320,7 +321,7 @@ fn media(tables: &Tables, key: &str, title: &Title, meta: Value) -> Media {
 /// asked again.)
 fn object(rows: &impl Rows, text: Option<&Text>) -> Map<String, Value> {
     let read = text.and_then(|text| rows.read(text).ok());
-    let value = read.and_then(|text| serde_json::from_str(&text).ok());
+    let value = read.and_then(|text| json::from_str(&text).ok());
     match value {
         Some(Value::Object(object)) => object,
         _ => Map::new(),
@@ -371,7 +372,7 @@ impl Written {
         };
         let sagas = RELATIONSHIP_FIELDS.map(|field| {
             let (_, named) = fields.iter().rfind(|(name, _)| *name == field)?;
-            saga(&serde_json::from_str::<Value>(named).ok()?["id"])
+            saga(&json::from_str::<Value>(named).ok()?["id"])
         });
         Self {
             short: object(short),
@@ -549,7 +550,7 @@ fn upsert_meta_with(
     let stored = (read(details.short), read(details.rest));
     let object = |text: &Option<String>| -> Map<String, Value> {
         let text = text.as_deref().unwrap_or("{}");
-        serde_json::from_str(text).unwrap_or_default()
+        json::from_str(text).unwrap_or_default()
     };
     let mut merged = object(&stored.0);
     merged.extend(object(&stored.1));
@@ -563,7 +564,7 @@ fn upsert_meta_with(
             merged.remove(field);
         }
     }
-    let mut size = serde_json::to_vec(&merged)?.len();
+    let mut size = json::long(&merged);
     for (k, v) in value.as_object().into_iter().flatten() {
         if v.is_null() || STATE_FIELDS.contains(&k.as_str()) {
             continue;
@@ -573,15 +574,13 @@ fn upsert_meta_with(
             continue;
         }
         // Bound the durable row: keep the fields that fit, drop the rest.
-        let new_bytes = serde_json::to_vec(v)?.len();
+        let new_bytes = json::long(v);
         let next_size = if let Some(previous) = merged.get(k) {
             // A replacement changes the value cost, not the key or separators.
-            size.saturating_sub(serde_json::to_vec(previous)?.len())
+            size.saturating_sub(json::long(previous))
                 .saturating_add(new_bytes)
         } else {
-            size.saturating_add(
-                serde_json::to_vec(k)?.len() + 1 + new_bytes + usize::from(!merged.is_empty()),
-            )
+            size.saturating_add(json::long(k) + 1 + new_bytes + usize::from(!merged.is_empty()))
         };
         if next_size > META_BUDGET_BYTES {
             continue;
@@ -926,7 +925,7 @@ fn unknown_details(stored: Option<&Value>, brought: &Value) -> Value {
         Value::Array(a) => a.is_empty(),
         _ => false,
     };
-    let mut out = serde_json::Map::new();
+    let mut out = json::Map::new();
     for (k, v) in brought {
         if missing(&stored[k]) {
             if !v.is_null() {

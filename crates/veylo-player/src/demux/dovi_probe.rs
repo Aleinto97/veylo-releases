@@ -13,6 +13,7 @@
 //! already gave the profile, are not touched.
 
 use std::collections::VecDeque;
+use veylo_base::log;
 
 use crate::bitstream::dovi_rpu;
 use crate::{Demuxer, MediaInfo, Packet, PlayerError, Result, TrackKind, VideoCodec};

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use veylo_base::library::Library;
 use veylo_player::hwdec::starfish;
 
 // ---------------------------------------------------------------------------
@@ -146,23 +147,19 @@ impl Seen {
 macro_rules! sdl {
     ($($field:ident: $symbol:literal fn($($arg:ty),*) $(-> $ret:ty)?;)*
      @optional $($ofield:ident: $osymbol:literal fn($($oarg:ty),*) $(-> $oret:ty)?;)*) => {
-        /// The entry points used, and the library that has them.
+        /// The entry points used.
         struct Sdl {
             $($field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
             $($ofield: Option<unsafe extern "C" fn($($oarg),*) $(-> $oret)?>,)*
-            _lib: libloading::Library,
         }
         impl Sdl {
             fn load() -> Result<Self, String> {
                 // SAFETY: the system's SDL2; every symbol has its header's signature.
                 unsafe {
-                    let lib = libloading::Library::new("libSDL2-2.0.so.0")
-                        .map_err(|e| e.to_string())?;
+                    let lib = Library::open("libSDL2-2.0.so.0")?;
                     Ok(Self {
-                        $($field: *lib.get(concat!($symbol, "\0").as_bytes())
-                            .map_err(|e| e.to_string())?,)*
-                        $($ofield: lib.get(concat!($osymbol, "\0").as_bytes()).ok().map(|s| *s),)*
-                        _lib: lib,
+                        $($field: lib.get($symbol)?,)*
+                        $($ofield: lib.get($osymbol).ok(),)*
                     })
                 }
             }
@@ -532,7 +529,7 @@ pub fn prepare() {
     }
     let cache = data.join("cache");
     if std::fs::create_dir_all(&cache).is_ok() {
-        // `tempfile` and everything that asks for a temporary folder.
+        // For everything that asks for a temporary folder.
         std::env::set_var("TMPDIR", &cache);
         veylo_player::io::set_cache_root(cache);
     }

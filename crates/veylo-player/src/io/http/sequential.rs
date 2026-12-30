@@ -9,6 +9,7 @@
 //! may be sending a channel that has no end.
 
 use super::*;
+use veylo_base::log;
 
 /// Start of a resource that is kept, so container probes that seek back to it
 /// cost no new request.

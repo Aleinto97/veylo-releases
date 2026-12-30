@@ -9,7 +9,7 @@ use super::heard::{letters, look_near, sound};
 use super::who::person_near;
 use super::*;
 use std::{collections::HashMap, sync::OnceLock};
-use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use veylo_base::letters::bare;
 
 /// Letters as they are compared: small, without accents, words apart by one space, sequels'
 /// numbers in figures ("Rocky II" is "rocky 2").
@@ -36,7 +36,7 @@ pub(crate) fn fold(text: &str) -> String {
         });
         word.clear();
     };
-    for c in text.nfd().filter(|c| !is_combining_mark(*c)) {
+    for c in bare(text) {
         if c.is_alphanumeric() {
             match spelled(c) {
                 Some(plain) => word.push_str(plain),

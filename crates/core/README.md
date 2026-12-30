@@ -1,6 +1,6 @@
 # RustMedia core
 
-`rustmedia_core::Core::open(data_dir)` opens the store of a folder (see [The store](#the-store)); a new one begins with the built-in Cinemeta/Kitsu **descriptors**. It makes no network requests. `Core` is cloneable, `Send + Sync`; `execute(Value)` is async and must run on a Tokio runtime. It returns `anyhow::Result<Value>`; transport errors deliberately omit configured URLs. The store is never held across an await.
+`rustmedia_core::Core::open(data_dir)` opens the store of a folder (see [The store](#the-store)); a new one begins with the built-in Cinemeta/Kitsu **descriptors**. It makes no network requests. `Core` is cloneable, `Send + Sync`; `execute(Value)` is async and must run on a Tokio runtime. It returns a `Result<Value>` (`veylo_base::error`); transport errors deliberately omit configured URLs. The store is never held across an await.
 
 ## JSON protocol
 

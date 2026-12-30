@@ -8,6 +8,7 @@ use super::hevc::{
     Sps,
 };
 use crate::{PlayerError, Result};
+use veylo_base::log;
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Bitstream(msg.into())

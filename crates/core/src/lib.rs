@@ -15,8 +15,6 @@ mod tests;
 
 use addon::Addon;
 pub use addon::{is_loopback, normalize as normalize_link};
-use anyhow::{anyhow, bail, ensure, Context, Result};
-use serde_json::{json, Map, Value};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -32,6 +30,9 @@ use tokio::{
     sync::{OnceCell, Semaphore},
     task::JoinSet,
 };
+use veylo_base::error::{bail, ensure, error, Context, Result};
+use veylo_base::json;
+use veylo_base::json::{Map, Value};
 
 /// Bounds one user search: a hostile manifest can otherwise declare thousands of
 /// search catalogs and make the whole manifest get copied once per catalog.
@@ -236,7 +237,7 @@ impl Core {
     /// an addon whose manifest URL has a query) that same query. Other addons on the same host,
     /// or the same path with another query, keep theirs.
     fn purge_addon_responses(&self, manifest_url: &str) -> Result<usize> {
-        let mut base = url::Url::parse(manifest_url).map_err(|_| anyhow!("Invalid addon URL"))?;
+        let mut base = url::Url::parse(manifest_url).map_err(|_| error!("Invalid addon URL"))?;
         let query = base.query().map(|q| format!("?{q}")).unwrap_or_default();
         base.set_query(None);
         base.set_fragment(None);
@@ -453,7 +454,7 @@ impl Core {
                 self.inner
                     .streams
                     .lock()
-                    .map_err(|_| anyhow!("Stream lock poisoned"))?
+                    .map_err(|_| error!("Stream lock poisoned"))?
                     .clear();
                 // Cached responses are keyed by the addon's (possibly secret-bearing) URL. The
                 // addon is already gone: a failed purge leaves them to normal eviction.
@@ -651,7 +652,7 @@ impl Core {
         req: &Value,
         kind: &str,
         id: &str,
-        gone: anyhow::Error,
+        gone: veylo_base::error::Error,
     ) -> Result<Value> {
         let addon = addon::normalize(text(req, "addon_url")?, true)?;
         let key = db::identity(kind, id, &addon);
@@ -678,8 +679,7 @@ impl Core {
                 Ok(answer.and_then(|answer| Some((db.read(&answer.body).ok()?, answer.expires))))
             })
             .await?;
-        let cached =
-            stored.and_then(|(s, e)| serde_json::from_str::<Value>(&s).ok().map(|v| (v, e)));
+        let cached = stored.and_then(|(s, e)| json::from_str::<Value>(&s).ok().map(|v| (v, e)));
         if !force {
             if let Some((v, e)) = &cached {
                 if *e > db::now() {
@@ -749,11 +749,11 @@ impl Core {
                 body["metas"] = json!([]);
             }
             if !body["metas"].is_array() {
-                return stale_or_error(cached, anyhow!("Addon metas must be an array"))
+                return stale_or_error(cached, error!("Addon metas must be an array"))
                     .map(Arc::new);
             }
         } else if !body.get("meta").is_some_and(Value::is_object) {
-            return stale_or_error(cached, anyhow!("Addon did not return metadata")).map(Arc::new);
+            return stale_or_error(cached, error!("Addon did not return metadata")).map(Arc::new);
         }
         // Preserve inline metadata streams in fresh responses, never in persistent caches.
         let has_inline_streams = db::contains_streams(&body);
@@ -803,7 +803,7 @@ impl Core {
                 .inner
                 .flights
                 .lock()
-                .map_err(|_| anyhow!("Request state lock poisoned"))?;
+                .map_err(|_| error!("Request state lock poisoned"))?;
             flights.entry(key.clone()).or_default().clone()
         };
         let answer = flight
@@ -818,7 +818,7 @@ impl Core {
                 flights.remove(&key);
             }
         }
-        answer.map_err(|e| anyhow!(e))
+        answer.map_err(|e| error!(e))
     }
     /// A store half of whose file is of no use is written anew, on a thread of its own: only at the end
     /// does anybody wait for it, and for a moment.
@@ -905,7 +905,7 @@ impl Core {
                 .inner
                 .streams
                 .lock()
-                .map_err(|_| anyhow!("Stream lock poisoned"))?;
+                .map_err(|_| error!("Stream lock poisoned"))?;
             cache.retain(|_, (until, _, _)| *until > Instant::now());
             if let Some((_, v, _)) = cache.get(url) {
                 return Ok(v.clone());
@@ -930,7 +930,7 @@ impl Core {
                 .inner
                 .streams
                 .lock()
-                .map_err(|_| anyhow!("Stream lock poisoned"))?;
+                .map_err(|_| error!("Stream lock poisoned"))?;
             cache.retain(|_, (until, _, _)| *until > Instant::now());
             let kept: usize = cache.values().map(|(_, _, size)| size).sum();
             if cache.len() >= 64 || kept + fetched.size > MAX_BYTES {
@@ -1358,7 +1358,7 @@ impl Core {
             .inner
             .streams
             .lock()
-            .map_err(|_| anyhow!("Stream lock poisoned"))?
+            .map_err(|_| error!("Stream lock poisoned"))?
             .len());
         Ok(result)
     }
@@ -1505,7 +1505,7 @@ impl Core {
             self.download_subtitle_hops(url, allow_http),
         )
         .await
-        .map_err(|_| anyhow!("Subtitle download failed: timed out"))?
+        .map_err(|_| error!("Subtitle download failed: timed out"))?
     }
     async fn download_subtitle_hops(
         &self,
@@ -1531,7 +1531,7 @@ impl Core {
                 .send()
                 .await
                 // The reqwest error chain carries the (token-bearing) subtitle URL; keep only its kind.
-                .map_err(|e| anyhow!("Subtitle download failed: {}", describe_http_error(&e)))?;
+                .map_err(|e| error!("Subtitle download failed: {}", describe_http_error(&e)))?;
             let received_at = std::time::SystemTime::now();
             let (may_store, hop_expiry) =
                 subtitle_freshness(response.headers(), sent_at, received_at);
@@ -1556,7 +1556,7 @@ impl Core {
                     .context("Invalid subtitle redirect")?;
                 let next = target
                     .join(location)
-                    .map_err(|_| anyhow!("Invalid subtitle redirect"))?;
+                    .map_err(|_| error!("Invalid subtitle redirect"))?;
                 ensure!(
                     veylo_http::may_follow(&target, &next),
                     "Subtitle redirects to a place it may not name"
@@ -1573,9 +1573,11 @@ impl Core {
                 ensure!(length <= subtitle::LIMIT as u64, "subtitle too large");
             }
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|e| {
-                anyhow!("Subtitle download interrupted: {}", describe_http_error(&e))
-            })? {
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| error!("Subtitle download interrupted: {}", describe_http_error(&e)))?
+            {
                 ensure!(
                     body.len() + chunk.len() <= subtitle::LIMIT,
                     "subtitle too large"
@@ -1659,7 +1661,7 @@ fn subtitle_freshness(
                 return Err(());
             }
             Ok(Some(
-                httpdate::parse_http_date(value.to_str().map_err(|_| ())?).map_err(|_| ())?,
+                veylo_base::dates::read_from_http(value.to_str().map_err(|_| ())?).ok_or(())?,
             ))
         };
     let date = parse_single_date(DATE);
@@ -1743,9 +1745,9 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     tokio::task::spawn_blocking(work).await.map_err(|e| {
         if e.is_panic() {
-            anyhow!("Storage task panicked")
+            error!("Storage task panicked")
         } else {
-            anyhow!("Storage task cancelled")
+            error!("Storage task cancelled")
         }
     })?
 }
@@ -1813,7 +1815,7 @@ fn read_installed(db: &Store) -> Result<Vec<Addon>> {
     for (url, addon) in installed {
         addons.push(Addon {
             url: url.clone(),
-            manifest: std::sync::Arc::new(serde_json::from_str(&addon.manifest)?),
+            manifest: std::sync::Arc::new(json::from_str(&addon.manifest)?),
             allow_http: addon.allow_http,
             generation: addon.generation.clone(),
         });
@@ -1891,14 +1893,14 @@ fn limit(v: &Value) -> Result<usize> {
             .min(100) as usize,
     })
 }
-fn stale_or_error(cached: Option<(Value, i64)>, error: anyhow::Error) -> Result<Value> {
+fn stale_or_error(cached: Option<(Value, i64)>, error: veylo_base::error::Error) -> Result<Value> {
     if let Some((mut v, _)) = cached {
         v["cached"] = json!(true);
         v["stale"] = json!(true);
         v["error"] = json!(addon::redact(error.to_string()));
         Ok(v)
     } else {
-        Err(anyhow!(addon::redact(error.to_string())))
+        Err(error!(addon::redact(error.to_string())))
     }
 }
 async fn collect(jobs: &mut JoinSet<(usize, Value)>) -> Result<Vec<Value>> {
@@ -1952,8 +1954,10 @@ mod subtitle_freshness_tests {
         headers.remove(AGE);
         headers.insert(
             DATE,
-            HeaderValue::from_str(&httpdate::fmt_http_date(now - Duration::from_secs(120)))
-                .unwrap(),
+            HeaderValue::from_str(&veylo_base::dates::told_by_http(
+                now - Duration::from_secs(120),
+            ))
+            .unwrap(),
         );
         assert_eq!(
             effective_subtitle_expiry(false, None, &headers, now, now),
@@ -1968,7 +1972,10 @@ mod subtitle_freshness_tests {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
         headers.insert(
             DATE,
-            HeaderValue::from_str(&httpdate::fmt_http_date(now - Duration::from_secs(10))).unwrap(),
+            HeaderValue::from_str(&veylo_base::dates::told_by_http(
+                now - Duration::from_secs(10),
+            ))
+            .unwrap(),
         );
         headers.insert(AGE, HeaderValue::from_static("20"));
         let (store, expires) = subtitle_freshness(&headers, now - Duration::from_secs(5), now);
@@ -1982,11 +1989,17 @@ mod subtitle_freshness_tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             DATE,
-            HeaderValue::from_str(&httpdate::fmt_http_date(now - Duration::from_secs(10))).unwrap(),
+            HeaderValue::from_str(&veylo_base::dates::told_by_http(
+                now - Duration::from_secs(10),
+            ))
+            .unwrap(),
         );
         headers.insert(
             EXPIRES,
-            HeaderValue::from_str(&httpdate::fmt_http_date(now + Duration::from_secs(20))).unwrap(),
+            HeaderValue::from_str(&veylo_base::dates::told_by_http(
+                now + Duration::from_secs(20),
+            ))
+            .unwrap(),
         );
         assert_eq!(
             subtitle_freshness(&headers, now, now).1,

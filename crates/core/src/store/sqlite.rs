@@ -652,11 +652,12 @@ mod tests {
             }
             seen += 1;
             let said = std::fs::read(&path).unwrap();
-            let said: Vec<Vec<serde_json::Value>> = serde_json::from_slice(&said).unwrap();
-            let cell = |said: &serde_json::Value| match said {
-                serde_json::Value::Null => Cell::Null,
-                serde_json::Value::String(text) => Cell::Text(text.clone()),
-                serde_json::Value::Number(number) => Cell::Integer(number.as_i64().unwrap()),
+            let said: Vec<Vec<veylo_base::json::Value>> =
+                veylo_base::json::from_slice(&said).unwrap();
+            let cell = |said: &veylo_base::json::Value| match said {
+                veylo_base::json::Value::Null => Cell::Null,
+                veylo_base::json::Value::String(text) => Cell::Text(text.clone()),
+                veylo_base::json::Value::Number(number) => Cell::Integer(number.as_i64().unwrap()),
                 said => match (said["real"].as_str(), said["blob"].as_str()) {
                     (Some(real), _) => Cell::Real(real.parse().unwrap()),
                     (_, Some(blob)) => {

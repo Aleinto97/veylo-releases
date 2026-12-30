@@ -33,6 +33,7 @@ use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use veylo_base::{inflate, log};
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{
@@ -663,69 +664,9 @@ fn track_sar(t: &TrackEntry) -> (u32, u32) {
     reduce_ratio(num as u64, den as u64)
 }
 
-/// Inflates a zlib stream, refusing output larger than `cap` bytes.
-fn inflate(data: &[u8], cap: usize) -> Option<Vec<u8>> {
-    Inflater::new().inflate(data, cap)
-}
-
-/// A zlib decompressor reused for every compressed frame (a new decoder
-/// carries a ~40 KiB window and tables, allocated and freed per frame).
-struct Inflater {
-    d: flate2::Decompress,
-}
-
-impl Inflater {
-    fn new() -> Self {
-        Self {
-            d: flate2::Decompress::new(true),
-        }
-    }
-
-    /// Inflates a whole zlib stream; `None` if it is corrupt, truncated or
-    /// larger than `cap` bytes inflated. Bytes after the end of the stream
-    /// are ignored.
-    fn inflate(&mut self, data: &[u8], cap: usize) -> Option<Vec<u8>> {
-        use flate2::{FlushDecompress, Status};
-        self.d.reset(true);
-        let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(3).clamp(256, 1 << 20));
-        loop {
-            if out.len() > cap {
-                return None;
-            }
-            if out.len() == out.capacity() {
-                // One byte past the cap is room enough to notice a bomb.
-                let room = out.len().max(4096).min(cap + 1 - out.len());
-                out.reserve_exact(room.max(1));
-            }
-            let (before_in, before_out) = (self.d.total_in(), self.d.total_out());
-            let input = &data[usize::try_from(before_in).ok()?.min(data.len())..];
-            let status = self
-                .d
-                .decompress_vec(input, &mut out, FlushDecompress::None)
-                .ok()?;
-            match status {
-                Status::StreamEnd => break,
-                Status::Ok | Status::BufError => {
-                    let progressed =
-                        self.d.total_in() != before_in || self.d.total_out() != before_out;
-                    if !progressed && out.len() < out.capacity() {
-                        // Input ended inside the stream.
-                        return None;
-                    }
-                }
-            }
-        }
-        (out.len() <= cap).then_some(out)
-    }
-}
-
 /// Undoes the content encodings of one frame; `None` on corrupt data. A
 /// frame without encodings (nearly all) is passed through as it is.
-fn decode_frame(
-    inflater: &mut Inflater,
-    encodings: &[Encoding],
-    frame: Vec<u8>,
-) -> Option<Vec<u8>> {
+fn decode_frame(encodings: &[Encoding], frame: Vec<u8>) -> Option<Vec<u8>> {
     let mut data = frame;
     for e in encodings {
         match e {
@@ -735,7 +676,7 @@ fn decode_frame(
                 v.extend_from_slice(&data);
                 data = v;
             }
-            Encoding::Zlib => data = inflater.inflate(&data, MAX_INFLATED_FRAME)?,
+            Encoding::Zlib => data = inflate::zlib(&data, MAX_INFLATED_FRAME)?,
         }
     }
     Some(data)
@@ -877,7 +818,7 @@ fn parse_track_entry(b: &[u8]) -> TrackEntry {
     encodings.sort_by_key(|e| std::cmp::Reverse(e.0));
     for (_, scope, encoding) in encodings {
         if scope & 2 != 0 && encoding == Encoding::Zlib && !t.private.is_empty() {
-            match inflate(&t.private, MAX_INFLATED_FRAME) {
+            match inflate::zlib(&t.private, MAX_INFLATED_FRAME) {
                 Some(p) => t.private = p,
                 None => t.unsupported_encoding = true,
             }
@@ -1311,8 +1252,6 @@ pub struct MkvDemuxer {
     parent_end: u64,
     pending: VecDeque<Packet>,
     gate: Option<Gate>,
-    /// Decompressor of zlib-compressed frames, reused between frames.
-    inflater: Inflater,
 }
 
 /// What it takes to read the key pictures of a file whose header was read already.
@@ -1745,7 +1684,6 @@ impl MkvDemuxer {
             parent_end: segment_end,
             pending: VecDeque::new(),
             gate: None,
-            inflater: Inflater::new(),
         };
         if first_cluster < segment_end {
             let first = readable(d.cluster_at(first_cluster))?
@@ -1870,7 +1808,6 @@ impl MkvDemuxer {
             parent_end: body.segment_end,
             pending: VecDeque::new(),
             gate: None,
-            inflater: Inflater::new(),
         })
     }
 
@@ -2020,7 +1957,7 @@ impl MkvDemuxer {
                 Some(d) => Self::ticks_to_secs_with(self.body.scale, d as i64),
                 None => sel.frame_secs,
             };
-            let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, block.payload) else {
+            let Some(data) = decode_frame(&sel.encodings, block.payload) else {
                 drop_frame(sel);
                 return;
             };
@@ -2048,8 +1985,7 @@ impl MkvDemuxer {
         };
         for (i, frame) in frames.into_iter().enumerate() {
             let pts = start + i as f64 * frame_secs;
-            let Some(data) = decode_frame(&mut self.inflater, &sel.encodings, frame.to_vec())
-            else {
+            let Some(data) = decode_frame(&sel.encodings, frame.to_vec()) else {
                 drop_frame(sel);
                 continue;
             };
@@ -3046,10 +2982,7 @@ pub(crate) mod tests {
     }
 
     fn zlib(data: &[u8]) -> Vec<u8> {
-        use std::io::Write;
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        z.write_all(data).unwrap();
-        z.finish().unwrap()
+        inflate::to_zlib(data)
     }
 
     fn content_encoding(algo: u64, scope: Option<u64>, kind: u64) -> Vec<u8> {
@@ -3299,11 +3232,13 @@ pub(crate) mod tests {
     #[test]
     fn zip_bombs_are_refused() {
         let bomb = zlib(&vec![0u8; MAX_INFLATED_FRAME + 1]);
-        assert!(inflate(&bomb, MAX_INFLATED_FRAME).is_none());
-        assert_eq!(inflate(&zlib(b"abc"), 3).as_deref(), Some(&b"abc"[..]));
+        assert!(inflate::zlib(&bomb, MAX_INFLATED_FRAME).is_none());
+        assert_eq!(
+            inflate::zlib(&zlib(b"abc"), 3).as_deref(),
+            Some(&b"abc"[..])
+        );
         assert_eq!(
             decode_frame(
-                &mut Inflater::new(),
                 &[Encoding::Zlib, Encoding::Strip(vec![9, 9])],
                 zlib(&[1, 2])
             ),

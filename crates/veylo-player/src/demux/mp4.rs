@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
+use veylo_base::log;
 
 use super::keys::{KeyFile, KeyIndex};
 use super::{

@@ -6,8 +6,9 @@
 //! them out of its own response cache. The file is private to the user like the rest of the
 //! store.
 use super::{backend, write_soon, Media};
-use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const FILE: &str = "home-rows.json";
 const VERSION: u64 = 1;
@@ -50,7 +51,7 @@ fn home_text(rows: &HomeRows, now: i64) -> String {
 fn read_home(path: &Path, now: i64) -> Vec<SavedRow> {
     let Some(v) = std::fs::read_to_string(path)
         .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|t| json::from_str::<Value>(&t).ok())
     else {
         return vec![];
     };
@@ -149,7 +150,7 @@ mod tests {
 
     #[test]
     fn shelves_come_back_as_they_were_saved_without_streams() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let path = dir.path().join(FILE);
         let second = film("tt2");
         let a = vec![film("tt1"), second.clone()];
@@ -173,7 +174,7 @@ mod tests {
 
     #[test]
     fn old_missing_or_foreign_files_give_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let path = dir.path().join(FILE);
         assert!(read_home(&path, 0).is_empty());
         let rows = HomeRows::from([(0, ("Popular".into(), vec![film("tt1")]))]);

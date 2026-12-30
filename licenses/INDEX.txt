@@ -9,6 +9,7 @@ THIRD_PARTY_LICENSES.md
 THIRD_PARTY_RUST.html
 PICKS-MODEL.txt
 OPUS-BSD.txt
+LETTERS.txt
 Inter-OFL.txt
 Outfit-OFL.txt
 EGUI-FONTS.txt

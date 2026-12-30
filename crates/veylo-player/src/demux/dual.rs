@@ -12,6 +12,7 @@
 //! without it (with a warning) and the next seek tries the audio again.
 
 use crate::{AudioTrackInfo, Demuxer, MediaInfo, Packet, Result, TrackKind};
+use veylo_base::log;
 
 /// Added to every track id of the audio source in the merged
 /// [`MediaInfo::audio_tracks`] and in its packets.

@@ -27,21 +27,16 @@ default = ["wgpu-window"]
 # `default-features = false` and leave this off too.
 wgpu-render = [
     "dep:wgpu",
-    "dep:bytemuck",
     "dep:objc2",
     "dep:objc2-io-surface",
     "dep:objc2-metal",
 ]
 # The wgpu / winit window and offscreen presenters (`render::WgpuRenderer`,
 # `render::OffscreenRenderer`, `render::run_window`) and the `veylo-play`
-# binary. `anyhow` and `env_logger` are only used by the binary, so they come
-# along with it.
+# binary.
 wgpu-window = [
     "wgpu-render",
     "dep:winit",
-    "dep:pollster",
-    "dep:anyhow",
-    "dep:env_logger",
 ]
 
 # LG televisions (webOS): picture and sound through the system's own media
@@ -49,29 +44,15 @@ wgpu-window = [
 webos = []
 
 [dependencies]
-thiserror = "2"
-# zlib inflate (e.g. MKV ContentCompression); default pure-Rust miniz_oxide backend.
-flate2 = "1"
-# Legacy subtitle code pages (Windows-125x, Shift JIS, EUC-KR, GBK, Big5); already in the
-# lock through reqwest.
-chardetng = "1.0"
-encoding_rs = "0.8"
-anyhow = { version = "1", optional = true }
 libc = "0.2"
-# libva.so.2 / libva-drm.so.2 are opened at runtime: no bindgen or C headers.
-libloading = "0.9"
 # wgpu 30 (eframe 0.38's) and winit 0.30 share raw-window-handle 0.6.
 wgpu = { version = "30", optional = true }
 winit = { version = "0.30", optional = true }
-pollster = { version = "1", optional = true }
-bytemuck = { version = "1", features = ["derive"], optional = true }
-crossbeam-channel = "0.5"
-log = "0.4"
 # HTTP Range streaming (io::http). rustls keeps the build free of OpenSSL.
 reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+veylo-base = { path = "../base" }
 veylo-http = { path = "../http", features = ["blocking"] }
 url = "2"
-env_logger = { version = "0.11", optional = true }
 
 # Android plays audio through AAudio / OpenSL ES (`audio::aaudio`,
 # `audio::opensles`), loaded at run time; cpal there would pull in oboe.
@@ -111,7 +92,6 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
-    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Performance",
     "Win32_Security",

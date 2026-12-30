@@ -18,13 +18,14 @@
 //! Tokens, refresh tokens, the Sync Key and sign-in codes/links are never logged; secrets are
 //! masked on screen until revealed.
 use crate::backend::{self, Account, LinkOffer, PendingLink};
-use anyhow::{Context as _, Result};
-use crossbeam_channel::{Receiver, Sender};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
+use veylo_base::channel::{self, Receiver, Sender};
+use veylo_base::error::{Context as _, Result};
+use veylo_base::qr;
 
 /// How often the signed-in state is read again from the backend while the app runs.
 const REFRESH: Duration = Duration::from_millis(1500);
@@ -97,50 +98,6 @@ pub fn synced_label(last: i64, now: i64) -> String {
     }
 }
 
-// ---------------------------------------------------------------- QR code
-
-/// A QR code as modules: `width` × `width`, dark where true. Drawn by the view as crisp squares.
-#[derive(Clone, Debug, PartialEq)]
-pub struct QrMatrix {
-    pub width: usize,
-    dark: Vec<bool>,
-}
-
-impl QrMatrix {
-    pub fn new(text: &str) -> Option<Self> {
-        let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
-        let width = code.width();
-        let dark = code
-            .to_colors()
-            .into_iter()
-            .map(|c| c == qrcode::Color::Dark)
-            .collect();
-        Some(Self { width, dark })
-    }
-    pub fn dark(&self, x: usize, y: usize) -> bool {
-        x < self.width && y < self.width && self.dark[y * self.width + x]
-    }
-    /// The dark modules of each row as runs `(row, first column, length)`: one rectangle each.
-    pub fn runs(&self) -> Vec<(usize, usize, usize)> {
-        let mut out = Vec::new();
-        for y in 0..self.width {
-            let mut x = 0;
-            while x < self.width {
-                if self.dark(x, y) {
-                    let start = x;
-                    while x < self.width && self.dark(x, y) {
-                        x += 1;
-                    }
-                    out.push((y, start, x - start));
-                } else {
-                    x += 1;
-                }
-            }
-        }
-        out
-    }
-}
-
 // ---------------------------------------------------------------- browser & QR relay
 
 /// Whether `url` may be handed to the system browser: an absolute https address with a host, no
@@ -187,14 +144,14 @@ pub fn relay_sign_in_url(project: &str, offer_code: &str) -> Option<String> {
 /// Hands the sign-in page to the system browser. Never silently falls back to a no-op: if the
 /// browser cannot be opened, the caller reports it and keeps the QR code and copyable link up.
 fn open_in_browser(url: &str) -> Result<()> {
-    anyhow::ensure!(browser_url_ok(url), tr!("Not a web address"));
+    veylo_base::ensure!(browser_url_ok(url), tr!("Not a web address"));
     #[cfg(target_os = "android")]
     {
         crate::android::open_url(url).context(tr!("Couldn't open the browser"))
     }
     #[cfg(not(target_os = "android"))]
     {
-        open::that_detached(url).context(tr!("Couldn't open the browser"))
+        crate::system::open(url).context(tr!("Couldn't open the browser"))
     }
 }
 
@@ -301,7 +258,7 @@ pub struct Shown {
     offer: LinkOffer,
     /// When set, this offer is for `Panel::Web` (`https://<project>.firebaseapp.com/sign-in.html#...`).
     pub web_url: Option<String>,
-    pub qr: Option<QrMatrix>,
+    pub qr: Option<qr::Code>,
     pub check: String,
     id: u64,
     stop: Arc<AtomicBool>,
@@ -412,7 +369,7 @@ pub struct AccountState {
 
 impl Default for AccountState {
     fn default() -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         Self {
             snap: Snapshot::default(),
             read_at: None,
@@ -445,7 +402,7 @@ impl Default for AccountState {
 }
 
 /// Words for a failure, never carrying an address or a credential.
-fn words(e: &anyhow::Error) -> String {
+fn words(e: &veylo_base::error::Error) -> String {
     let text = backend::redact_diagnostic(&e.to_string());
     if text.trim().is_empty() {
         tr!("Something went wrong. Try again.").into()
@@ -915,7 +872,7 @@ impl AccountState {
                             tr!("Google sign-in didn't work: {msg}")
                         };
                         return Done::SignedIn(
-                            Err(anyhow::anyhow!(err)),
+                            Err(veylo_base::error!(err)),
                             tr!("Signed in with Google."),
                         );
                     }
@@ -923,7 +880,7 @@ impl AccountState {
                 }
             }
             Done::SignedIn(
-                Err(anyhow::anyhow!(tr!("Sign-in took too long. Try again."))),
+                Err(veylo_base::error!(tr!("Sign-in took too long. Try again."))),
                 tr!("Signed in with Google."),
             )
         });
@@ -1132,7 +1089,7 @@ impl AccountState {
         let stop = Arc::new(AtomicBool::new(false));
         let qr_payload = web_url.as_deref().unwrap_or(&offer.code);
         self.shown = Some(Shown {
-            qr: QrMatrix::new(qr_payload),
+            qr: qr::code(qr_payload),
             check: offer.check_code(),
             web_url,
             offer: offer.clone(),
@@ -1162,7 +1119,7 @@ impl AccountState {
                     backend::cancel_link(&offer).await;
                     let _ = tx.send(Done::Linked(
                         id,
-                        Err(anyhow::anyhow!(tr!(
+                        Err(veylo_base::error!(tr!(
                             "That sign-in request expired. Try again."
                         ))),
                         true,
@@ -1237,11 +1194,8 @@ mod tests {
     use super::*;
 
     /// A store folder of the test's own, named for VEYLO_DX_DATA (never the owner's store).
-    fn isolated_store() -> tempfile::TempDir {
-        let dir = tempfile::Builder::new()
-            .prefix("veylo-account-test-")
-            .tempdir()
-            .unwrap();
+    fn isolated_store() -> veylo_base::temp::Folder {
+        let dir = veylo_base::temp::folder().unwrap();
         assert!(!dir.path().join("library.db").exists());
         dir
     }
@@ -1316,33 +1270,6 @@ mod tests {
     }
 
     #[test]
-    fn qr_matrix_is_square_with_finder_patterns() {
-        let url = "https://my-project-1.firebaseapp.com/sign-in.html#link=abcdefghijklmnopqrstuvwx&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let qr = QrMatrix::new(url).unwrap();
-        assert!(
-            qr.width >= 21 && (qr.width - 21).is_multiple_of(4),
-            "{}",
-            qr.width
-        );
-        assert_eq!(qr.dark.len(), qr.width * qr.width);
-        let w = qr.width;
-        // The three finder patterns: dark 7×7 rings with a dark 3×3 middle and a light ring.
-        for (ox, oy) in [(0, 0), (w - 7, 0), (0, w - 7)] {
-            for i in 0..7 {
-                assert!(qr.dark(ox + i, oy) && qr.dark(ox + i, oy + 6));
-                assert!(qr.dark(ox, oy + i) && qr.dark(ox + 6, oy + i));
-            }
-            assert!(!qr.dark(ox + 1, oy + 1));
-            assert!(qr.dark(ox + 3, oy + 3));
-        }
-        assert!(!(0..7).all(|i| qr.dark(w - 7 + i, w - 7)));
-        assert!(!qr.dark(w, 0) && !qr.dark(0, w));
-        let covered: usize = qr.runs().iter().map(|r| r.2).sum();
-        assert_eq!(covered, qr.dark.iter().filter(|d| **d).count());
-        assert_eq!(QrMatrix::new(url), QrMatrix::new(url));
-    }
-
-    #[test]
     fn sign_in_results_move_the_state_on() {
         let mut st = AccountState {
             busy: Some(Busy::SignIn),
@@ -1350,7 +1277,7 @@ mod tests {
             ..AccountState::default()
         };
         st.apply(Done::SignedIn(
-            Err(anyhow::anyhow!("Wrong email or password.")),
+            Err(veylo_base::error!("Wrong email or password.")),
             "Signed in.",
         ));
         assert_eq!(st.busy, None);
@@ -1388,7 +1315,7 @@ mod tests {
 
         st.busy = Some(Busy::Delete);
         st.confirm_delete = true;
-        st.apply(Done::Deleted(Err(anyhow::anyhow!("Not signed in"))));
+        st.apply(Done::Deleted(Err(veylo_base::error!("Not signed in"))));
         assert!(!st.confirm_delete);
         assert_eq!(st.problem.as_deref(), Some("Not signed in"));
     }
@@ -1405,7 +1332,7 @@ mod tests {
             id: 1,
             web: false,
             open_browser: false,
-            result: Err(anyhow::anyhow!("old")),
+            result: Err(veylo_base::error!("old")),
         });
         assert_eq!(
             st.problem, None,
@@ -1416,14 +1343,14 @@ mod tests {
             id: 2,
             web: false,
             open_browser: false,
-            result: Err(anyhow::anyhow!(
+            result: Err(veylo_base::error!(
                 "Couldn't create a sign-in code. Try again."
             )),
         });
         assert_eq!(st.busy, None);
         assert!(st.problem.is_some());
         assert!(
-            !st.apply(Done::Linked(2, Err(anyhow::anyhow!("x")), false))
+            !st.apply(Done::Linked(2, Err(veylo_base::error!("x")), false))
                 .library
         );
     }
@@ -1582,19 +1509,19 @@ mod tests {
     fn the_session_file_keeps_its_schema() {
         let store = isolated_store();
         let path = store.path().join("account.json");
-        let saved = serde_json::json!({"uid":"u1","email":"alex@example.com","name":"","provider":"google","refresh":"r"}).to_string();
+        let saved = veylo_base::json!({"uid":"u1","email":"alex@example.com","name":"","provider":"google","refresh":"r"}).to_string();
         std::fs::write(&path, &saved).unwrap();
         let mut st = AccountState {
             snap: signed_in("u1", "google"),
             ..AccountState::default()
         };
-        st.apply(Done::Synced(Err(anyhow::anyhow!(
+        st.apply(Done::Synced(Err(veylo_base::error!(
             "Could not reach the sync service"
         ))));
         st.account_changed();
         drop(st);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
-        let v: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let v: veylo_base::json::Value = veylo_base::json::from_str(&saved).unwrap();
         for k in ["uid", "email", "name", "provider", "refresh"] {
             assert!(v.get(k).is_some(), "{k}");
         }

@@ -19,6 +19,7 @@
 use std::ffi::{c_void, CString};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use super::{
     hwdec, others_open, surface_out, surface_refused_for, system_property, visible_rect,
@@ -40,15 +41,10 @@ fn release_at_fn() -> Option<ReleaseAtFn> {
     static F: OnceLock<Option<ReleaseAtFn>> = OnceLock::new();
     *F.get_or_init(|| {
         // SAFETY: the system library MediaCodec already loaded; the symbol
-        // is cast to its `<media/NdkMediaCodec.h>` signature. The library
-        // stays loaded for the process (the decoder's own handle keeps it).
+        // is cast to its `<media/NdkMediaCodec.h>` signature.
         unsafe {
-            let lib = libloading::Library::new("libmediandk.so").ok()?;
-            let f = *lib
-                .get::<ReleaseAtFn>(b"AMediaCodec_releaseOutputBufferAtTime\0")
-                .ok()?;
-            std::mem::forget(lib);
-            Some(f)
+            let lib = veylo_base::library::Library::open("libmediandk.so").ok()?;
+            lib.get("AMediaCodec_releaseOutputBufferAtTime").ok()
         }
     })
 }

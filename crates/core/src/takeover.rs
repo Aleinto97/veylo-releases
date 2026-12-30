@@ -2,11 +2,12 @@
 //! it is. Whoever goes back to such a version for a while finds it there; what is changed in it then comes
 //! over as well, as from another device.
 
-use anyhow::{ensure, Context, Result};
-use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
+use veylo_base::error::{ensure, Context, Result};
+use veylo_base::json;
+use veylo_base::json::{Map, Value};
 
 use crate::db::{self, Written};
 use crate::store::sqlite::{Cell, Database, Unreadable};
@@ -48,7 +49,7 @@ pub(crate) fn take_over(store: &mut Store, folder: &Path, wanted: Wanted) -> Res
 pub(crate) fn catch_up(store: &mut Store, folder: &Path) -> Result<()> {
     let path = folder.join(NAME);
     let known = store.tables().origin.as_deref();
-    let known = known.and_then(|known| serde_json::from_str::<Value>(known).ok());
+    let known = known.and_then(|known| json::from_str::<Value>(known).ok());
     let mut known = known.unwrap_or_default();
     let Some(looks) = looks(&path).filter(|looks| known["looks"] != **looks) else {
         return Ok(());
@@ -78,17 +79,14 @@ fn origin(looks: &str, sum: u64, addons: &[(String, Installed)]) -> String {
 fn written(sum: u64) -> String {
     format!("{sum:016x}")
 }
-/// How long the file and its log are, when each last changed, and what proves its beginning, where SQLite
-/// counts its changes. (A clock may stand still for a while: Windows' does for a sixtieth of a second, that of
-/// some file systems for two.)
+/// How long the file and its log are, and when each last changed.
 fn looks(path: &Path) -> Option<String> {
     let of = |path: &Path| {
         let there = std::fs::metadata(path).ok()?;
         let at = there.modified().ok();
         let at = at.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
         let at = at.unwrap_or_default().as_nanos();
-        let begins = written(check_file(path, 0, 4096).ok()?);
-        Some(format!("{}@{at} {begins}", there.len()))
+        Some(format!("{}@{at}", there.len()))
     };
     let log = of(&beside(path)).unwrap_or_default();
     Some(format!("{} {log}", of(path)?))
@@ -127,7 +125,7 @@ struct OldTitle {
 impl OldTitle {
     /// (What is no object is nothing: so it was shown, too.)
     fn details(&self) -> Map<String, Value> {
-        serde_json::from_str(&self.meta).unwrap_or_default()
+        json::from_str(&self.meta).unwrap_or_default()
     }
     fn is_wanted(&self, videos: &Videos, wanted: Wanted) -> bool {
         wanted == Wanted::All || self.title.is_yours() || videos.contains_key(&self.key)
@@ -422,7 +420,7 @@ impl Old {
         for (key, at) in &self.forgotten {
             let here = store.tables().forgotten.get(key);
             // (Its row is gone, but the key says what it is called.)
-            let name = serde_json::from_str::<[String; 3]>(key);
+            let name = json::from_str::<[String; 3]>(key);
             if let Some([kind, id, addon]) = name.ok().filter(|_| here.is_none_or(|here| here < at))
             {
                 let name =

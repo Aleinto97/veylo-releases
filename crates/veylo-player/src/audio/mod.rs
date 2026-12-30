@@ -41,6 +41,7 @@ use std::thread::JoinHandle;
 #[cfg(not(any(target_os = "android", feature = "webos")))]
 use std::time::Duration;
 use std::time::Instant;
+use veylo_base::log;
 
 use crate::diag::{Ring, WindowStats};
 use crate::sync::MasterClock;

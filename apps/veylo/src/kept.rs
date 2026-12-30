@@ -9,7 +9,6 @@
 //! then (BetterPosters, by IMDb id). Where they mark each picture (an `ETag`), it is kept with its
 //! mark and they are asked now and then whether it is still the same; the others' are fetched
 //! again after [`MAX_AGE`].
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -88,7 +87,7 @@ impl Kept {
     }
     /// File name for `url`: its SHA-256, plus a letter for how long it is good.
     fn name(&self, url: &str) -> String {
-        let hash = Sha256::digest(url.as_bytes());
+        let hash = crate::secrets::sha256(url.as_bytes());
         let hex: String = hash.iter().take(20).map(|b| format!("{b:02x}")).collect();
         let tag = if self.ext != "art" {
             "a"
@@ -249,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_saved_picture_reads_back_by_its_address() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = pictures(store.path());
         let url = "https://image.tmdb.org/t/p/w500/abc.jpg";
         assert_eq!(kept.read(url), None);
@@ -265,7 +264,7 @@ mod tests {
 
     #[test]
     fn names_hide_the_address_and_say_how_long_it_is_good() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = pictures(store.path());
         let n = kept.name("https://image.tmdb.org/t/p/w500/abc.jpg");
         assert!(n.ends_with("t.art") && !n.contains("tmdb"), "{n}");
@@ -281,7 +280,7 @@ mod tests {
 
     #[test]
     fn a_marked_picture_lasts_as_long_as_its_service_says_it_is_the_same() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = pictures(store.path());
         let url = "https://btttr.cc/poster/movie/tt1/auto~gr.png?rs=IM#440";
         // What an older version saved for it gives way.
@@ -312,7 +311,7 @@ mod tests {
 
     #[test]
     fn pruning_keeps_the_budget_and_leaves_other_files() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let mut kept = pictures(store.path());
         for i in 0..5 {
             let url = format!("https://example.com/{i}.jpg");
@@ -332,7 +331,7 @@ mod tests {
 
     #[test]
     fn expired_pictures_are_not_served() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = pictures(store.path());
         let url = "https://pictures.example/tt1.jpg";
         kept.write(url, b"old poster");
@@ -350,7 +349,7 @@ mod tests {
     /// Regression: a picture whose service stopped marking it was shown as it was with its mark.
     #[test]
     fn a_newer_picture_without_a_mark_takes_the_place_of_a_marked_one() {
-        let store = tempfile::tempdir().unwrap();
+        let store = veylo_base::temp::folder().unwrap();
         let kept = pictures(store.path());
         let url = "https://btttr.cc/poster/movie/tt1/auto~gr.png";
         kept.write_marked(url, b"old", "\"1\"");

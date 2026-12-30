@@ -1,7 +1,7 @@
 //! Files the viewer takes out of Veylo or brings in: what it keeps for itself lies in a folder of
 //! its own, on a phone out of anybody's reach.
-use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use veylo_base::error::{Context, Result};
 
 /// The most of a file that is read in: a history of tens of thousands of episodes is a few MB.
 const MOST: u64 = 64 * 1024 * 1024;
@@ -114,7 +114,7 @@ pub fn read_text(path: &Path) -> Result<String> {
     let long = std::fs::metadata(path)
         .context(tr!("Couldn't read the file"))?
         .len();
-    anyhow::ensure!(long <= MOST, tr!("That file is too large."));
+    veylo_base::ensure!(long <= MOST, tr!("That file is too large."));
     let bytes = std::fs::read(path).context(tr!("Couldn't read the file"))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -137,7 +137,7 @@ mod tests {
     }
     #[test]
     fn a_file_is_never_written_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let name = |n: &str| dir.path().join(n);
         assert_eq!(free_name(dir.path(), "a.json"), name("a.json"));
         std::fs::write(name("a.json"), "1").unwrap();
@@ -148,7 +148,7 @@ mod tests {
     /// Regression: a subtitle file beside a film was never looked at.
     #[test]
     fn the_subtitles_beside_a_film_are_found() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let put = |name: &str| std::fs::write(dir.path().join(name), b"x").unwrap();
         for name in ["Film.mkv", "Film 2.srt", "Another.it.srt", "Film.nfo"] {
             put(name);

@@ -14,6 +14,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
+use veylo_base::log;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;

@@ -43,12 +43,12 @@ impl OpenTicket {
     /// when the source opened all the same.
     pub fn open<T>(
         &self,
-        open: impl FnOnce(CancelToken) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        open: impl FnOnce(CancelToken) -> veylo_base::error::Result<T>,
+    ) -> veylo_base::error::Result<T> {
         let token = CancelToken::new();
         {
             let mut t = self.lock();
-            anyhow::ensure!(!t.cancelled, "open cancelled");
+            veylo_base::ensure!(!t.cancelled, "open cancelled");
             t.opening = Some(token.clone());
         }
         let opened = open(token);
@@ -57,7 +57,7 @@ impl OpenTicket {
             t.opening = None;
             t.cancelled
         };
-        anyhow::ensure!(!cancelled, "open cancelled");
+        veylo_base::ensure!(!cancelled, "open cancelled");
         opened
     }
 

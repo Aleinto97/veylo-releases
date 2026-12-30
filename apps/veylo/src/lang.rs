@@ -102,11 +102,11 @@ fn locale() -> Option<String> {
     {
         return Some(menus);
     }
-    sys_locale::get_locale()
+    crate::system::language()
 }
 #[cfg(any(feature = "webos", test))]
 fn of_television(info: &str) -> Option<String> {
-    let info: serde_json::Value = serde_json::from_str(info).ok()?;
+    let info: veylo_base::json::Value = veylo_base::json::from_str(info).ok()?;
     Some(info["localeInfo"]["locales"]["UI"].as_str()?.to_owned())
 }
 

@@ -2289,7 +2289,7 @@ mod tests {
         }
     }
     fn series() -> Film {
-        let v = serde_json::json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad", "background": "https://example.invalid/hero.jpg"});
+        let v = veylo_base::json!({"id": "tt0903747", "type": "series", "name": "Breaking Bad", "background": "https://example.invalid/hero.jpg"});
         Arc::new(Media::from_json(&v, "test").unwrap())
     }
     #[test]

@@ -12,13 +12,13 @@ use crate::{
         Lineup, Link, PlayerAction, Session,
     },
 };
-use crossbeam_channel::{Receiver, Sender};
 use egui::*;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
+use veylo_base::channel::{self, Receiver, Sender};
 type Film = Arc<Media>;
 type Films = Vec<Film>;
 /// Home's shelves by their place: the name of each and its titles.
@@ -456,7 +456,7 @@ impl Theatre {
     }
 }
 /// What the theatre says when a clip could not be resolved (YouTube's reason stays verbatim).
-fn trailer_error(e: &anyhow::Error) -> String {
+fn trailer_error(e: &veylo_base::error::Error) -> String {
     let reason = backend::redact_diagnostic(&e.to_string());
     tr!("This trailer could not be loaded. {reason}")
 }
@@ -888,7 +888,7 @@ impl App {
         #[cfg(any(windows, target_os = "linux"))]
         crate::instance::open();
         view::setup(&cc.egui_ctx);
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         let jobs = Jobs(tx, cc.egui_ctx.clone());
         #[cfg(target_os = "android")]
         {
@@ -3802,7 +3802,7 @@ mod tests {
 
     #[test]
     fn a_trailer_error_keeps_youtubes_reason() {
-        let e = anyhow::anyhow!("YouTube returned LOGIN_REQUIRED: Sign in to confirm your age");
+        let e = veylo_base::error!("YouTube returned LOGIN_REQUIRED: Sign in to confirm your age");
         assert_eq!(
             trailer_error(&e),
             "This trailer could not be loaded. YouTube returned LOGIN_REQUIRED: Sign in to confirm your age"
@@ -3825,12 +3825,12 @@ mod tests {
 
     #[test]
     fn play_is_known_ahead_for_films_and_series_under_way() {
-        let media = |v: serde_json::Value| {
+        let media = |v: veylo_base::json::Value| {
             Media::from_json(&v, "https://example.invalid/manifest.json").unwrap()
         };
-        let film = media(serde_json::json!({"id": "tt1160419", "type": "movie"}));
+        let film = media(veylo_base::json!({"id": "tt1160419", "type": "movie"}));
         assert_eq!(play_video_ahead(&film).as_deref(), Some("tt1160419"));
-        let fresh = media(serde_json::json!({"id": "tt11280740", "type": "series"}));
+        let fresh = media(veylo_base::json!({"id": "tt11280740", "type": "series"}));
         assert_eq!(
             play_video_ahead(&fresh),
             None,
@@ -3841,7 +3841,7 @@ mod tests {
     #[test]
     fn film_key_matches_media_key_and_reuses_its_buffer() {
         let m = Media::from_json(
-            &serde_json::json!({"id": "tt0903747", "type": "series"}),
+            &veylo_base::json!({"id": "tt0903747", "type": "series"}),
             "https://example.invalid/manifest.json",
         )
         .unwrap();
@@ -3849,12 +3849,12 @@ mod tests {
         let at = buf.as_ptr();
         assert_eq!(film_key(&mut buf, &m), m.key());
         let other =
-            Media::from_json(&serde_json::json!({"id": "tt1", "type": "movie"}), "test").unwrap();
+            Media::from_json(&veylo_base::json!({"id": "tt1", "type": "movie"}), "test").unwrap();
         assert_eq!(film_key(&mut buf, &other), other.key());
         assert_eq!(buf.as_ptr(), at, "the scratch buffer is written in place");
     }
 
-    fn film_of(v: serde_json::Value) -> Film {
+    fn film_of(v: veylo_base::json::Value) -> Film {
         Arc::new(Media::from_json(&v, "https://example.invalid/manifest.json").unwrap())
     }
 
@@ -3885,7 +3885,7 @@ mod tests {
     #[test]
     fn a_shelf_whose_service_failed_stays_as_it_was() {
         let row = |name: &str, id: &str| {
-            let film = film_of(serde_json::json!({"id": id, "type": "movie"}));
+            let film = film_of(veylo_base::json!({"id": id, "type": "movie"}));
             (name.to_owned(), vec![film])
         };
         let before = Rows::from([
@@ -3943,7 +3943,7 @@ mod tests {
 
     #[test]
     fn a_downloaded_episode_says_which_one_it_is() {
-        let show = serde_json::json!({"id": "tt0386676", "type": "series", "releaseInfo": "2005"});
+        let show = veylo_base::json!({"id": "tt0386676", "type": "series", "releaseInfo": "2005"});
         let show = film_of(show);
         assert_eq!(download_words(&show, "tt0386676:2:4", None), "S2 E4");
         let meta = TitleMeta {
@@ -3962,7 +3962,7 @@ mod tests {
         let words = download_words(&show, "tt0386676:2:4", Some(&meta));
         assert_eq!(words, "S2 E4 \u{b7} The Fire");
         let film =
-            film_of(serde_json::json!({"id": "tt1", "type": "movie", "releaseInfo": "1999"}));
+            film_of(veylo_base::json!({"id": "tt1", "type": "movie", "releaseInfo": "1999"}));
         assert_eq!(download_words(&film, "tt1", None), "1999");
     }
 
@@ -3970,7 +3970,7 @@ mod tests {
     #[test]
     fn a_file_with_a_name_that_is_no_text_opens() {
         use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.mkv"));
         std::fs::write(&odd, b"film").unwrap();
         let address = local_address(&odd).unwrap();

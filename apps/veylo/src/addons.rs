@@ -7,10 +7,11 @@
 //! stays masked in the UI, stored only in the app's private folder, and is never logged or put in
 //! errors.
 use crate::backend::{self, exec, on_runtime, s};
-use anyhow::{bail, ensure, Result};
-use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use veylo_base::error::{bail, ensure, Result};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 // ---------------------------------------------------------------- languages
 
@@ -470,8 +471,7 @@ const REMOVED_LIMIT: usize = 200;
 
 /// An add-on's link, told apart without keeping it: a link can carry a token.
 pub fn link_tag(url: &str) -> String {
-    use sha2::{Digest, Sha256};
-    crate::hex(&Sha256::digest(url.as_bytes()))[..40].to_owned()
+    crate::hex(&crate::secrets::sha256(url.as_bytes()))[..40].to_owned()
 }
 
 fn remember_removed(store: &mut Store, tag: &str) {
@@ -488,7 +488,7 @@ fn store_path() -> std::path::PathBuf {
 fn load() -> Store {
     let v: Value = std::fs::read_to_string(store_path())
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|t| json::from_str(&t).ok())
         .unwrap_or_default();
     let seen = v["seen"]
         .as_object()
@@ -848,7 +848,7 @@ pub fn normalize_custom_addon_url(raw: &str) -> Result<String> {
     } else {
         trimmed.to_owned()
     };
-    let wrong = || anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL."));
+    let wrong = || veylo_base::error!(tr!("That doesn't look like a valid add-on URL."));
     let parsed = url::Url::parse(&normalized).map_err(|_| wrong())?;
     let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
@@ -900,16 +900,16 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
                     .ok()
             })
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!(tr!("Couldn't prepare the add-on check.")))?;
+            .ok_or_else(|| veylo_base::error!(tr!("Couldn't prepare the add-on check.")))?;
         let mut current = url::Url::parse(&fetch_url)
-            .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid add-on URL.")))?;
+            .map_err(|_| veylo_base::error!(tr!("That doesn't look like a valid add-on URL.")))?;
         let mut resp = None;
         for hop in 0..=3 {
             let r = client
                 .get(current.clone())
                 .send()
                 .await
-                .map_err(|_| anyhow::anyhow!(tr!("Couldn't reach that add-on server.")))?;
+                .map_err(|_| veylo_base::error!(tr!("Couldn't reach that add-on server.")))?;
             if r.status().is_redirection() {
                 ensure!(hop < 3, tr!("That add-on link redirected too many times."));
                 let loc = r
@@ -917,10 +917,10 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| {
-                        anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
+                        veylo_base::error!(tr!("That add-on server sent an invalid redirect."))
                     })?;
                 let next = current.join(loc).map_err(|_| {
-                    anyhow::anyhow!(tr!("That add-on server sent an invalid redirect."))
+                    veylo_base::error!(tr!("That add-on server sent an invalid redirect."))
                 })?;
                 ensure!(
                     veylo_http::may_follow(&current, &next),
@@ -933,7 +933,7 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
             break;
         }
         let mut resp =
-            resp.ok_or_else(|| anyhow::anyhow!(tr!("Couldn't reach that add-on server.")))?;
+            resp.ok_or_else(|| veylo_base::error!(tr!("Couldn't reach that add-on server.")))?;
         ensure!(
             resp.status().is_success(),
             tr!("That add-on server didn't return a manifest.")
@@ -948,7 +948,7 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|_| anyhow::anyhow!(tr!("Couldn't finish reading that add-on manifest.")))?
+            .map_err(|_| veylo_base::error!(tr!("Couldn't finish reading that add-on manifest.")))?
         {
             ensure!(
                 body.len().saturating_add(chunk.len()) <= MAX_MANIFEST_BYTES,
@@ -956,8 +956,9 @@ pub async fn preview_manifest(raw: &str) -> Result<ManifestPreview> {
             );
             body.extend_from_slice(&chunk);
         }
-        serde_json::from_slice::<Value>(&body)
-            .map_err(|_| anyhow::anyhow!(tr!("That link didn't return a valid Stremio manifest.")))
+        json::from_slice::<Value>(&body).map_err(|_| {
+            veylo_base::error!(tr!("That link didn't return a valid Stremio manifest."))
+        })
     })
     .await??;
     let name = s(&v, "name");
@@ -994,7 +995,7 @@ pub async fn install_custom(raw: String) -> Result<String> {
     let addon = exec(json!({"op":"install_addon","url":url}))
         .await
         .map_err(|e| {
-            anyhow::anyhow!(if e.to_string() == rustmedia_core::NEEDS_SETUP {
+            veylo_base::error!(if e.to_string() == rustmedia_core::NEEDS_SETUP {
                 tr!("This add-on has to be set up first, on its own page. Then install the link it gives you.")
             } else {
                 tr!("That add-on couldn't be installed. Check the link and your connection.")
@@ -1040,7 +1041,7 @@ pub async fn export_bundle() -> Result<(usize, String)> {
         "veylo_addons_bundle": 1,
         "addons": urls.iter().map(|u| json!({"transportUrl": u})).collect::<Vec<_>>(),
     });
-    let text = serde_json::to_string_pretty(&payload)?;
+    let text = json::to_string_pretty(&payload);
     let _ = backend::write_private_file(
         &backend::backend_data_dir().join("veylo-addons-bundle.json"),
         text.as_bytes(),
@@ -1061,7 +1062,7 @@ pub fn parse_bundle_urls(raw: &str) -> Vec<String> {
             }
         }
     };
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+    if let Ok(v) = json::from_str::<Value>(trimmed) {
         let items = v
             .as_array()
             .or_else(|| v["addons"].as_array())
@@ -1132,15 +1133,17 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
         tr!("Enter your Stremio email and password.")
     );
     let urls: Vec<String> = on_runtime(async move {
+        use veylo_http::json::{read, tell};
         let http = backend::backend_http();
-        let login_resp = http
+        let login = http
             .post("https://api.strem.io/api/login")
-            .timeout(std::time::Duration::from_secs(15))
-            .json(&json!({"type": "Login", "email": email, "password": password}))
+            .timeout(std::time::Duration::from_secs(15));
+        let said = json!({"type": "Login", "email": email, "password": password});
+        let login_resp = tell(login, &said)
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!(tr!("Couldn't reach Stremio's account server.")))?;
-        let login_json: Value = login_resp.json().await.unwrap_or_default();
+            .map_err(|_| veylo_base::error!(tr!("Couldn't reach Stremio's account server.")))?;
+        let login_json: Value = read(login_resp).await.unwrap_or_default();
         if let Some(err) = login_json["error"]["message"].as_str() {
             let err: String = err.chars().take(120).collect();
             bail!(tr!("Stremio sign-in failed: {err}"));
@@ -1153,21 +1156,20 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
             !auth_key.is_empty(),
             tr!("Stremio sign-in failed. Check your email and password.")
         );
-        let col_resp = http
+        let collection = http
             .post("https://api.strem.io/api/addonCollectionGet")
-            .timeout(std::time::Duration::from_secs(15))
-            .json(&json!({"type": "AddonCollectionGet", "authKey": auth_key, "update": true}))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(tr!("Couldn't fetch your Stremio add-on collection.")))?;
-        let col_json: Value = col_resp.json().await.unwrap_or_default();
+            .timeout(std::time::Duration::from_secs(15));
+        let said = json!({"type": "AddonCollectionGet", "authKey": auth_key, "update": true});
+        let col_resp = tell(collection, &said).send().await.map_err(|_| {
+            veylo_base::error!(tr!("Couldn't fetch your Stremio add-on collection."))
+        })?;
+        let col_json: Value = read(col_resp).await.unwrap_or_default();
         // Best-effort logout so the temporary authKey is invalidated immediately.
-        let _ = http
+        let logout = http
             .post("https://api.strem.io/api/logout")
-            .timeout(std::time::Duration::from_secs(5))
-            .json(&json!({"type": "Logout", "authKey": auth_key}))
-            .send()
-            .await;
+            .timeout(std::time::Duration::from_secs(5));
+        let said = json!({"type": "Logout", "authKey": auth_key});
+        let _ = tell(logout, &said).send().await;
         let list = col_json["result"]["addons"]
             .as_array()
             .cloned()
@@ -1176,7 +1178,7 @@ pub async fn import_from_stremio(email: String, password: String) -> Result<(usi
         for item in list {
             urls.extend(item["transportUrl"].as_str().and_then(from_account));
         }
-        Ok::<Vec<String>, anyhow::Error>(urls)
+        Ok::<Vec<String>, veylo_base::error::Error>(urls)
     })
     .await??;
     ensure!(
@@ -1223,7 +1225,7 @@ impl DirectoryEntry {
 pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
     let trimmed = raw_url.trim().to_owned();
     let parsed = url::Url::parse(&trimmed)
-        .map_err(|_| anyhow::anyhow!(tr!("That doesn't look like a valid directory URL.")))?;
+        .map_err(|_| veylo_base::error!(tr!("That doesn't look like a valid directory URL.")))?;
     let is_local = rustmedia_core::is_loopback(&parsed);
     ensure!(
         parsed.scheme() == "https" || (parsed.scheme() == "http" && is_local),
@@ -1235,7 +1237,7 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
             .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!(tr!("Couldn't reach that directory URL.")))?;
+            .map_err(|_| veylo_base::error!(tr!("Couldn't reach that directory URL.")))?;
         ensure!(
             resp.status().is_success(),
             tr!("That directory server returned an error.")
@@ -1244,8 +1246,10 @@ pub async fn fetch_directory(raw_url: String) -> Result<Vec<DirectoryEntry>> {
         let sent = veylo_http::packed::read(resp, LIMIT).await;
         let text = sent.and_then(|s| s.open(LIMIT));
         text.filter(|t| !veylo_http::packed::is_overgrown(t))
-            .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
-            .ok_or_else(|| anyhow::anyhow!(tr!("That URL didn't return a valid JSON directory.")))
+            .and_then(|t| json::from_slice::<Value>(&t).ok())
+            .ok_or_else(|| {
+                veylo_base::error!(tr!("That URL didn't return a valid JSON directory."))
+            })
     })
     .await??;
     let arr = v
@@ -1314,7 +1318,7 @@ pub async fn for_handoff(pending: &[String]) -> Result<Value> {
     let v = exec(json!({"op":"addons"})).await?;
     let installed = v["addons"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!(tr!("Your add-ons could not be read.")))?;
+        .ok_or_else(|| veylo_base::error!(tr!("Your add-ons could not be read.")))?;
     Ok(handoff(installed, pending, &load()))
 }
 

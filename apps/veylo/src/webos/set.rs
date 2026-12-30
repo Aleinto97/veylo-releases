@@ -1,9 +1,10 @@
 //! What this television is: LG's configuration service says which HDR its panel shows (it answers
 //! LG's own script for web apps the same).
 
-use serde_json::{json, Value};
 use std::ffi::{c_void, CStr};
 use std::sync::OnceLock;
+use veylo_base::json;
+use veylo_base::json::Value;
 
 use super::log_line;
 use super::luna::{send, words_of};

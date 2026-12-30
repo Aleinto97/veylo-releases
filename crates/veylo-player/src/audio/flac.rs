@@ -9,6 +9,7 @@
 
 use super::crc::crc16;
 use crate::{AudioFrame, PlayerError, Result};
+use veylo_base::log;
 
 /// Why a frame cannot be decoded (logged, then played as silence).
 type Res<T> = std::result::Result<T, &'static str>;

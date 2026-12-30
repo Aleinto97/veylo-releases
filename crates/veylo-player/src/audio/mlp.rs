@@ -21,6 +21,7 @@
 
 use super::mix::{layout, Pos};
 use crate::{AudioFrame, PlayerError, Result};
+use veylo_base::log;
 
 /// Coded channels in one substream.
 const MAX_CHANNELS: usize = 8;

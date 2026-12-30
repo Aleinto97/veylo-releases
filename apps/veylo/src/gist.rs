@@ -8,8 +8,8 @@ use crate::{
     picks_metadata::clean,
     picks_rules as rules,
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
 use std::sync::{Arc, LazyLock};
+use veylo_base::base64;
 pub use veylo_gist::near;
 use veylo_gist::{unit, Gist, Row, Space, D};
 
@@ -90,10 +90,10 @@ pub fn pack(row: &Row) -> String {
     let bytes = row
         .iter()
         .flat_map(|x| ((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
-    STANDARD.encode(bytes.collect::<Vec<u8>>())
+    base64::encode(bytes.collect::<Vec<u8>>())
 }
 pub fn unpack(text: &str) -> Option<Vector> {
-    let bytes = STANDARD.decode(text).ok()?;
+    let bytes = base64::decode(text)?;
     if bytes.len() != D * 2 {
         return None;
     }
@@ -107,7 +107,7 @@ pub fn unpack(text: &str) -> Option<Vector> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use veylo_base::json;
 
     fn title(id: &str, name: &str, description: &str) -> Media {
         let raw = json!({"id": id, "type": "movie", "name": name, "description": description});
@@ -194,6 +194,6 @@ mod tests {
         for bad in ["AAAA", "not base64!", ""] {
             assert_eq!(unpack(bad), None);
         }
-        assert_eq!(unpack(&STANDARD.encode([0; D * 2])), None, "no length");
+        assert_eq!(unpack(&base64::encode([0; D * 2])), None, "no length");
     }
 }

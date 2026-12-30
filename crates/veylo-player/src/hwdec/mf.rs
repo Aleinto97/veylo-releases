@@ -28,8 +28,8 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use veylo_base::{library::Library, log};
 
-use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, GUID, HRESULT, PWSTR};
 use windows::Win32::Foundation::{E_UNEXPECTED, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D11::{
@@ -142,8 +142,6 @@ type MfCreateDxgiDeviceManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut
 
 /// The `mfplat.dll` entry points this backend uses, resolved once.
 struct MfApi {
-    /// Keeps the module mapped for the process lifetime.
-    _lib: Library,
     create_media_type: MfCreateObjectFn,
     create_sample: MfCreateObjectFn,
     create_memory_buffer: MfCreateMemoryBufferFn,
@@ -167,27 +165,16 @@ impl MfApi {
         ensure_com();
         // SAFETY: loading a system DLL from System32 only; its DllMain is
         // Microsoft's own.
-        let lib = unsafe { Library::load_with_flags("mfplat.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
-            .map_err(|e| format!("mfplat.dll: {e}"))?;
+        let lib = unsafe { Library::open("mfplat.dll") }?;
         // SAFETY: the symbol types match the documented mfplat.h prototypes.
         unsafe {
-            fn sym<T: Copy>(lib: &Library, name: &[u8]) -> std::result::Result<T, String> {
-                // SAFETY: forwarded from the caller (matching prototype).
-                unsafe { lib.get::<T>(name) }.map(|s| *s).map_err(|e| {
-                    format!(
-                        "{}: {e}",
-                        String::from_utf8_lossy(name.strip_suffix(b"\0").unwrap_or(name))
-                    )
-                })
-            }
-            let startup: MfStartupFn = sym(&lib, b"MFStartup\0")?;
+            let startup: MfStartupFn = lib.get("MFStartup")?;
             let api = MfApi {
-                create_media_type: sym(&lib, b"MFCreateMediaType\0")?,
-                create_sample: sym(&lib, b"MFCreateSample\0")?,
-                create_memory_buffer: sym(&lib, b"MFCreateMemoryBuffer\0")?,
-                enum_ex: sym(&lib, b"MFTEnumEx\0")?,
-                create_dxgi_device_manager: sym(&lib, b"MFCreateDXGIDeviceManager\0").ok(),
-                _lib: lib,
+                create_media_type: lib.get("MFCreateMediaType")?,
+                create_sample: lib.get("MFCreateSample")?,
+                create_memory_buffer: lib.get("MFCreateMemoryBuffer")?,
+                enum_ex: lib.get("MFTEnumEx")?,
+                create_dxgi_device_manager: lib.get("MFCreateDXGIDeviceManager").ok(),
             };
             // Never shut down: decoders may live on any thread until exit.
             startup(MF_VERSION, MFSTARTUP_LITE)

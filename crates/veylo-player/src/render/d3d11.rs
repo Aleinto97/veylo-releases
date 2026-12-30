@@ -26,8 +26,8 @@
 use std::ffi::{c_void, CStr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use veylo_base::{library::Library, log};
 
-use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::core::{Interface, BOOL, HRESULT, PCSTR};
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
@@ -141,24 +141,7 @@ type D3dCompileFn = unsafe extern "system" fn(
     *mut *mut c_void,
 ) -> HRESULT;
 
-/// A System32 DLL kept loaded for the process lifetime plus one entry point.
-struct Loaded<T> {
-    _lib: Library,
-    func: T,
-}
-
-fn load_system<T: Copy>(dll: &str, symbol: &[u8]) -> std::result::Result<Loaded<T>, String> {
-    // SAFETY: Microsoft system DLLs from System32 only; the caller's `T`
-    // matches the documented prototype.
-    unsafe {
-        let lib = Library::load_with_flags(dll, LOAD_LIBRARY_SEARCH_SYSTEM32)
-            .map_err(|e| format!("{dll}: {e}"))?;
-        let func = *lib.get::<T>(symbol).map_err(|e| format!("{dll}: {e}"))?;
-        Ok(Loaded { _lib: lib, func })
-    }
-}
-
-static COMPILER: OnceLock<std::result::Result<Loaded<D3dCompileFn>, String>> = OnceLock::new();
+static COMPILER: OnceLock<std::result::Result<D3dCompileFn, String>> = OnceLock::new();
 /// Compiled shader bytecode per target profile (`vs_5_0`, `ps_4_0`, ...)
 /// and pixel-shader specialisation ([`PsFeatures`]).
 static BYTECODE: Mutex<Vec<(BytecodeKey, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -267,7 +250,8 @@ fn compile(entry: &str, target: &'static str, features: PsFeatures) -> Result<Ve
         return Ok(code.clone());
     }
     let compiler = COMPILER
-        .get_or_init(|| load_system::<D3dCompileFn>("d3dcompiler_47.dll", b"D3DCompile\0"))
+        // SAFETY: Microsoft's own library, from System32 only, and the function's documented prototype.
+        .get_or_init(|| unsafe { Library::open("d3dcompiler_47.dll")?.get("D3DCompile") })
         .as_ref()
         .map_err(|e| PlayerError::Render(format!("HLSL compiler unavailable: {e}")))?;
     let entry_c = format!("{entry}\0");
@@ -290,7 +274,7 @@ fn compile(entry: &str, target: &'static str, features: PsFeatures) -> Result<Ve
     // SAFETY: D3DCompile reads the source and NUL-terminated names and
     // returns owned blobs.
     let hr = unsafe {
-        (compiler.func)(
+        compiler(
             HLSL.as_ptr().cast(),
             HLSL.len(),
             PCSTR(c"veylo_video.hlsl".as_ptr().cast()),

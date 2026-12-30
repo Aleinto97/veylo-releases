@@ -219,7 +219,7 @@ mod tests {
     use super::*;
 
     fn series(last: &str) -> Media {
-        let v = serde_json::json!({
+        let v = veylo_base::json!({
             "id": "tt9", "type": "series", "name": "S", "video_id": last, "video_watched": true,
         });
         Media::from_json(&v, "x").unwrap()

@@ -3,9 +3,9 @@
 //! somebody else is asked first. Kept apart, each one's library, add-ons, taste and scenes wait
 //! in a folder of their own (`libraries/<account>`) until that account is back.
 use super::{account::uid_tag, read_json, write_private_file};
-use anyhow::{Context, Result};
-use serde_json::json;
 use std::path::{Path, PathBuf};
+use veylo_base::error::{Context, Result};
+use veylo_base::json;
 
 const OWNER_FILE: &str = "library-owner.json";
 /// The same, of the store alone: a version from before it does not know this file (see [`sort_out`]).
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn each_accounts_library_waits_for_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
@@ -136,7 +136,7 @@ mod tests {
     }
     #[test]
     fn a_store_goes_with_its_owner_when_an_older_version_changed_them() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = veylo_base::temp::folder().unwrap();
         let dir = dir.path();
         let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();

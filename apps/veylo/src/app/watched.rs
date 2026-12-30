@@ -439,7 +439,7 @@ mod tests {
     fn marks_persist_through_the_store() {
         let _ = crate::init_test_backend();
         let media = crate::backend::Media::from_json(
-            &serde_json::json!({"id": "tt0903747", "type": "series", "name": "Test Series"}),
+            &veylo_base::json!({"id": "tt0903747", "type": "series", "name": "Test Series"}),
             "https://v3-cinemeta.strem.io/manifest.json",
         )
         .unwrap();

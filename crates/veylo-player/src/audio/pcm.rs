@@ -1,6 +1,7 @@
 //! Pure-Rust PCM decoding: every [`PcmFormat`] to interleaved f32.
 
 use crate::{AudioFrame, PcmFormat};
+use veylo_base::log;
 
 /// Packets are emitted in slices of at most this many frames, so one huge
 /// PCM packet never becomes one huge queue push.

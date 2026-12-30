@@ -99,7 +99,7 @@ async fn upload_fields(fields: Value) -> Result<()> {
     // Signed-out fallback: brief anonymous session -> create-only `diagnostics/{id}` -> clean up.
     let anon = account::anon_sign_up_pub().await?;
     let token = s(&anon, "idToken");
-    anyhow::ensure!(!token.is_empty(), "No telemetry session");
+    veylo_base::ensure!(!token.is_empty(), "No telemetry session");
     let signed_in = account::signed_in_at(&token).unwrap_or(0);
     let doc_id = passing_report_id(signed_in, &s(&anon, "localId"));
     let doc_path = format!("{base}/diagnostics/{doc_id}");

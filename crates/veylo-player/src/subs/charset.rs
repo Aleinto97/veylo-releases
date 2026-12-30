@@ -3,12 +3,8 @@
 //! East Asian multi-byte encodings. A heuristic: it looks at how plausible
 //! the decoded letters are, not at a language the file never declares.
 
-use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use encoding_rs::{
-    Encoding, BIG5, EUC_KR, GB18030, ISO_8859_13, ISO_8859_2, ISO_8859_4, SHIFT_JIS, WINDOWS_1250,
-    WINDOWS_1251, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257,
-    WINDOWS_1258,
-};
+use veylo_base::letters::charset::Charset::{self, *};
+use veylo_base::letters::tongue;
 
 /// How many bytes of a file the detection looks at.
 const SAMPLE: usize = 256 * 1024;
@@ -65,24 +61,20 @@ pub(super) fn damaged_utf8(bytes: &[u8]) -> Option<String> {
 
 /// Letters that are frequent in a code page's languages and tell it apart
 /// from the other pages reading the same bytes (detection only).
-fn telltale(encoding: &'static Encoding) -> &'static str {
-    if encoding == WINDOWS_1251 {
-        "оеаинтсрвл"
-    } else if encoding == WINDOWS_1253 {
-        "αοιετσνηάέίό"
-    } else if encoding == WINDOWS_1255 {
-        "יוהאלמרבנת"
-    } else {
-        "اليمونهرتب"
+fn telltale(charset: Charset) -> &'static str {
+    match charset {
+        Windows1251 => "оеаинтсрвл",
+        Windows1253 => "αοιετσνηάέίό",
+        Windows1255 => "יוהאלמרבנת",
+        _ => "اليمونهرتب",
     }
 }
 
-/// How many of the high bytes of `sample` read as `encoding`'s telltale
+/// How many of the high bytes of `sample` read as `charset`'s telltale
 /// letters, and their share of all high bytes.
-fn telltale_share(encoding: &'static Encoding, sample: &[u8], high: usize) -> (usize, f64) {
-    let (text, _) = encoding.decode_without_bom_handling(sample);
-    let letters = telltale(encoding);
-    let hits = text
+fn telltale_share(charset: Charset, sample: &[u8], high: usize) -> (usize, f64) {
+    let letters = telltale(charset);
+    let hits = (charset.decode(sample))
         .chars()
         .filter(|c| !c.is_ascii() && letters.contains(*c))
         .count();
@@ -92,7 +84,7 @@ fn telltale_share(encoding: &'static Encoding, sample: &[u8], high: usize) -> (u
 /// The legacy encoding `bytes` (not valid UTF-8, no byte order mark) most
 /// plausibly use; `None` when nothing stands out, which means
 /// Windows-1252.
-pub(super) fn legacy_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+pub(super) fn legacy_encoding(bytes: &[u8]) -> Option<Charset> {
     let sample = &bytes[..bytes.len().min(SAMPLE)];
     let high = sample.iter().filter(|&&b| b >= 0x80).count();
     if high == 0 {
@@ -103,36 +95,23 @@ pub(super) fn legacy_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
     if high * 100 >= (high + letters) * 40 {
         // Most letters are high bytes: a non-Latin script in a single-byte
         // page, or East Asian text in a multi-byte one.
-        let mut best: Option<(&'static Encoding, f64)> = None;
-        for encoding in [WINDOWS_1251, WINDOWS_1253, WINDOWS_1255, WINDOWS_1256] {
-            let (hits, share) = telltale_share(encoding, sample, high);
+        let mut best: Option<(Charset, f64)> = None;
+        for charset in [Windows1251, Windows1253, Windows1255, Windows1256] {
+            let (hits, share) = telltale_share(charset, sample, high);
             if hits >= 2 && best.is_none_or(|(_, b)| share > b) {
-                best = Some((encoding, share));
+                best = Some((charset, share));
             }
         }
-        if let Some((encoding, _)) = best.filter(|&(_, s)| s >= 0.35) {
-            return Some(encoding);
+        if let Some((charset, _)) = best.filter(|&(_, s)| s >= 0.35) {
+            return Some(charset);
         }
-        if let Some(encoding) = cjk_encoding(sample) {
-            return Some(encoding);
+        if let Some(charset) = cjk_encoding(sample) {
+            return Some(charset);
         }
     }
 
     // Latin scripts share most of their bytes: which letters stand beside which tells them apart.
-    // (Not without a few of them: a name or two in an English film may be of any language.)
-    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
-    detector.feed(sample, true);
-    let guess = detector.guess(None, Utf8Detection::Deny);
-    let latin = [
-        WINDOWS_1250,
-        ISO_8859_2,
-        WINDOWS_1254,
-        WINDOWS_1257,
-        WINDOWS_1258,
-        ISO_8859_4,
-        ISO_8859_13,
-    ];
-    (latin.contains(&guess)).then_some(guess)
+    Some(tongue::page_of(sample)).filter(|page| *page != Windows1252)
 }
 
 /// CJK punctuation and full-width forms, which Asian text is full of.
@@ -152,13 +131,9 @@ fn is_hangul(c: char) -> bool {
     matches!(c as u32, 0xAC00..=0xD7A3 | 0x3130..=0x318F) || is_cjk_punctuation(c)
 }
 
-fn cjk_encoding(sample: &[u8]) -> Option<&'static Encoding> {
-    // (encoding, accepts) in order of preference when several decode.
-    let decode = |encoding: &'static Encoding| {
-        encoding
-            .decode_without_bom_handling_and_without_replacement(sample)
-            .map(|t| t.into_owned())
-    };
+fn cjk_encoding(sample: &[u8]) -> Option<Charset> {
+    // In order of preference when several decode.
+    let decode = |charset: Charset| charset.decode_strictly(sample);
     let ratio = |text: &str, class: fn(char) -> bool| {
         let (mut total, mut hits) = (0usize, 0usize);
         for c in text.chars().filter(|c| !c.is_ascii() && !c.is_whitespace()) {
@@ -167,24 +142,24 @@ fn cjk_encoding(sample: &[u8]) -> Option<&'static Encoding> {
         }
         (total, hits)
     };
-    if let Some(text) = decode(SHIFT_JIS) {
+    if let Some(text) = decode(ShiftJis) {
         let (total, kana_or_han) = ratio(&text, |c| is_kana(c) || is_han(c));
         let kana = text
             .chars()
             .filter(|&c| is_kana(c) && !is_cjk_punctuation(c))
             .count();
         if total >= 2 && kana > 0 && kana_or_han * 100 >= total * 95 {
-            return Some(SHIFT_JIS);
+            return Some(ShiftJis);
         }
     }
-    if let Some(text) = decode(EUC_KR) {
+    if let Some(text) = decode(EucKr) {
         let (total, hangul) = ratio(&text, is_hangul);
         if total >= 2 && hangul * 100 >= total * 90 {
-            return Some(EUC_KR);
+            return Some(EucKr);
         }
     }
-    let gb = decode(GB18030);
-    let big5 = decode(BIG5);
+    let gb = decode(Gb18030);
+    let big5 = decode(Big5);
     let han_ok = |text: &Option<String>| {
         text.as_ref().is_some_and(|t| {
             let (total, hits) = ratio(t, is_han);
@@ -200,13 +175,13 @@ fn cjk_encoding(sample: &[u8]) -> Option<&'static Encoding> {
                 .filter(|w| w[0] >= 0xA1 && (0x40..=0x7E).contains(&w[1]))
                 .count();
             Some(if low_trails * 10 >= sample.len() / 20 {
-                BIG5
+                Big5
             } else {
-                GB18030
+                Gb18030
             })
         }
-        (true, false) => Some(GB18030),
-        (false, true) => Some(BIG5),
+        (true, false) => Some(Gb18030),
+        (false, true) => Some(Big5),
         _ => None,
     }
 }
@@ -220,10 +195,8 @@ mod tests {
         format!("1\n00:00:01,000 --> 00:00:03,000\n{text}\n\n2\n00:00:04,000 --> 00:00:06,000\n{text}\n")
     }
 
-    fn encoded(encoding: &'static Encoding, text: &str) -> Vec<u8> {
-        let (bytes, _, unmappable) = encoding.encode(text);
-        assert!(!unmappable, "{text:?}");
-        bytes.into_owned()
+    fn encoded(charset: Charset, text: &str) -> Vec<u8> {
+        charset.encode(text).unwrap()
     }
 
     #[test]
@@ -241,36 +214,36 @@ mod tests {
 
     #[test]
     fn legacy_code_pages_are_told_apart() {
-        let cases: [(&'static Encoding, &str); 8] = [
+        let cases: [(Charset, &str); 8] = [
             (
-                WINDOWS_1251,
+                Windows1251,
                 "Привет, как дела? Это тестовый субтитр для проверки.",
             ),
             (
-                WINDOWS_1250,
+                Windows1250,
                 "Zażółć gęślą jaźń, święty Mikołaju, dobry wieczór.",
             ),
             (
-                WINDOWS_1253,
+                Windows1253,
                 "Καλημέρα κόσμε, αυτό είναι ένας υπότιτλος δοκιμής.",
             ),
             (
-                SHIFT_JIS,
+                ShiftJis,
                 "こんにちは、これはテスト用の字幕です。ありがとう。",
             ),
-            (EUC_KR, "안녕하세요, 이것은 시험용 자막입니다. 감사합니다."),
-            (GB18030, "你好，这是一个测试字幕。谢谢你的观看，再见。"),
-            (BIG5, "你好，這是一個測試字幕。謝謝你的觀看，再見。"),
+            (EucKr, "안녕하세요, 이것은 시험용 자막입니다. 감사합니다."),
+            (Gb18030, "你好，这是一个测试字幕。谢谢你的观看，再见。"),
+            (Big5, "你好，這是一個測試字幕。謝謝你的觀看，再見。"),
             (
-                WINDOWS_1254,
+                Windows1254,
                 "Günaydın, bu bir deneme altyazısıdır; çok teşekkürler.",
             ),
         ];
-        for (encoding, text) in cases {
+        for (charset, text) in cases {
             let file = srt(text);
-            let bytes = encoded(encoding, &file);
+            let bytes = encoded(charset, &file);
             assert!(std::str::from_utf8(&bytes).is_err() || file.is_ascii());
-            assert_eq!(decode_text(&bytes), file, "{}", encoding.name());
+            assert_eq!(decode_text(&bytes), file, "{}", charset.name());
         }
     }
 
@@ -286,7 +259,7 @@ mod tests {
             "Zażółć gęślą jaźń, święty Mikołaju, dobry wieczór.",
         ] {
             let file = srt(text);
-            assert_eq!(decode_text(&encoded(WINDOWS_1250, &file)), file);
+            assert_eq!(decode_text(&encoded(Windows1250, &file)), file);
         }
         for text in [
             "Hvar varstu? Ég er búinn að bíða í klukkutíma. Það er allt í lagi, þakka þér fyrir.",
@@ -299,7 +272,7 @@ mod tests {
             "Hvor var du? Jeg har ventet på dig længe, det gør ikke noget. Værsgo.",
         ] {
             let file = srt(text);
-            let bytes = encoded(encoding_rs::WINDOWS_1252, &file);
+            let bytes = encoded(Windows1252, &file);
             assert_eq!(decode_text(&bytes), file);
         }
     }
@@ -320,7 +293,7 @@ mod tests {
     #[test]
     fn western_text_stays_windows_1252() {
         let file = srt("Il était une fois, à Noël, un garçon très âgé.");
-        let bytes = encoded(encoding_rs::WINDOWS_1252, &file);
+        let bytes = encoded(Windows1252, &file);
         assert_eq!(legacy_encoding(&bytes), None);
         assert_eq!(decode_text(&bytes), file);
         // Pure ASCII has nothing to detect.

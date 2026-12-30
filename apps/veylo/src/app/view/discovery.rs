@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn minutes(value: &serde_json::Value) -> Option<u64> {
+pub(super) fn minutes(value: &veylo_base::json::Value) -> Option<u64> {
     if let Some(n) = value.as_u64() {
         return Some(n);
     }
@@ -3179,7 +3179,7 @@ mod tests {
     fn film(n: u32) -> Film {
         Arc::new(
             Media::from_json(
-                &serde_json::json!({"id": format!("tt{n}"), "type": "movie", "name": format!("Film {n}"), "addon_url": "https://catalog.invalid"}),
+                &veylo_base::json!({"id": format!("tt{n}"), "type": "movie", "name": format!("Film {n}"), "addon_url": "https://catalog.invalid"}),
                 "",
             )
             .unwrap(),
@@ -3266,7 +3266,7 @@ mod tests {
         let pool = [a.clone(), Arc::new(other), c];
         assert_eq!(names(duel.pair(&pool)), pair("Film 1", "Film 3"));
         let listed = |id: &str| {
-            let v = serde_json::json!({"id": id, "type": "movie", "name": "Dune", "releaseInfo": "2021"});
+            let v = veylo_base::json!({"id": id, "type": "movie", "name": "Dune", "releaseInfo": "2021"});
             Arc::new(Media::from_json(&v, "x").unwrap())
         };
         let mut pool = vec![];
@@ -3427,7 +3427,7 @@ mod tests {
             ("2h", Some(120)),
             ("unknown", None),
         ] {
-            assert_eq!(minutes(&serde_json::json!(s)), t);
+            assert_eq!(minutes(&veylo_base::json!(s)), t);
         }
     }
     #[test]

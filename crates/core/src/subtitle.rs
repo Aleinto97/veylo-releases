@@ -7,7 +7,7 @@
 //! Downloading and caching stay elsewhere; this module only turns subtitle
 //! bytes into timed text cues.
 
-use anyhow::{bail, Result};
+use veylo_base::error::{bail, Result};
 
 /// Whole-document bound in bytes. Subtitle files are small; larger input is
 /// hostile or not a subtitle at all (VLC applies a comparable sanity cap).

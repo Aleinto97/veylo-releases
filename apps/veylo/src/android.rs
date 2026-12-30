@@ -1,7 +1,6 @@
 //! NativeActivity entry point and private storage. No Java UI is involved: the activity is
 //! `dev.veylo.nativeapp.VeyloActivity` (android/java), a NativeActivity that also keeps the add-on
 //! link it was opened with. Also logcat, TV detection, in-app updates (VeyloUpdate.java) and links.
-use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -9,6 +8,7 @@ use std::{
         Mutex, OnceLock,
     },
 };
+use veylo_base::error::{Context, Result};
 use winit::platform::android::activity::AndroidApp;
 static FILES: OnceLock<PathBuf> = OnceLock::new();
 /// The activity, kept for questions about its window (see `probe`) and JNI calls. There is one for
@@ -327,7 +327,7 @@ pub fn install_update(apk: &Path) -> Result<String> {
         let status = env.cast_local::<jni::objects::JString>(status)?;
         status.try_to_string(env)
     })
-    .map_err(|_| anyhow::anyhow!(tr!("Couldn't start Android's installer")))
+    .map_err(|_| veylo_base::error!(tr!("Couldn't start Android's installer")))
 }
 
 /// How the last update ended after it was handed to Android, once; None while nothing went wrong.
@@ -645,7 +645,7 @@ fn window_insets(
 /// own, started from the activity on the calling thread (any thread; it is attached for the call).
 /// Only https addresses are sent; a Java exception (no browser) is cleared and returned as an error.
 pub fn open_url(url: &str) -> Result<()> {
-    anyhow::ensure!(
+    veylo_base::ensure!(
         crate::account::browser_url_ok(url),
         tr!("Not a web address")
     );
@@ -692,7 +692,7 @@ pub fn open_url(url: &str) -> Result<()> {
         )?;
         Ok(())
     })
-    .map_err(|_| anyhow::anyhow!(tr!("No browser could open the page")))
+    .map_err(|_| veylo_base::error!(tr!("No browser could open the page")))
 }
 
 /// Run a JNI block with the NativeActivity's local reference, clearing any Java exception on error.
@@ -702,7 +702,7 @@ pub(crate) fn with_activity<T>(
     let app = current_app().context("Activity unavailable")?;
     let vm_ptr = app.vm_as_ptr();
     let activity = app.activity_as_ptr();
-    anyhow::ensure!(
+    veylo_base::ensure!(
         !vm_ptr.is_null() && !activity.is_null(),
         "Activity unavailable"
     );
@@ -722,7 +722,7 @@ pub(crate) fn with_activity<T>(
         }
         out
     })
-    .map_err(|_| anyhow::anyhow!("Android system call failed"))
+    .map_err(|_| veylo_base::error!("Android system call failed"))
 }
 
 /// Writes a file into Downloads, where the viewer finds it. Where it is there.

@@ -1,7 +1,7 @@
 //! MediaCodec hardware decoding on Android.
 //!
 //! The NDK `AMediaCodec` API (`libmediandk.so`) is opened at run time with
-//! `libloading`, so the library is not in the binary's `NEEDED` list and
+//! our own `Library`, so the library is not in the binary's `NEEDED` list and
 //! the crate links against API 24 stubs; only symbols from API 21–26 are
 //! required (`AMediaFormat_getRect`, API 28, is optional). Format keys are
 //! plain string literals rather than the exported `AMEDIAFORMAT_KEY_*`
@@ -60,6 +60,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+use veylo_base::{library::Library, log};
 
 use super::android_image::{self, Acquired, HardwareBufferImage, ImageReader};
 use super::HwProbe;
@@ -550,29 +551,19 @@ struct Api {
     format_set_buffer: FormatSetBufferFn,
     /// API 26+.
     set_parameters: Option<SetParametersFn>,
-    _lib: libloading::Library,
 }
 
 impl Api {
     fn load() -> std::result::Result<Self, String> {
-        let err = |e: libloading::Error| format!("libmediandk.so: {e}");
         // SAFETY: loading a system library whose initialisers are benign;
         // every symbol is cast to its exact `<media/NdkMedia*.h>` signature.
         unsafe {
-            let lib = libloading::Library::new("libmediandk.so").map_err(err)?;
+            let lib = Library::open("libmediandk.so")?;
             macro_rules! sym {
                 ($name:literal) => {
-                    *lib.get(concat!($name, "\0").as_bytes()).map_err(err)?
+                    lib.get($name)?
                 };
             }
-            let format_get_rect = lib
-                .get::<FormatGetRectFn>(b"AMediaFormat_getRect\0")
-                .ok()
-                .map(|s| *s);
-            let set_parameters = lib
-                .get::<SetParametersFn>(b"AMediaCodec_setParameters\0")
-                .ok()
-                .map(|s| *s);
             Ok(Self {
                 create_by_name: sym!("AMediaCodec_createCodecByName"),
                 create_by_type: sym!("AMediaCodec_createDecoderByType"),
@@ -592,12 +583,11 @@ impl Api {
                 format_delete: sym!("AMediaFormat_delete"),
                 format_get_int32: sym!("AMediaFormat_getInt32"),
                 format_get_buffer: sym!("AMediaFormat_getBuffer"),
-                format_get_rect,
+                format_get_rect: lib.get("AMediaFormat_getRect").ok(),
                 format_set_int32: sym!("AMediaFormat_setInt32"),
                 format_set_string: sym!("AMediaFormat_setString"),
                 format_set_buffer: sym!("AMediaFormat_setBuffer"),
-                set_parameters,
-                _lib: lib,
+                set_parameters: lib.get("AMediaCodec_setParameters").ok(),
             })
         }
     }

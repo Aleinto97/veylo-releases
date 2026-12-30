@@ -27,7 +27,7 @@ pub fn connection_mbps() -> Option<f64> {
     let proxy = &BACKEND.get()?.proxy;
     READ.call_once(|| {
         let known = std::fs::read(line_path()).ok().filter(|_| stays_put());
-        let known = known.and_then(|t| serde_json::from_slice::<Value>(&t).ok());
+        let known = known.and_then(|t| veylo_base::json::from_slice::<Value>(&t).ok());
         if let Some(mbps) = known.and_then(|v| remembered(&v, now_secs())) {
             proxy.recall_bandwidth(mbps);
         }

@@ -5,6 +5,7 @@
 //! alone. These have a timeline of their own, fed by a second track of the file beside the first,
 //! so the film is sought once and nothing is read again, or stops, when they end.
 use super::*;
+use veylo_base::log;
 
 /// See [`EngineCommand::Again`].
 #[derive(Debug, Clone, PartialEq)]

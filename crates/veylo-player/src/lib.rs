@@ -40,28 +40,47 @@ mod xml;
 pub use bitstream::dovi_rpu::DoviReshape;
 
 /// Errors shared by every pipeline stage.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum PlayerError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("demux error: {0}")]
+    Io(std::io::Error),
     Demux(String),
-    #[error("unsupported codec: {0}")]
     UnsupportedCodec(String),
-    #[error("bitstream error: {0}")]
     Bitstream(String),
-    #[error("hardware decode error: {0}")]
     HwDec(String),
-    #[error("audio error: {0}")]
     Audio(String),
-    #[error("render error: {0}")]
     Render(String),
-    #[error("network error: {0}")]
     Network(String),
-    #[error("subtitle error: {0}")]
     Subtitle(String),
-    #[error("end of stream")]
     EndOfStream,
+}
+impl std::fmt::Display for PlayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Demux(why) => write!(f, "demux error: {why}"),
+            Self::UnsupportedCodec(what) => write!(f, "unsupported codec: {what}"),
+            Self::Bitstream(why) => write!(f, "bitstream error: {why}"),
+            Self::HwDec(why) => write!(f, "hardware decode error: {why}"),
+            Self::Audio(why) => write!(f, "audio error: {why}"),
+            Self::Render(why) => write!(f, "render error: {why}"),
+            Self::Network(why) => write!(f, "network error: {why}"),
+            Self::Subtitle(why) => write!(f, "subtitle error: {why}"),
+            Self::EndOfStream => f.write_str("end of stream"),
+        }
+    }
+}
+impl std::error::Error for PlayerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+impl From<std::io::Error> for PlayerError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, PlayerError>;
@@ -695,7 +714,7 @@ pub trait Demuxer: Send {
     }
     /// Says when a packet came after [`Self::poll_packet`] had none. `None`
     /// for a source that never answers so.
-    fn arrivals(&self) -> Option<crossbeam_channel::Receiver<()>> {
+    fn arrivals(&self) -> Option<veylo_base::channel::Receiver<()>> {
         None
     }
     /// Takes the source back from the thread that reads it, before a call

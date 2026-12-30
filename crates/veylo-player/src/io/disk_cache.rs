@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+use veylo_base::log;
 
 /// The embedder's cache home, set with [`set_cache_root`].
 static CACHE_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);

@@ -26,6 +26,7 @@
 
 use crate::xml::{local_name, XmlEvent, XmlScanner};
 use crate::{PlayerError, Result};
+use veylo_base::log;
 
 /// Maximum accepted MPD document size (4 MiB).
 pub const MAX_MPD_BYTES: usize = 4 * 1024 * 1024;

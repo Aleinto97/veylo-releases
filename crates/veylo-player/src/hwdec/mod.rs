@@ -120,7 +120,7 @@ static DRAWING_CARD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(No
 #[cfg(target_os = "linux")]
 pub fn set_drawing_card(node: Option<String>) {
     if let Some(node) = &node {
-        log::info!("hwdec: the interface is drawn by {node}");
+        veylo_base::log::info!("hwdec: the interface is drawn by {node}");
     }
     *DRAWING_CARD.lock().unwrap_or_else(|e| e.into_inner()) = node;
 }
@@ -310,7 +310,7 @@ pub fn create_video_decoder(track: &VideoTrackInfo) -> Result<Box<dyn VideoDecod
     if let Some(dec) = starfish::create_video_decoder(track).map_or_else(
         // Off a television (the interface run on a computer) VA-API goes on.
         |e| {
-            log::info!("{e}");
+            veylo_base::log::info!("{e}");
             (cfg!(target_abi = "eabi")).then_some(Err(e))
         },
         |dec| Some(Ok(dec)),

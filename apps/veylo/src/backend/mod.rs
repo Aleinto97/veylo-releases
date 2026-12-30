@@ -11,9 +11,7 @@
 //! `crate::backend::*`.
 
 use crate::{lang::say, picks_rules::Style};
-use anyhow::{anyhow, Context, Result};
 use rustmedia_core::Core;
-use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -22,19 +20,17 @@ use std::{
     time::Duration,
 };
 use tokio::runtime::Runtime;
-use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+use veylo_base::error::{error, Context, Result};
+use veylo_base::json;
+use veylo_base::json::Value;
+use veylo_base::letters;
+use veylo_base::pattern::{Found, Pattern, Patterns};
 
-/// A pattern whose word boundaries are those of plain letters. With the ones of every alphabet a
-/// label with an emoji in it (nearly all have a flag) takes thirty times as long, and "国语1080p" has
-/// none in front of its resolution.
-fn re(pattern: &str) -> regex::Regex {
-    regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("static pattern")
-}
 macro_rules! static_re {
     ($name:ident, $pat:expr) => {
-        pub(super) fn $name() -> &'static regex::Regex {
-            static R: OnceLock<regex::Regex> = OnceLock::new();
-            R.get_or_init(|| re($pat))
+        pub(super) fn $name() -> &'static Pattern {
+            static R: OnceLock<Pattern> = OnceLock::new();
+            R.get_or_init(|| Pattern::new($pat))
         }
     };
 }
@@ -111,7 +107,7 @@ static SHARED_RUNTIME: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
 pub(crate) fn runtime() -> Result<&'static Runtime> {
     SHARED_RUNTIME
         .as_ref()
-        .map_err(|err| anyhow!("Couldn't start backend runtime: {err}"))
+        .map_err(|err| error!("Couldn't start backend runtime: {err}"))
 }
 
 /// The loopback media relay's own small runtime: playback bytes and the relay's upstream
@@ -149,7 +145,7 @@ pub(crate) async fn on_relay<T: Send + 'static>(
         .join_next()
         .await
         .context("Relay task missing")?
-        .map_err(|e| anyhow!("Relay task failed: {e}"))
+        .map_err(|e| error!("Relay task failed: {e}"))
 }
 static BACKEND: OnceLock<Backend> = OnceLock::new();
 
@@ -243,7 +239,7 @@ pub fn init() -> Result<()> {
     // The settings the backend keeps in memory, read once.
     let saved: Value = std::fs::read_to_string(dir.join("settings.json"))
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|t| json::from_str(&t).ok())
         .unwrap_or_default();
     BETTER_POSTERS.store(
         saved["better_posters"].as_bool().unwrap_or(true),
@@ -257,7 +253,7 @@ pub fn init() -> Result<()> {
     crate::lang::set(app_language(&saved["app_language"]).as_deref());
     RUNTIME
         .set(runtime)
-        .map_err(|_| anyhow!("Backend already started"))?;
+        .map_err(|_| error!("Backend already started"))?;
     BACKEND
         .set(Backend {
             core,
@@ -265,7 +261,7 @@ pub fn init() -> Result<()> {
             data_dir: dir,
             http,
         })
-        .map_err(|_| anyhow!("Backend already started"))?;
+        .map_err(|_| error!("Backend already started"))?;
     // Signed in: your devices' changes come in, and this one's go out, from launch on.
     start_sync();
     upload_pending_panic();
@@ -318,7 +314,7 @@ pub(crate) async fn on_runtime<T: Send + 'static>(
     runtime
         .spawn(f)
         .await
-        .map_err(|e| anyhow!("Background task failed: {e}"))
+        .map_err(|e| error!("Background task failed: {e}"))
 }
 
 /// Like `on_runtime`, for work that only reads: when whoever waits for it gives up, it stops, and
@@ -330,7 +326,7 @@ pub(crate) async fn while_wanted<T: Send + 'static>(
     let mut task = tokio::task::JoinSet::new();
     task.spawn_on(f, runtime.handle());
     let done = task.join_next().await.context("Background task missing")?;
-    done.map_err(|e| anyhow!("Background task failed: {e}"))
+    done.map_err(|e| error!("Background task failed: {e}"))
 }
 
 pub(crate) async fn exec(request: Value) -> Result<Value> {
@@ -790,7 +786,7 @@ pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
     }
     if row.key == NEW_DIGITAL_RELEASES_ROW {
         let titles = new_digital_releases().await;
-        anyhow::ensure!(
+        veylo_base::ensure!(
             !titles.is_empty(),
             "Release feed can't be reached right now"
         );
@@ -799,7 +795,7 @@ pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
     }
     if row.key == NEW_EPISODES_ROW {
         let titles = new_episodes().await;
-        anyhow::ensure!(!titles.is_empty(), "TVmaze can't be reached right now");
+        veylo_base::ensure!(!titles.is_empty(), "TVmaze can't be reached right now");
         index_titles(titles.clone());
         return Ok(titles);
     }
@@ -810,7 +806,7 @@ pub async fn catalog(row: CatalogRow) -> Result<Vec<Media>> {
     let v = exec(req).await?;
     if let Some(e) = v.get("error").and_then(Value::as_str) {
         if v["metas"].as_array().is_none_or(|m| m.is_empty()) {
-            anyhow::bail!("{e}");
+            veylo_base::bail!("{e}");
         }
     }
     let mut out = metas(&v, &row.addon_url);
@@ -1744,16 +1740,12 @@ pub fn parse_runtime_seconds(raw: &str) -> Option<f64> {
         return None;
     }
     let in_range = |secs: f64| (60.0..=12.0 * 3600.0).contains(&secs).then_some(secs);
-    if let Some(c) = clock_re().captures(&t) {
-        let n = |i: usize| {
-            c.get(i)
-                .and_then(|m| m.as_str().parse::<f64>().ok())
-                .unwrap_or(0.0)
-        };
+    if let Some(c) = clock_re().find(&t) {
+        let n = |i: usize| c[i].parse::<f64>().unwrap_or(0.0);
         return in_range(n(1) * 3600.0 + n(2) * 60.0 + n(3));
     }
     let (mut secs, mut unit_seen, mut bare): (f64, bool, Option<f64>) = (0.0, false, None);
-    for c in part_re().captures_iter(&t) {
+    for c in part_re().find_all(&t) {
         let Ok(value) = c[1].replace(',', ".").parse::<f64>() else {
             continue;
         };
@@ -1940,11 +1932,7 @@ pub fn parse_video_episode(video_id: &str) -> Option<(i64, i64)> {
 }
 
 fn search_words(text: &str) -> Vec<String> {
-    let folded: String = text
-        .to_lowercase()
-        .nfd()
-        .filter(|c| !is_combining_mark(*c))
-        .collect();
+    let folded: String = letters::bare(&text.to_lowercase()).collect();
     folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -3073,7 +3061,7 @@ mod tests {
             "Film.2160p.HDR.REMUX",
             "Film AI 2001 1080p",
         ] {
-            assert!(!upscaled().is_match(title), "{title}");
+            assert!(!Told::of(title).has(UPSCALED), "{title}");
         }
     }
 
@@ -3331,7 +3319,7 @@ mod tests {
             } else {
                 "Show.S04E07"
             };
-            assert!(is_3d(&format!("{name}.{tag}.2160p.mkv")), "{tag}");
+            assert!(is_3d(format!("{name}.{tag}.2160p.mkv").as_str()), "{tag}");
         }
         for title in [
             "Three Days 2160p",

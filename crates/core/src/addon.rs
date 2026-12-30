@@ -1,8 +1,9 @@
-use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{header, Client, StatusCode};
-use serde_json::{json, Map, Value};
 use std::time::Duration;
 use url::Url;
+use veylo_base::error::{bail, ensure, error, Context, Result};
+use veylo_base::json;
+use veylo_base::json::{Map, Value};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Addon {
@@ -140,7 +141,7 @@ pub fn normalize(input: &str, allow_http: bool) -> Result<String> {
         }
         _ => input,
     };
-    let mut url = Url::parse(input).map_err(|_| anyhow!("Invalid addon URL"))?;
+    let mut url = Url::parse(input).map_err(|_| error!("Invalid addon URL"))?;
     validate_transport(&url, allow_http)?;
     ensure!(
         url.username().is_empty() && url.password().is_none(),
@@ -199,7 +200,7 @@ pub(crate) fn endpoint(
         !matches!(kind, "." | "..") && !matches!(id, "." | ".."),
         "Dot path segments are unsupported media identities"
     );
-    let mut url = Url::parse(manifest).map_err(|_| anyhow!("Invalid addon URL"))?;
+    let mut url = Url::parse(manifest).map_err(|_| error!("Invalid addon URL"))?;
     let base = url
         .path()
         .strip_suffix("/manifest.json")
@@ -313,8 +314,11 @@ impl std::fmt::Display for Transient {
     }
 }
 impl std::error::Error for Transient {}
-fn transient(message: impl Into<String>, retry_after: Option<Duration>) -> anyhow::Error {
-    anyhow::Error::new(Transient {
+fn transient(
+    message: impl Into<String>,
+    retry_after: Option<Duration>,
+) -> veylo_base::error::Error {
+    veylo_base::error::Error::new(Transient {
         message: message.into(),
         retry_after,
     })
@@ -326,7 +330,7 @@ pub(crate) fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }
-    let at = httpdate::parse_http_date(value).ok()?;
+    let at = veylo_base::dates::read_from_http(value)?;
     Some(
         at.duration_since(std::time::SystemTime::now())
             .unwrap_or_default(),
@@ -357,7 +361,7 @@ async fn fetch_hops(
     default_ttl: i64,
     max_ttl: i64,
 ) -> Result<Fetched> {
-    let mut url = Url::parse(target).map_err(|_| anyhow!("Invalid addon URL"))?;
+    let mut url = Url::parse(target).map_err(|_| error!("Invalid addon URL"))?;
     for redirects in 0..=3 {
         validate_transport(&url, allow_http)?;
         // reqwest errors name their URL (with the add-on's key in it): keep only the kind.
@@ -368,7 +372,7 @@ async fn fetch_hops(
             } else if e.is_connect() {
                 transient("Addon request failed", None)
             } else {
-                anyhow!("Addon request failed")
+                error!("Addon request failed")
             }
         })?;
         if response.status().is_redirection() {
@@ -380,7 +384,7 @@ async fn fetch_hops(
                 .context("Invalid addon redirect")?;
             let next = url
                 .join(location)
-                .map_err(|_| anyhow!("Invalid addon redirect"))?;
+                .map_err(|_| error!("Invalid addon redirect"))?;
             ensure!(
                 veylo_http::may_follow(&url, &next),
                 "Addon redirects to a place it may not name"
@@ -452,7 +456,7 @@ async fn fetch_hops(
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| anyhow!("Could not read addon response"))?
+            .map_err(|_| error!("Could not read addon response"))?
         {
             ensure!(
                 bytes.len() + chunk.len() <= 8 * 1024 * 1024,
@@ -468,7 +472,7 @@ async fn fetch_hops(
             "Addon response too large"
         );
         let body: Value =
-            serde_json::from_slice(&bytes).map_err(|_| anyhow!("Addon returned invalid JSON"))?;
+            json::from_slice(&bytes).map_err(|_| error!("Addon returned invalid JSON"))?;
         ensure!(body.is_object(), "Addon response must be an object");
         return Ok(Fetched {
             body,
@@ -590,7 +594,7 @@ mod deadline_tests {
         let soon = std::time::SystemTime::now() + Duration::from_secs(60);
         headers.insert(
             header::RETRY_AFTER,
-            httpdate::fmt_http_date(soon).parse().unwrap(),
+            veylo_base::dates::told_by_http(soon).parse().unwrap(),
         );
         let after = retry_after(&headers).unwrap();
         assert!(after > Duration::from_secs(55) && after <= Duration::from_secs(60));

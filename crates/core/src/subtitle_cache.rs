@@ -1,6 +1,4 @@
 //! Bounded app-private subtitle files. Only filenames owned by this cache are removed.
-use anyhow::{ensure, Context, Result};
-use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -11,6 +9,9 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use veylo_base::error::{ensure, Context, Result};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const BYTE_BUDGET: u64 = 64 * 1024 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -409,7 +410,7 @@ impl SubtitleCache {
         let _lock = self
             .lock
             .lock()
-            .map_err(|_| anyhow::anyhow!("Subtitle cache lock poisoned"))?;
+            .map_err(|_| veylo_base::error!("Subtitle cache lock poisoned"))?;
         fs::create_dir_all(&self.directory).context("Subtitle cache directory")?;
         // UTF-8 WebVTT may begin with a BOM; export the original bytes under
         // the correct extension even when the parser tolerates leading space.
@@ -461,7 +462,7 @@ impl SubtitleCache {
         let _lock = self
             .lock
             .lock()
-            .map_err(|_| anyhow::anyhow!("Subtitle cache lock poisoned"))?;
+            .map_err(|_| veylo_base::error!("Subtitle cache lock poisoned"))?;
         self.prune(self.budget, None)?;
         let entries = self.entries()?;
         Ok(
@@ -473,7 +474,7 @@ impl SubtitleCache {
         let _lock = self
             .lock
             .lock()
-            .map_err(|_| anyhow::anyhow!("Subtitle cache lock poisoned"))?;
+            .map_err(|_| veylo_base::error!("Subtitle cache lock poisoned"))?;
         // Remove everything that can be removed; report the first failure afterwards.
         let mut first_error = None;
         for (path, _, _) in self.entries()? {

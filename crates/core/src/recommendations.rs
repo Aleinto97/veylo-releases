@@ -1,6 +1,7 @@
 use crate::db::Media;
-use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use veylo_base::json;
+use veylo_base::json::Value;
 
 // Explainable local content ranking, never cross-namespace inference.
 fn raw_terms(meta: &Value, fields: &[&str]) -> Vec<String> {

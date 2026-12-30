@@ -1006,7 +1006,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use veylo_base::json;
 
     fn test_media(kind: &str, id: &str) -> Media {
         Media::from_json(

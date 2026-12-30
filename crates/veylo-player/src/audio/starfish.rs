@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use veylo_base::log;
 
 use super::{ac3, AudioDspSettings, Inner};
 use crate::hwdec::starfish::payload::{Sound, PCM_CHANNELS, PCM_RATE};

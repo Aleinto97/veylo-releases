@@ -7,6 +7,7 @@ use crate::bitstream::{
     color_range_from_flag, color_space_from_matrix, transfer_from_characteristics, ColorSignal,
 };
 use crate::ChromaLocation;
+use veylo_base::log;
 
 /// The first byte of what follows a start code.
 pub(super) const LAYERS: std::ops::RangeInclusive<u8> = 0x20..=0x2F;

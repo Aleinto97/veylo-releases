@@ -31,6 +31,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use self::api::Fed;
 #[cfg(not(test))]

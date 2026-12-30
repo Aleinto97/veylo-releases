@@ -19,6 +19,7 @@ mod transform;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use veylo_base::log;
 
 use super::bands::{Frame, Shelf};
 use super::decode_error;

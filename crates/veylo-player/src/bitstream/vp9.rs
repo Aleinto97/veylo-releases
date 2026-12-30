@@ -9,6 +9,7 @@
 
 use super::{BitReader, ColorSignal};
 use crate::{ColorRange, ColorSpace, PlayerError, Result};
+use veylo_base::log;
 
 fn err(msg: impl Into<String>) -> PlayerError {
     PlayerError::Bitstream(msg.into())

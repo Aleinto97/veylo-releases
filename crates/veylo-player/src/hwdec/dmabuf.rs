@@ -4,6 +4,7 @@
 
 use std::ffi::{c_uint, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use veylo_base::log;
 
 use super::ffi::*;
 use super::vaapi::{hw_err, Display};

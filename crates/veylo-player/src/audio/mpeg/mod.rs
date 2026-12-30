@@ -20,6 +20,7 @@ mod tests;
 
 use crate::AudioFrame;
 use synthesis::{Slot, Synthesis};
+use veylo_base::log;
 
 /// Why a frame cannot be decoded (logged, then played as silence).
 type Res<T> = std::result::Result<T, &'static str>;

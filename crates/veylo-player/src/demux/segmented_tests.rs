@@ -729,12 +729,7 @@ fn unusual_segments_and_lists_open() {
         .map(|b| if b == b'~' { 0xE0 } else { b })
         .collect();
     files.push(("/old.m3u8".into(), old));
-    let packed = {
-        use std::io::Write;
-        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        e.write_all(sealed.as_bytes()).unwrap();
-        e.finish().unwrap()
-    };
+    let packed = veylo_base::inflate::to_gzip(sealed.as_bytes());
     files.push(("/packed.m3u8".into(), packed.clone()));
     files.push(("/packed".into(), packed));
     let server = server(files, ServerOptions::default());

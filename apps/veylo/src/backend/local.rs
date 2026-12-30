@@ -16,7 +16,7 @@ const LIMIT: usize = 3000;
 fn read_learned() -> HashMap<String, Arc<str>> {
     try_data_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join(FILE)).ok())
-        .and_then(|t| serde_json::from_str::<HashMap<String, String>>(&t).ok())
+        .and_then(|t| veylo_base::json::from_str::<HashMap<String, String>>(&t).ok())
         .unwrap_or_default()
         .into_iter()
         .map(|(k, v)| (k, v.into()))
@@ -53,8 +53,8 @@ pub(super) fn learn_all<'a>(told: impl IntoIterator<Item = (&'a str, &'a str)>) 
         names.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     };
     let all: HashMap<&str, &str> = all.iter().map(|(k, v)| (k.as_str(), &**v)).collect();
-    if let (Some(dir), Ok(text)) = (try_data_dir(), serde_json::to_string(&all)) {
-        write_soon(dir.join(FILE), text);
+    if let Some(dir) = try_data_dir() {
+        write_soon(dir.join(FILE), veylo_base::json::to_string(&all));
     }
 }
 

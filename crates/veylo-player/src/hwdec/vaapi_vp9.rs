@@ -10,6 +10,7 @@
 #![allow(non_upper_case_globals)]
 
 use std::ffi::{c_int, c_uint};
+use veylo_base::log;
 
 use super::ffi::{self, *};
 use super::readback::{Picture, Reader};

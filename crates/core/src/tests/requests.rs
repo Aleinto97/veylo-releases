@@ -1,6 +1,5 @@
 use super::{change, put_addon, rows, Data};
 use crate::Core;
-use serde_json::{json, Value};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -10,6 +9,8 @@ use std::{
     },
     thread,
 };
+use veylo_base::json;
+use veylo_base::json::Value;
 struct Reply {
     status: u16,
     body: Value,
@@ -1943,7 +1944,7 @@ async fn another_store_takes_this_ones_place_while_the_app_runs() {
         .unwrap();
     assert_eq!(saved(core.clone()).await, 0);
     // A swap that fails leaves the store it had.
-    let failed = core.reopen(&d.0, || anyhow::bail!("no room"));
+    let failed = core.reopen(&d.0, || veylo_base::bail!("no room"));
     assert!(failed.is_err());
     core.reopen(&d.0, || Ok(std::fs::rename(&aside, &here)?))
         .unwrap();

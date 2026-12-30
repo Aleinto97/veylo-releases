@@ -10,6 +10,7 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::time::{Duration, Instant};
+use veylo_base::log;
 
 use super::ffi::*;
 use super::vaapi::{hw_err, Display};

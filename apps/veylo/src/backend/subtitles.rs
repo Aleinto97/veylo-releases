@@ -80,15 +80,15 @@ pub async fn online_segments(video_id: &str, duration: f64) -> Option<Vec<crate:
                 let r = http.get(url).send().await?;
                 // AniSkip answers 404 when it has nothing; that is an answer, not a failure.
                 if r.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Ok::<Value, anyhow::Error>(Value::Null);
+                    return Ok::<Value, veylo_base::error::Error>(Value::Null);
                 }
-                Ok(r.error_for_status()?.json::<Value>().await?)
+                veylo_http::json::read(r.error_for_status()?).await
             }
         };
         let aniskip = |mal: u64, episode: u32| async move {
             let mut url = url::Url::parse(ANISKIP)?;
             url.path_segments_mut()
-                .map_err(|_| anyhow!("bad url"))?
+                .map_err(|_| error!("bad url"))?
                 .extend([mal.to_string(), episode.to_string()]);
             {
                 let mut q = url.query_pairs_mut();
@@ -97,7 +97,7 @@ pub async fn online_segments(video_id: &str, duration: f64) -> Option<Vec<crate:
                 }
                 q.append_pair("episodeLength", &format!("{:.3}", duration.max(0.0)));
             }
-            Ok::<_, anyhow::Error>(aniskip_segments(&get(url).await?, duration))
+            Ok::<_, veylo_base::error::Error>(aniskip_segments(&get(url).await?, duration))
         };
         match lookup {
             SkipLookup::IntroDb {
@@ -116,7 +116,7 @@ pub async fn online_segments(video_id: &str, duration: f64) -> Option<Vec<crate:
             SkipLookup::Kitsu { id, episode } => {
                 let mut url = url::Url::parse(KITSU_API)?;
                 url.path_segments_mut()
-                    .map_err(|_| anyhow!("bad url"))?
+                    .map_err(|_| error!("bad url"))?
                     .extend([id.to_string(), "mappings".into()]);
                 url.query_pairs_mut()
                     .append_pair("filter[externalSite]", "myanimelist/anime");
@@ -252,9 +252,9 @@ pub struct SubtitlesFor {
 impl SubtitlesFor {
     /// What an add-on is told of it. A server that takes long to say what file it has is not
     /// waited for: the name does then.
-    async fn extra(&self) -> serde_json::Map<String, Value> {
+    async fn extra(&self) -> veylo_base::json::Map<String, Value> {
         const PATIENCE: Duration = Duration::from_secs(2);
-        let mut extra = serde_json::Map::new();
+        let mut extra = veylo_base::json::Map::new();
         if let Some(file) = self.file.clone() {
             let at_hand = !self.asked;
             let read = tokio::task::spawn_blocking(move || file.mark(at_hand));
@@ -319,7 +319,7 @@ pub async fn online_subtitles(
         }
     }
     if list.is_empty() && !all_answered(addons.as_ref(), silent) {
-        anyhow::bail!("Subtitle providers could not be reached");
+        veylo_base::bail!("Subtitle providers could not be reached");
     }
     let preferred = preferred_subtitle_language(kind, video_id);
     Ok(rank_subtitles_for(list, preferred.as_deref(), film))
@@ -375,17 +375,12 @@ pub(super) fn same_language(label: &str, wanted: &str) -> bool {
 async fn opensubtitles(
     kind: &str,
     video_id: &str,
-    extra: &serde_json::Map<String, Value>,
+    extra: &veylo_base::json::Map<String, Value>,
 ) -> Result<Vec<Value>> {
     let url = opensubtitles_url(kind, video_id, extra)?;
     let body: Value = on_runtime(async move {
-        backend_http()
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await
+        let answer = backend_http().get(url).send().await?;
+        veylo_http::json::read(answer.error_for_status()?).await
     })
     .await?
     .context("Subtitle add-on unavailable")?;
@@ -395,11 +390,11 @@ async fn opensubtitles(
 fn opensubtitles_url(
     kind: &str,
     video_id: &str,
-    extra: &serde_json::Map<String, Value>,
+    extra: &veylo_base::json::Map<String, Value>,
 ) -> Result<url::Url> {
     let mut url = url::Url::parse(OPENSUBTITLES)?;
     url.path_segments_mut()
-        .map_err(|_| anyhow!("Invalid subtitle add-on"))?
+        .map_err(|_| error!("Invalid subtitle add-on"))?
         .extend(["subtitles", kind, video_id]);
     let said = extra.iter().filter_map(|(k, v)| Some((k, v.as_str()?)));
     let said = url::form_urlencoded::Serializer::new(String::new())
@@ -568,10 +563,9 @@ const STAGED_SUBTITLE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// or two requests for one, never overwrite the file the player is reading. Staged files from
 /// earlier requests (and the old fixed `sub-ephemeral.*` names) are swept first.
 fn staged_subtitle_path(url: &str, ext: &str) -> PathBuf {
-    use sha2::{Digest, Sha256};
     let dir = backend_data_dir();
     sweep_staged_subtitles(&dir, STAGED_SUBTITLE_TTL);
-    let tag: String = Sha256::digest(url.as_bytes())
+    let tag: String = crate::secrets::sha256(url.as_bytes())
         .iter()
         .take(5)
         .map(|b| format!("{b:02x}"))
@@ -644,7 +638,7 @@ pub async fn fetch_subtitle_for_lang(url: &str, lang: Option<&str>) -> Result<St
         .filter(|c| !c.is_empty())
         .context("Subtitle could not be cached or read")?;
     let vtt = cues_to_vtt(cues);
-    anyhow::ensure!(
+    veylo_base::ensure!(
         vtt.len() > "WEBVTT\n\n".len(),
         "Subtitle could not be cached or read"
     );

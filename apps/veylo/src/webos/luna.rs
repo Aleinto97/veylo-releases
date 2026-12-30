@@ -1,9 +1,11 @@
 //! The television's own services ("Luna"), asked through LG's helper library, which keeps one
 //! connection for the app.
 
-use serde_json::{json, Value};
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::sync::OnceLock;
+use veylo_base::json;
+use veylo_base::json::Value;
+use veylo_base::library::Library;
 
 use super::log_line;
 
@@ -30,13 +32,12 @@ fn helpers() -> Option<&'static Helpers> {
     HELPERS
         .get_or_init(|| {
             // SAFETY: a system library that the television's SDL has open already; both symbols
-            // have the signatures of its public header. The handle is never closed.
+            // have the signatures of its public header.
             unsafe {
-                let lib = libloading::Library::new("libhelpers.so.2").ok()?;
-                let lib: &'static libloading::Library = Box::leak(Box::new(lib));
+                let lib = Library::open("libhelpers.so.2").ok()?;
                 Some(Helpers {
-                    call: *lib.get(b"HLunaServiceCall\0").ok()?,
-                    message: *lib.get(b"HLunaServiceMessage\0").ok()?,
+                    call: lib.get("HLunaServiceCall").ok()?,
+                    message: lib.get("HLunaServiceMessage").ok()?,
                 })
             }
         })
@@ -86,7 +87,7 @@ pub unsafe fn words_of(message: *mut c_void) -> Option<Value> {
     if text.is_null() {
         return None;
     }
-    serde_json::from_slice(CStr::from_ptr(text).to_bytes()).ok()
+    json::from_slice(CStr::from_ptr(text).to_bytes()).ok()
 }
 
 /// For an answer that matters only when it is a no.

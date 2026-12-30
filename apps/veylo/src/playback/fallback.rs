@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use regex::Regex;
+use veylo_base::pattern::Pattern;
 
 /// What went wrong, coarsely, for the fallback decision and the message shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,7 +179,7 @@ fn link_refused(error: Option<&str>) -> bool {
 /// `://`), query strings, `Bearer` / `Basic` credentials, `key=value` secrets and long
 /// token-like runs. Every link becomes `<link>`.
 pub fn redact_message(msg: &str) -> String {
-    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    static RULES: OnceLock<Vec<(Pattern, &'static str)>> = OnceLock::new();
     let rules = RULES.get_or_init(|| {
         [
             // Links, with any scheme, up to whitespace or a closing quote/bracket.
@@ -199,7 +199,7 @@ pub fn redact_message(msg: &str) -> String {
             (r"\b[A-Za-z0-9_\-]{32,}(\.[A-Za-z0-9_\-]{8,}){0,2}\b", "<redacted>"),
         ]
         .into_iter()
-        .map(|(re, with)| (Regex::new(re).expect("redaction pattern"), with))
+        .map(|(re, with)| (Pattern::new(re), with))
         .collect()
     });
     let mut out = msg.to_owned();

@@ -14,13 +14,13 @@ mod tables;
 pub(crate) mod tests;
 mod words;
 
-use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use veylo_base::error::{bail, Context, Result};
 
 use crate::files::rename;
 use log::{Loaded, Log, Piece, Place};
@@ -261,7 +261,7 @@ fn put_aside(path: &Path) {
 fn alone(path: &Path) -> Result<Option<File>> {
     let mut file = OpenOptions::new();
     let file = file.write(true).create(true).truncate(false).open(path);
-    let file = match file.map_err(anyhow::Error::from) {
+    let file = match file.map_err(veylo_base::error::Error::from) {
         // (A disk without room for an empty file is no reason to be without the store.)
         Err(e) if is_no_room(&e) => return Ok(None),
         file => file?,
@@ -292,7 +292,7 @@ pub(crate) fn check_file(path: &Path, mut sum: u64, most: u64) -> std::io::Resul
     }
 }
 /// The disk had no room for something.
-pub(crate) fn is_no_room(e: &anyhow::Error) -> bool {
+pub(crate) fn is_no_room(e: &veylo_base::error::Error) -> bool {
     let e = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
     matches!(e, Some(ErrorKind::StorageFull | ErrorKind::QuotaExceeded))
 }

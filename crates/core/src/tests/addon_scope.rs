@@ -3,7 +3,8 @@
 //! another app's by now, so they must never become network targets.
 use super::{put_addon, Data};
 use crate::Core;
-use serde_json::{json, Value};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 /// The embedded metadata addon with a search catalog and stream resource.
 fn embedded() -> Value {

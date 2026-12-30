@@ -1,17 +1,18 @@
 //! Checks that a link really delivers a film before it is played, and keeps the download speed
 //! those checks measured. See README for the rules a link is held to.
-use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     Client, Response,
 };
-use serde_json::{json, Value};
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
 use url::Url;
+use veylo_base::error::{ensure, error, Context, Result};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const HEADER_LIMIT: usize = 8192;
 /// Connection setup must be prompt.
@@ -177,7 +178,7 @@ impl MediaProxy {
     /// Debrid status clips, error statuses and tiny files fail.
     /// Returns {"ok", "status", "bytes", "debrid_status"}.
     pub async fn probe(&self, url: &str, headers: &Value) -> Result<Value> {
-        let original = Url::parse(url.trim()).map_err(|_| anyhow!("invalid media URL"))?;
+        let original = Url::parse(url.trim()).map_err(|_| error!("invalid media URL"))?;
         ensure!(
             matches!(original.scheme(), "https" | "http") && original.has_host(),
             "unsupported media URL"
@@ -299,13 +300,13 @@ fn scoped_headers(value: &Value) -> Result<HeaderMap> {
     }
     let object = value
         .as_object()
-        .ok_or_else(|| anyhow!("headers must be an object"))?;
+        .ok_or_else(|| error!("headers must be an object"))?;
     let mut out = HeaderMap::new();
     let mut total = 0;
     for (key, value) in object {
         let value = value
             .as_str()
-            .ok_or_else(|| anyhow!("header values must be strings"))?;
+            .ok_or_else(|| error!("header values must be strings"))?;
         ensure!(
             !key.bytes().chain(value.bytes()).any(|b| b < 32 || b == 127),
             "header control character"
@@ -353,7 +354,7 @@ impl Check<'_> {
                 let location = response
                     .headers()
                     .get("location")
-                    .ok_or_else(|| anyhow!("redirect without Location"))?
+                    .ok_or_else(|| error!("redirect without Location"))?
                     .to_str()?;
                 url = next_hop(&url, location)?;
                 continue;
@@ -365,8 +366,8 @@ impl Check<'_> {
 }
 /// A reqwest error without its URL: debrid and add-on stream URLs carry account tokens, and
 /// errors reach logs and the UI.
-fn upstream_error(e: reqwest::Error) -> anyhow::Error {
-    anyhow::Error::new(e.without_url())
+fn upstream_error(e: reqwest::Error) -> veylo_base::error::Error {
+    veylo_base::error::Error::new(e.without_url())
 }
 /// Read a small response to its end so its connection is reused; a large or slow body is
 /// dropped instead (closing that connection).

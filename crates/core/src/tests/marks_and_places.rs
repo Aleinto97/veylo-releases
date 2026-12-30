@@ -2,7 +2,8 @@
 //! survives when two devices did something with it at the same time.
 use super::{each, Data};
 use crate::Core;
-use serde_json::{json, Value};
+use veylo_base::json;
+use veylo_base::json::Value;
 
 const CINEMETA: &str = "https://v3-cinemeta.strem.io/manifest.json";
 

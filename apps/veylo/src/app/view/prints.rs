@@ -826,7 +826,7 @@ mod tests {
         }
     }
     fn prints(how: How, videos: &[&str]) -> Prints {
-        let film = Media::from_json(&serde_json::json!({"id": "tt1", "type": "series"}), "x");
+        let film = Media::from_json(&veylo_base::json!({"id": "tt1", "type": "series"}), "x");
         let all = videos.iter().enumerate();
         let recall = Recall {
             how,

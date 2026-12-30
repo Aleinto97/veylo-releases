@@ -3,7 +3,7 @@
 //! The preferred Android output from Android 8.1 (API 27) on; Android 8.0's
 //! AAudio has known bugs (Oboe avoids it too), so API 26 and anything that
 //! fails here fall through to [`super::opensles`]. The library is loaded
-//! with `libloading` so it stays out of the binary's `NEEDED` list and the
+//! at run time so it stays out of the binary's `NEEDED` list and the
 //! crate still links against API 24 stubs; API 28 calls (`setUsage`,
 //! `setContentType`) are optional.
 //!
@@ -35,6 +35,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use veylo_base::{library::Library, log};
 
 use super::mix::Remixer;
 use super::playhead::LatencyTracker;
@@ -144,24 +145,22 @@ struct Api {
     get_xrun_count: Option<StreamResultFn>,
     wait_for_state_change: Option<WaitStateFn>,
     result_text: Option<ResultTextFn>,
-    _lib: libloading::Library,
 }
 
 impl Api {
     fn load() -> std::result::Result<Self, String> {
-        let err = |e: libloading::Error| format!("libaaudio.so: {e}");
         // SAFETY: loading a system library whose initialisers are benign;
         // every symbol is cast to its exact `<aaudio/AAudio.h>` signature.
         unsafe {
-            let lib = libloading::Library::new("libaaudio.so").map_err(err)?;
+            let lib = Library::open("libaaudio.so")?;
             macro_rules! sym {
                 ($name:literal) => {
-                    *lib.get(concat!($name, "\0").as_bytes()).map_err(err)?
+                    lib.get($name)?
                 };
             }
             macro_rules! opt {
                 ($name:literal) => {
-                    lib.get(concat!($name, "\0").as_bytes()).ok().map(|s| *s)
+                    lib.get($name).ok()
                 };
             }
             Ok(Self {
@@ -198,7 +197,6 @@ impl Api {
                 get_xrun_count: opt!("AAudioStream_getXRunCount"),
                 wait_for_state_change: opt!("AAudioStream_waitForStateChange"),
                 result_text: opt!("AAudio_convertResultToText"),
-                _lib: lib,
             })
         }
     }

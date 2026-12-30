@@ -7,6 +7,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use veylo_base::log;
 
 use super::super::bands::{Band, Frame, Sample, Shape, Shelf};
 use super::contexts::{fresh, Contexts, CONTEXTS};

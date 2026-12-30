@@ -1,8 +1,8 @@
 //! Answers asked for compressed. A catalog or a series' details are text that shrinks four to six
-//! times, and on a slow line that is the wait. The inflater is the one the PNG decoder brings.
+//! times, and on a slow line that is the wait.
 
 use reqwest::{header, RequestBuilder, Response};
-use std::io::Read;
+use veylo_base::inflate;
 
 /// A whole answer as it came: compressed when the server could.
 pub struct Packed(Vec<u8>);
@@ -42,11 +42,7 @@ impl Packed {
         if !self.0.starts_with(&[0x1f, 0x8b]) {
             return (self.0.len() <= limit).then_some(self.0);
         }
-        let mut out = Vec::with_capacity((self.0.len() * 5).min(limit));
-        let mut inflated = flate2::read::MultiGzDecoder::new(self.0.as_slice());
-        let read = (&mut inflated).take(limit as u64 + 1);
-        { read }.read_to_end(&mut out).ok()?;
-        (out.len() <= limit).then_some(out)
+        inflate::gzip(&self.0, limit)
     }
 }
 
@@ -63,7 +59,6 @@ pub fn is_overgrown(text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn a_text_of_nothing_but_values_is_refused() {
@@ -74,16 +69,10 @@ mod tests {
         assert!(!is_overgrown(film.repeat(20_000).as_bytes()));
     }
 
-    fn gzip(text: &[u8]) -> Vec<u8> {
-        let mut w = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
-        w.write_all(text).unwrap();
-        w.finish().unwrap()
-    }
-
     #[test]
     fn an_answer_opens_whether_it_was_compressed_or_not() {
         let text = br#"{"meta":{"name":"Il gattopardo"}}"#.repeat(40);
-        let packed = gzip(&text);
+        let packed = inflate::to_gzip(&text);
         assert!(packed.len() < text.len() / 5);
         assert_eq!(Packed(packed).open(1 << 20).unwrap(), text);
         assert_eq!(Packed(text.clone()).open(1 << 20).unwrap(), text);
@@ -91,8 +80,8 @@ mod tests {
 
     #[test]
     fn a_small_answer_that_opens_into_a_huge_one_is_refused() {
-        let bomb = gzip(&vec![b' '; 4 << 20]);
-        assert!(bomb.len() < 8 << 10);
+        let bomb = inflate::to_gzip(&vec![b' '; 4 << 20]);
+        assert!(bomb.len() < 64 << 10);
         assert!(Packed(bomb.clone()).open(1 << 20).is_none());
         assert_eq!(Packed(bomb).open(4 << 20).unwrap().len(), 4 << 20);
         assert!(Packed(text_over(64)).open(63).is_none());
@@ -103,7 +92,7 @@ mod tests {
 
     #[test]
     fn a_damaged_answer_is_none() {
-        let mut packed = gzip(b"a story cut short by the line going down");
+        let mut packed = inflate::to_gzip(b"a story cut short by the line going down");
         packed.truncate(packed.len() / 2);
         assert!(Packed(packed).open(1 << 20).is_none());
     }

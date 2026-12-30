@@ -1,6 +1,7 @@
 //! The Account & Sync section of Settings: drawn from `crate::account::AccountState`.
 use super::*;
-use crate::account::{copy_to_clipboard, synced_label, Busy, Panel, QrMatrix};
+use crate::account::{copy_to_clipboard, synced_label, Busy, Panel};
+use veylo_base::qr::Code;
 
 const OK_BG: C = C::from_rgba_premultiplied(7, 33, 18, 41);
 const OK_FG: C = C::from_rgb(0x86, 0xEF, 0xAC);
@@ -180,13 +181,13 @@ fn google_button(ui: &mut Ui, label: &str) -> Response {
 }
 
 /// A QR code on a white tile, each module a whole number of screen pixels so it stays crisp.
-fn qr_tile(ui: &mut Ui, qr: &QrMatrix, side: f32) {
+fn qr_tile(ui: &mut Ui, qr: &Code, side: f32) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, tr!("Sign-in QR code")));
     qr_code(ui.painter(), r, qr);
 }
 /// The code on its white tile, every module a whole number of pixels.
-pub(in crate::app::view) fn qr_code(p: &Painter, r: Rect, qr: &QrMatrix) {
+pub(in crate::app::view) fn qr_code(p: &Painter, r: Rect, qr: &Code) {
     p.rect_filled(r, 16., C::WHITE);
     let inner = r.shrink(8.);
     let ppp = p.ctx().pixels_per_point();
@@ -200,7 +201,7 @@ pub(in crate::app::view) fn qr_code(p: &Painter, r: Rect, qr: &QrMatrix) {
         snap(inner.center().x - size / 2.),
         snap(inner.center().y - size / 2.),
     );
-    for (row, col, len) in qr.runs() {
+    for (row, col, len) in qr.stretches() {
         let at = origin + vec2((col + 2) as f32 * m, (row + 2) as f32 * m);
         p.rect_filled(
             Rect::from_min_size(at, vec2(len as f32 * m, m)),
