@@ -1,6 +1,7 @@
-//! H.264 on the processor, by our own code (ITU-T H.264): pictures of 8 to 14 bits in 4:2:0, whole
-//! ones and those of two fields, with every kind of slice and prediction films use. Other kinds of
-//! chroma and what only video calls had (slice groups) go to a library, where the system has one.
+//! H.264 on the processor, by our own code (ITU-T H.264): everything its profiles for one view have. Pictures of
+//! 8 to 14 bits with every kind of chroma, whole ones and those of two fields, with a transform or without one,
+//! their three planes made together or apart; and what only video calls had: macroblocks dealt out to groups
+//! ([`groups`]), slices in three parts, and slices that let one stream take over from another ([`switch`]).
 //!
 //! Every picture is made by one thread from its first bit to its smoothed edges, several pictures at
 //! a time: one that is made from another waits for the rows it needs of it ([`frame`]). Nothing here
@@ -28,10 +29,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::bands::Sample;
+use super::decode_error;
 use super::grain::GrainNow;
+use super::pack::Packed;
 use super::reel::{ahead, pack, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room as AnyRoom, Workers};
-use super::{decode_error, Packed};
 use crate::bitstream::h264::{
     recovery_frame_cnt, x264_build, ParsedNal, Pps, SliceHeader, SliceType, Sps, NAL_END_SEQUENCE,
     NAL_END_STREAM, NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_DPB, NAL_SLICE_DPC,
@@ -356,9 +358,6 @@ struct Refresh {
 }
 
 pub struct H264Decoder {
-    /// A library, for a stream that turned out to be none for us.
-    instead: Option<Box<dyn VideoDecoder>>,
-    track: VideoTrackInfo,
     nal_length_size: u8,
     sps: HashMap<u32, Arc<Sps>>,
     /// As they came: how one is read depends on its sequence.
@@ -398,8 +397,6 @@ impl H264Decoder {
         }
         let units = TrackUnits::of(track)?;
         let mut it = Self {
-            instead: None,
-            track: track.clone(),
             nal_length_size: units.nal_length_size,
             sps: HashMap::new(),
             pps: HashMap::new(),
@@ -777,33 +774,13 @@ impl H264Decoder {
 }
 impl VideoDecoder for H264Decoder {
     fn name(&self) -> &str {
-        match &self.instead {
-            Some(other) => other.name(),
-            None => "sw-h264 (veylo)",
-        }
+        "sw-h264 (veylo)"
     }
     fn decode(&mut self, packet: &Packet) -> Result<Vec<VideoFrame>> {
-        if let Some(other) = &mut self.instead {
-            return other.decode(packet);
-        }
-        match self.read(packet) {
-            Err(e @ PlayerError::UnsupportedCodec(_)) => {
-                let mut other = super::open_h264_library(&self.track).map_err(|_| e)?;
-                other.set_seek_floor(self.reel.floor());
-                let mut frames = self.reel.ready(0);
-                frames.extend(other.decode(packet)?);
-                self.forget();
-                self.instead = Some(other);
-                Ok(frames)
-            }
-            Err(e) => Err(e),
-            Ok(()) => Ok(self.reel.ready(self.ahead)),
-        }
+        self.read(packet)?;
+        Ok(self.reel.ready(self.ahead))
     }
     fn flush(&mut self) -> Result<Vec<VideoFrame>> {
-        if let Some(other) = &mut self.instead {
-            return other.flush();
-        }
         self.finish();
         let rest = self.dpb.flush();
         self.show(rest);
@@ -813,18 +790,12 @@ impl VideoDecoder for H264Decoder {
         Ok(self.reel.ready(0))
     }
     fn reset(&mut self) -> Result<()> {
-        if let Some(other) = &mut self.instead {
-            return other.reset();
-        }
         self.forget();
         self.reel.set_floor(None);
         Ok(())
     }
     fn set_seek_floor(&mut self, floor_secs: Option<f64>) {
         self.reel.set_floor(floor_secs);
-        if let Some(other) = &mut self.instead {
-            other.set_seek_floor(floor_secs);
-        }
     }
     /// Its pictures are shown like any other.
     fn previews_seeks(&self) -> bool {

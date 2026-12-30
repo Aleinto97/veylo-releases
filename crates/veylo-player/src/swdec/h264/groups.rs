@@ -130,7 +130,7 @@ mod tests {
         let units = units(6, 4, &pps, grown.2);
         let rows = units
             .chunks(6)
-            .map(|row| row.iter().map(|g| (b'0' + g) as char));
+            .map(|row| row.iter().map(|g| char::from(b'0' + g.min(&9))));
         rows.map(|row| row.collect::<String>())
             .collect::<Vec<_>>()
             .join(" ")

@@ -1312,7 +1312,7 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
         need(y_origin, vh, p.y.row_inc, vw)?;
         need(u_origin, ch, p.u.row_inc, cw)?;
         need(v_origin, ch, p.v.row_inc, cw)?;
-        let (y, uv) = crate::swdec::i420_to_nv12(
+        let (y, uv) = crate::swdec::pack::i420_to_nv12(
             vw,
             vh,
             (&buf[y_origin..], p.y.row_inc),
@@ -1343,7 +1343,7 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
         if p.y.col_inc == bps && shift == 0 {
             out.copy_from_slice(&row[..y_stride]);
         } else if p.y.col_inc == bps && bps == 2 {
-            crate::swdec::shift_row_16(out, &row[..y_stride], shift);
+            crate::swdec::pack::shift_row_16(out, &row[..y_stride], shift);
         } else {
             for (c, o) in out.chunks_exact_mut(bps).enumerate() {
                 put(o, &row[c * p.y.col_inc..]);
@@ -1369,7 +1369,7 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
             if shift == 0 {
                 out.copy_from_slice(row);
             } else {
-                crate::swdec::shift_row_16(out, row, shift);
+                crate::swdec::pack::shift_row_16(out, row, shift);
             }
             continue;
         }
@@ -1377,7 +1377,7 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
             // The same bytes the per-sample walk reads: V from v_origin,
             // U one byte on, through v_origin + 2 * cw.
             let row = span(buf, v_origin + r * p.v.row_inc, uv_stride)?;
-            crate::swdec::swap_pairs_row_8(out, row);
+            crate::swdec::pack::swap_pairs_row_8(out, row);
             continue;
         }
         let u_row = span(
@@ -1391,11 +1391,11 @@ fn pack_frame(buf: &[u8], p: &Planes) -> Result<Packed> {
             row_span(cw, p.v.col_inc, bps),
         )?;
         if bps == 2 && p.u.col_inc == 2 && p.v.col_inc == 2 {
-            crate::swdec::interleave_row_16(out, u_row, v_row, shift);
+            crate::swdec::pack::interleave_row_16(out, u_row, v_row, shift);
             continue;
         }
         if bps == 1 && p.u.col_inc == 1 && p.v.col_inc == 1 {
-            crate::swdec::interleave_row_8(out, u_row, v_row);
+            crate::swdec::pack::interleave_row_8(out, u_row, v_row);
             continue;
         }
         for (c, o) in out.chunks_exact_mut(2 * bps).enumerate() {

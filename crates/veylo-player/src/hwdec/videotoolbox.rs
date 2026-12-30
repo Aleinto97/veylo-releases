@@ -20,9 +20,7 @@
 //!   engine starts over from where the film is.
 //! * Hardware decoding is *enabled*, not required, so VideoToolbox's own
 //!   software H.264 / HEVC decoders work where there is no GPU decoder
-//!   (virtual machines such as CI's Macs). They can be asked for by
-//!   themselves too, for a film the hardware takes and then fails
-//!   ([`VideoToolboxDecoder::software`]).
+//!   (virtual machines such as CI's Macs).
 //! * Packets are rewritten to 4-byte big-endian NAL lengths; parameter sets,
 //!   access unit delimiters and filler move out of the samples (and the
 //!   Dolby Vision RPU / enhancement layer NAL units are dropped: Profile 5
@@ -1800,13 +1798,8 @@ pub(super) mod imp {
     unsafe impl Send for Session {}
 
     impl Session {
-        /// On the Mac's graphics chip where that can, unless not `hardware`.
-        fn new(
-            spec: &FormatSpec,
-            format: Cf,
-            hardware: bool,
-            refcon: *const Port,
-        ) -> Result<Session> {
+        /// On the Mac's graphics chip where that can.
+        fn new(spec: &FormatSpec, format: Cf, refcon: *const Port) -> Result<Session> {
             let pixel_format = spec.pixel_format();
             let decoder_spec = cf_dictionary()?;
             // SAFETY: VideoToolbox / CoreFoundation constants.
@@ -1814,11 +1807,7 @@ pub(super) mod imp {
                 cf_set(
                     &decoder_spec,
                     kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-                    if hardware {
-                        kCFBooleanTrue
-                    } else {
-                        kCFBooleanFalse
-                    },
+                    kCFBooleanTrue,
                 );
             }
             let attributes = cf_dictionary()?;
@@ -1933,8 +1922,6 @@ pub(super) mod imp {
         session: Option<Session>,
         port: Arc<Port>,
         name: &'static str,
-        /// Whether the graphics chip may decode.
-        hardware: bool,
         track: VideoTrackInfo,
         nal_codec: Option<NalCodec>,
         nal_length_size: u8,
@@ -1974,29 +1961,8 @@ pub(super) mod imp {
 
     impl VideoToolboxDecoder {
         pub fn new(track: &VideoTrackInfo) -> Result<Self> {
-            Self::open(track, true)
-        }
-
-        /// The system's own H.264 or HEVC decoder on the processor.
-        pub fn software(track: &VideoTrackInfo) -> Result<Self> {
-            if !matches!(track.codec, VideoCodec::H264 | VideoCodec::Hevc) {
-                return Err(PlayerError::UnsupportedCodec(format!(
-                    "VideoToolbox has no software decoder for {:?}",
-                    track.codec
-                )));
-            }
-            Self::open(track, false)
-        }
-
-        fn open(track: &VideoTrackInfo, hardware: bool) -> Result<Self> {
             register_supplemental_decoders();
             let (name, nal_codec) = match track.codec {
-                VideoCodec::H264 if !hardware => {
-                    ("VideoToolbox H.264 (software)", Some(NalCodec::H264))
-                }
-                VideoCodec::Hevc if !hardware => {
-                    ("VideoToolbox HEVC (software)", Some(NalCodec::Hevc))
-                }
                 VideoCodec::H264 => ("VideoToolbox H.264", Some(NalCodec::H264)),
                 VideoCodec::Hevc => ("VideoToolbox HEVC", Some(NalCodec::Hevc)),
                 VideoCodec::Vp9 => {
@@ -2021,7 +1987,6 @@ pub(super) mod imp {
                 session: None,
                 port: Arc::default(),
                 name,
-                hardware,
                 track: track.clone(),
                 nal_codec,
                 nal_length_size: 0,
@@ -2347,7 +2312,7 @@ pub(super) mod imp {
                 .ok_or_else(|| hw_err("no format to make a VideoToolbox session with"))?;
             self.session = None;
             let format = format_description(&spec)?;
-            self.session = Some(Session::new(&spec, format, self.hardware, self.refcon())?);
+            self.session = Some(Session::new(&spec, format, self.refcon())?);
             self.format_dirty = false;
             self.pps_only = false;
             self.pass_pps = false;

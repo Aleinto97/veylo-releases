@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::pack::Packed;
 use super::reel::Looks;
-use super::Packed;
 use crate::bitstream::{sei_payload, BitReader};
 use crate::PixelFormat;
 

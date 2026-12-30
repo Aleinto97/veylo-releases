@@ -1,13 +1,12 @@
 //! The pictures of a film by our own decoder, as the renderer gets them (NV12, or P010 for deeper
 //! ones) on the standard output (`-` for none), and how long they took. Compare them with another
 //! decoder's, such as `ffmpeg -i FILE -map 0:v:0 -fps_mode passthrough -pix_fmt nv12 -f rawvideo -`,
-//! or with those of the library a system has (`library` as the last word). `planar` writes the two
-//! planes of chroma one after the other, as `vpxdec --i420` does, and pictures of a stream whose size
-//! changes each as large as it is. `fps=60` has the decoder work as for so many a second: for a film
-//! it keeps fewer pictures ahead. `sums` compares the pictures of an HEVC stream with the sums it
-//! brings of them itself.
+//! or with what another build of this program writes. `planar` writes the two planes of chroma one after
+//! the other, as `vpxdec --i420` does, and pictures of a stream whose size changes each as large as it
+//! is. `fps=60` has the decoder work as for so many a second: for a film it keeps fewer pictures ahead.
+//! `sums` compares the pictures of an HEVC stream with the sums it brings of them itself.
 use std::io::Write;
-use veylo_player::swdec::{open_software, HevcDecoder, LibavcodecDecoder};
+use veylo_player::swdec::{open_software, HevcDecoder};
 use veylo_player::{
     demux, Packet, PixelFormat, TrackKind, VideoCodec, VideoDecoder, VideoTrackInfo,
 };
@@ -32,7 +31,6 @@ fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let file = words.first().expect("a file");
     let quiet = words.iter().any(|w| w == "-");
-    let library = words.iter().any(|w| w == "library");
     let planar = words.iter().any(|w| w == "planar");
     if words.iter().any(|w| w == "sums") {
         return sums(file);
@@ -42,10 +40,7 @@ fn main() {
     if let Some(fps) = words.iter().find_map(|w| w.strip_prefix("fps=")) {
         track.fps = fps.parse().expect("a number");
     }
-    let mut decoder: Box<dyn VideoDecoder> = match library {
-        true => Box::new(LibavcodecDecoder::new(&track).expect("a library")),
-        false => open_software(&track).expect("a stream we make"),
-    };
+    let mut decoder = open_software(&track).expect("a stream we make");
     let mut out = std::io::stdout().lock();
     let (mut count, mut packets) = (0, 0);
     let began = std::time::Instant::now();

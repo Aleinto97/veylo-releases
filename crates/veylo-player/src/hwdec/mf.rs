@@ -1847,7 +1847,7 @@ impl MfVideoDecoder {
                         let off = (ay / 2 + r) * chroma_pitch + ax / 2;
                         let u = row(u_base + off, cw)?;
                         let v = row(v_base + off, cw)?;
-                        crate::swdec::interleave_row_8(out_row, u, v);
+                        crate::swdec::pack::interleave_row_8(out_row, u, v);
                     }
                 }
                 uv_plane
