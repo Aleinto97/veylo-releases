@@ -16,23 +16,31 @@ pub(super) struct Size {
     pub rows: usize,
     /// Three, or one where there is no colour.
     pub planes: usize,
+    /// How often the two of chroma have half as many samples to a line, and half as many lines.
+    pub halved: [u32; 2],
 }
 impl Size {
     /// Lines of plane `c`.
     pub fn lines(self, c: usize) -> usize {
-        self.rows * side(c)
+        self.rows * self.side(c)[1]
     }
     /// Samples to a line of plane `c`: luma, then the two of chroma.
+    #[inline(always)]
     pub fn stride(self, c: usize) -> usize {
-        self.columns * side(c)
+        self.columns * self.side(c)[0]
     }
-}
-/// Samples to the side of a macroblock in plane `c`.
-pub(super) const fn side(c: usize) -> usize {
-    if c == 0 {
-        16
-    } else {
-        8
+    /// Samples to a line of a macroblock in plane `c`, and its lines.
+    #[inline(always)]
+    pub fn side(self, c: usize) -> [usize; 2] {
+        match c {
+            0 => [16; 2],
+            _ => self.halved.map(|halved| 16 >> halved),
+        }
+    }
+    /// Chroma is made like luma: it has as many samples.
+    #[inline(always)]
+    pub fn full(self) -> bool {
+        self.planes > 1 && self.halved == [0; 2]
     }
 }
 
@@ -89,9 +97,20 @@ impl<S: Sample> Band<S> {
     pub fn new(size: Size, unit: usize) -> Self {
         Self {
             planes: [0, 1, 2].map(|c| {
-                let lines = if c < size.planes { side(c) + 1 } else { 0 };
+                let lines = if c < size.planes {
+                    size.side(c)[1] + 1
+                } else {
+                    0
+                };
                 vec![S::default(); size.stride(c) * unit * lines]
             }),
+        }
+    }
+    /// Has the lowest lines of the one above it, as they are now.
+    pub fn goes_under(&mut self, above: &Self, size: Size, unit: usize) {
+        for (c, plane) in self.planes[..size.planes].iter_mut().enumerate() {
+            let (lines, [_, high]) = (size.stride(c) * unit, size.side(c));
+            plane[..lines].copy_from_slice(&above.planes[c][high * lines..][..lines]);
         }
     }
 }
@@ -230,14 +249,15 @@ impl<S: Sample> Frame<S> {
     /// Which band has a line of the frame's plane `c`, and which of its lines that is.
     #[inline(always)]
     fn place(&self, c: usize, y: usize) -> (usize, usize) {
-        let shift = side(c).trailing_zeros();
+        let [_, high] = self.size.side(c);
+        let shift = high.trailing_zeros();
         match self.rows {
-            Rows::Single => (y >> shift, (y & (side(c) - 1)) + 1),
-            Rows::Pairs => (y >> (shift + 1), (y & (2 * side(c) - 1)) + 2),
+            Rows::Single => (y >> shift, (y & (high - 1)) + 1),
+            Rows::Pairs => (y >> (shift + 1), (y & (2 * high - 1)) + 2),
             Rows::Fields => {
                 let (field, y) = (self.field(y & 1), y >> 1);
                 let band = field * (self.bands.len() / 2) + (y >> shift);
-                (band, (y & (side(c) - 1)) + 1)
+                (band, (y & (high - 1)) + 1)
             }
         }
     }
@@ -260,7 +280,7 @@ impl<S: Sample> Frame<S> {
         mut with: impl FnMut(usize, &'a [S]),
     ) {
         let (first, step) = lines_of(part);
-        let (stride, side) = (self.size.stride(c), side(c));
+        let (stride, [_, side]) = (self.size.stride(c), self.size.side(c));
         let last = (self.size.lines(c) / step) as i32 - 1;
         let mut i = 0;
         while i < many {
@@ -338,13 +358,17 @@ mod tests {
     /// beyond an edge there is that of the edge.
     #[test]
     fn lines_are_where_they_belong() {
-        let size = Size {
-            columns: 3,
-            rows: 4,
-            planes: 3,
-        };
         let value = |c: usize, x: usize, y: usize| (c * 7919 + y * 101 + x) as u16;
-        for rows in [Rows::Single, Rows::Pairs, Rows::Fields] {
+        let all = [Rows::Single, Rows::Pairs, Rows::Fields];
+        let halved = [[1u32, 1], [1, 0], [0, 0]];
+        for (rows, halved) in (all.into_iter()).flat_map(|rows| halved.map(|halved| (rows, halved)))
+        {
+            let size = Size {
+                columns: 3,
+                rows: 4,
+                planes: 3,
+                halved,
+            };
             let frame = Frame::<u16>::new(size, 1, rows);
             let mut bands: Vec<_> = (0..size.rows / rows.unit())
                 .map(|_| Band::<u16>::new(size, rows.unit()))

@@ -1,8 +1,8 @@
 //! The filter that smooths the edges of blocks (8.7), a row of macroblocks at a time.
 
 use super::super::bands::Sample;
-use super::frame::{field_of, side, Band, Motion};
-use super::picture::{Kind, Maker, Mb};
+use super::frame::{field_of, Band, Motion, Size};
+use super::picture::{Maker, Mb};
 use super::slice::Slice;
 use super::tables::{ALPHA, BETA, TC0};
 use crate::bitstream::h264::{Pps, SliceHeader};
@@ -97,7 +97,7 @@ impl Between<'_> {
     #[inline(always)]
     fn strength(&self, blocks: impl Fn(usize) -> (usize, usize)) -> Strength {
         let (p, q) = (self.p, self.q);
-        if p.mb.kind != Kind::Inter || q.mb.kind != Kind::Inter {
+        if p.mb.hard || q.mb.hard {
             return [self.intra; 4];
         }
         std::array::from_fn(|i| {
@@ -155,7 +155,7 @@ impl<S: Sample> Maker<'_, S> {
             band: &mut self.band,
             above: self.above.as_mut(),
             stride: [0, 1, 2].map(|c| self.size.stride(c)),
-            planes: self.size.planes,
+            size: self.size,
             unit: 1,
             depth: self.depth,
             top: self.top,
@@ -202,7 +202,7 @@ impl<S: Sample> Maker<'_, S> {
             band: &mut self.band,
             above: self.above.as_mut(),
             stride: [0, 1, 2].map(|c| self.size.stride(c)),
-            planes: self.size.planes,
+            size: self.size,
             unit: 2,
             depth: self.depth,
             top: self.top,
@@ -310,7 +310,7 @@ struct Bands<'a, S> {
     band: &'a mut Band<S>,
     above: Option<&'a mut Band<S>>,
     stride: [usize; 3],
-    planes: usize,
+    size: Size,
     /// Rows of macroblocks to a band.
     unit: usize,
     depth: [u32; 2],
@@ -319,7 +319,7 @@ struct Bands<'a, S> {
 impl<S: Sample> Bands<'_, S> {
     /// The edges of its transform inside a macroblock.
     fn inside(&mut self, x: usize, q: Side, across: bool, how: &Smooth, far: i32, lines: Lines) {
-        let whole = q.mb.one && q.mb.kind == Kind::Inter;
+        let whole = q.mb.one && !q.mb.hard;
         if whole && q.mb.filled == 0 {
             return;
         }
@@ -336,14 +336,19 @@ impl<S: Sample> Bands<'_, S> {
             },
         };
         for edge in 1..4 {
-            if q.mb.eight && edge % 2 == 1 {
+            // (Chroma that has as many lines as luma, and half the samples to a line, has edges of its own
+            // where one transform goes on in luma.)
+            let own = across && self.size.halved == [1, 0];
+            if q.mb.eight && edge % 2 == 1 && !own {
                 continue;
             }
             let strength = between.strength(|i| {
                 let block = edge * step + i * along;
                 (block - step, block)
             });
-            self.edges(x, edge, across, &strength, how, (q.mb.qp, q.mb.qp), lines);
+            let first = usize::from(q.mb.eight && edge % 2 == 1);
+            let qp = (q.mb.qp, q.mb.qp);
+            self.edges_from(first, x, edge, across, &strength, how, qp, lines);
         }
     }
 
@@ -360,28 +365,49 @@ impl<S: Sample> Bands<'_, S> {
         qp: (i8, i8),
         lines: Lines,
     ) {
-        for c in 0..if edge % 2 == 0 { self.planes } else { 1 } {
+        self.edges_from(0, x, edge, across, strength, how, qp, lines);
+    }
+    /// The same from plane `first` on.
+    #[allow(clippy::too_many_arguments)]
+    fn edges_from(
+        &mut self,
+        first: usize,
+        x: usize,
+        edge: usize,
+        across: bool,
+        strength: &Strength,
+        how: &Smooth,
+        qp: (i8, i8),
+        lines: Lines,
+    ) {
+        for c in first..self.size.planes {
+            let [wide, high] = self.size.side(c);
+            // How far the edge is from the first one of the macroblock.
+            let from = edge * 4 * if across { high } else { wide } / 16;
+            if from % 4 > 0 {
+                // (Within a block of chroma.)
+                break;
+            }
             let Some(filter) = self.filter(c, strength, how, qp) else {
                 continue;
             };
-            let (n, stride) = (side(c), self.stride[c]);
+            let stride = self.stride[c];
             // (Lines of a field lie as close in chroma as in luma.)
             let first = match lines.apart {
-                1 => lines.first * n / 16,
+                1 => lines.first * high / 16,
                 _ => lines.first,
             };
-            let from = edge * 4 * n / 16;
             let (line, sample) = if across {
-                (first + from * lines.apart, x * n)
+                (first + from * lines.apart, x * wide)
             } else {
-                (first, x * n + from)
+                (first, x * wide + from)
             };
             // Lines above the first one of the band are the last ones of the one above.
             let over = across && line < lines.apart;
             let cut = Cut {
                 stride: stride * lines.apart,
                 at: (self.unit + line) * stride + sample,
-                over: over.then_some((self.unit + n * self.unit + line) * stride + sample),
+                over: over.then_some((self.unit + high * self.unit + line) * stride + sample),
             };
             let own = &mut self.band.planes[c];
             let above = match &mut self.above {
@@ -389,23 +415,31 @@ impl<S: Sample> Bands<'_, S> {
                 None => &mut [],
             };
             // 16 bits do for the sums of samples of up to 12.
-            match (c, filter.top <= 4095, across) {
-                (0, true, true) => cut.lines::<S, i16, 16, 8>(own, above, 3, |v| luma(v, &filter)),
-                (0, true, false) => {
+            match (wide, filter.top <= 4095, across) {
+                (16, true, true) => cut.lines::<S, i16, 16, 8>(own, above, 3, |v| luma(v, &filter)),
+                (16, true, false) => {
                     cut.columns::<S, i16, 16, 8, 128, false>(own, |v| luma(v, &filter))
                 }
-                (0, false, true) => {
+                (16, false, true) => {
                     cut.lines::<S, i32, 16, 8>(own, above, 3, |v| luma_deep(v, &filter));
                 }
-                (0, false, false) => {
+                (16, false, false) => {
                     cut.columns::<S, i32, 16, 8, 128, false>(own, |v| luma_deep(v, &filter));
                 }
                 (_, true, true) => cut.lines::<S, i16, 8, 4>(own, above, 1, |v| chroma(v, &filter)),
+                (_, true, false) if high == 16 => {
+                    cut.columns::<S, i16, 16, 4, 64, false>(own, |v| twice(v, &filter, chroma));
+                }
                 (_, true, false) => {
                     cut.columns::<S, i16, 8, 4, 32, false>(own, |v| chroma(v, &filter));
                 }
                 (_, false, true) => {
                     cut.lines::<S, i32, 8, 4>(own, above, 1, |v| chroma_deep(v, &filter));
+                }
+                (_, false, false) if high == 16 => {
+                    cut.columns::<S, i32, 16, 4, 64, false>(own, |v| {
+                        twice(v, &filter, chroma_deep)
+                    });
                 }
                 (_, false, false) => {
                     cut.columns::<S, i32, 8, 4, 32, false>(own, |v| chroma_deep(v, &filter));
@@ -424,21 +458,27 @@ impl<S: Sample> Bands<'_, S> {
         how: &Smooth,
         qp: (i8, i8),
     ) {
-        for c in 0..self.planes {
+        for c in 0..self.size.planes {
             let Some(filter) = self.filter(c, strength, how, qp) else {
                 continue;
             };
-            let (n, stride) = (side(c), self.stride[c]);
+            let ([wide, high], stride) = (self.size.side(c), self.stride[c]);
             let cut = Cut {
                 stride: 2 * stride,
-                at: (self.unit + half * n + line) * stride + x * n,
+                at: (self.unit + half * high + line) * stride + x * wide,
                 over: None,
             };
             let own = &mut self.band.planes[c];
-            match (c, filter.top <= 4095) {
-                (0, true) => cut.columns::<S, i16, 16, 8, 128, true>(own, |v| luma(v, &filter)),
-                (0, false) => {
+            match (wide, filter.top <= 4095) {
+                (16, true) => cut.columns::<S, i16, 16, 8, 128, true>(own, |v| luma(v, &filter)),
+                (16, false) => {
                     cut.columns::<S, i32, 16, 8, 128, true>(own, |v| luma_deep(v, &filter))
+                }
+                (_, true) if high == 16 => {
+                    cut.columns::<S, i16, 16, 4, 64, true>(own, |v| twice(v, &filter, chroma));
+                }
+                (_, false) if high == 16 => {
+                    cut.columns::<S, i32, 16, 4, 64, true>(own, |v| twice(v, &filter, chroma_deep));
                 }
                 (_, true) => cut.columns::<S, i16, 8, 4, 32, true>(own, |v| chroma(v, &filter)),
                 (_, false) => {
@@ -629,6 +669,28 @@ fn mixed<S: Sample, const ALL: usize>(all: &[S; ALL]) -> [S; ALL] {
         *out = [*one, *two];
     }
     out
+}
+
+/// An edge of chroma that has as many lines as luma: 16 places, which are smoothed eight at a time.
+#[inline(always)]
+fn twice<V: Number>(
+    v: &mut [[V; 16]; 4],
+    filter: &Filter,
+    smooth: impl Fn(&mut [[V; 8]; 4], &Filter),
+) {
+    for half in 0..2 {
+        let mut own = v.map(|line| line.as_chunks::<8>().0[half]);
+        // (Two of the four parts of the edge, each twice as long.)
+        let [a, b] = [0, 1].map(|i| filter.limits[half * 2 + i]);
+        let filter = Filter {
+            limits: [a, a, b, b],
+            ..*filter
+        };
+        smooth(&mut own, &filter);
+        for (v, own) in v.iter_mut().zip(own) {
+            v.as_chunks_mut::<8>().0[half] = own;
+        }
+    }
 }
 
 /// What the filter reckons with: 16 bits hold every sum of samples of up to 12.

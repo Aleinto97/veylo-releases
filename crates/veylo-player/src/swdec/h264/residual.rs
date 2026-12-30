@@ -8,14 +8,14 @@ use crate::bitstream::h264::Pps;
 pub(super) struct Factors {
     /// Of intra luma and the two of chroma, then of inter ones.
     pub of4: [[[i32; 16]; 6]; 6],
-    /// Of intra luma, and of inter.
-    pub of8: [[[i32; 64]; 6]; 2],
+    /// Of intra luma, and of inter; then of the two of chroma, where these are made like luma.
+    pub of8: [[[i32; 64]; 6]; 6],
 }
 impl Factors {
     pub fn new(pps: &Pps) -> Self {
         let mut f = Self {
             of4: [[[0; 16]; 6]; 6],
-            of8: [[[0; 64]; 6]; 2],
+            of8: [[[0; 64]; 6]; 6],
         };
         for (list, of4) in f.of4.iter_mut().enumerate() {
             let weights = pps.scaling_lists.raster_4x4(list);
@@ -117,6 +117,37 @@ pub(super) fn add_4x4<S: Sample>(out: &mut [S], stride: usize, c: &[i32; 16], to
 /// Rows for columns.
 fn turned<const N: usize>(c: [[i32; N]; N]) -> [[i32; N]; N] {
     std::array::from_fn(|y| std::array::from_fn(|x| c[x][y]))
+}
+
+/// What a block without a transform says of each of its samples, line by line. `along`: each says only how it
+/// differs from the one before it: above it (`false`) or beside it.
+pub(super) fn add_plain<S: Sample>(
+    out: &mut [S],
+    stride: usize,
+    (c, wide): (&mut [i32], usize),
+    along: Option<bool>,
+    top: i32,
+) {
+    match along {
+        Some(true) => {
+            for line in c.chunks_exact_mut(wide) {
+                for x in 1..wide {
+                    line[x] = line[x].wrapping_add(line[x - 1]);
+                }
+            }
+        }
+        Some(false) => {
+            for i in wide..c.len() {
+                c[i] = c[i].wrapping_add(c[i - wide]);
+            }
+        }
+        None => {}
+    }
+    for (line, c) in out.chunks_mut(stride).zip(c.chunks_exact(wide)) {
+        for (o, more) in line.iter_mut().zip(c) {
+            *o = S::of(o.get().saturating_add(*more).clamp(0, top));
+        }
+    }
 }
 
 /// Only the average: the same for all sixteen.

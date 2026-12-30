@@ -10,7 +10,11 @@ fn err(msg: impl Into<String>) -> PlayerError {
 }
 
 pub const NAL_SLICE: u8 = 1;
+/// The three parts of a slice whose coefficients come apart from the rest: all but these, those of intra
+/// macroblocks, and those of the others.
 pub const NAL_SLICE_DPA: u8 = 2;
+pub const NAL_SLICE_DPB: u8 = 3;
+pub const NAL_SLICE_DPC: u8 = 4;
 pub const NAL_SLICE_IDR: u8 = 5;
 pub const NAL_SEI: u8 = 6;
 pub const NAL_SPS: u8 = 7;
@@ -329,6 +333,17 @@ pub fn recovery_frame_cnt(ebsp: &[u8]) -> Option<u32> {
         }
         rest = rest.get(size..)?;
     }
+}
+
+/// Which build of x264 wrote a stream, as it says in a message (a unit of SEI) with the first picture.
+pub fn x264_build(unit: &[u8]) -> Option<u32> {
+    const WORDS: &[u8] = b"x264 - core ";
+    let at = unit.windows(WORDS.len()).position(|w| w == WORDS)?;
+    let digits = unit[at + WORDS.len()..].iter().take(6);
+    let digits = digits.take_while(|b| b.is_ascii_digit());
+    digits.fold(None, |v: Option<u32>, b| {
+        Some(v.unwrap_or(0) * 10 + u32::from(b - b'0'))
+    })
 }
 
 /// Sequence parameter set (7.3.2.1.1).
@@ -706,7 +721,7 @@ impl Sps {
 }
 
 /// Picture parameter set (7.3.2.2).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pps {
     pub pic_parameter_set_id: u32,
     pub seq_parameter_set_id: u32,
@@ -714,7 +729,11 @@ pub struct Pps {
     pub bottom_field_pic_order_in_frame_present_flag: bool,
     pub num_slice_groups_minus1: u32,
     pub slice_group_map_type: u32,
+    pub slice_group_change_direction_flag: bool,
     pub slice_group_change_rate_minus1: u32,
+    /// What the kinds 0, 2 and 6 of the map say: the lengths of runs less one, the corners of rectangles (upper
+    /// left and lower right by turns), or the group of each unit.
+    pub slice_groups: Vec<u32>,
     pub num_ref_idx_l0_default_active_minus1: u32,
     pub num_ref_idx_l1_default_active_minus1: u32,
     pub weighted_pred_flag: bool,
@@ -760,30 +779,32 @@ impl Pps {
             return Err(err("num_slice_groups_minus1 out of range"));
         }
         let mut slice_group_map_type = 0;
+        let mut slice_group_change_direction_flag = false;
         let mut slice_group_change_rate_minus1 = 0;
+        let mut slice_groups = Vec::new();
         if num_slice_groups_minus1 > 0 {
             slice_group_map_type = r.read_ue()?;
             match slice_group_map_type {
                 0 => {
                     for _ in 0..=num_slice_groups_minus1 {
-                        r.read_ue()?; // run_length_minus1
+                        slice_groups.push(r.read_ue()?); // run_length_minus1
                     }
                 }
                 2 => {
                     for _ in 0..num_slice_groups_minus1 {
-                        r.read_ue()?; // top_left
-                        r.read_ue()?; // bottom_right
+                        slice_groups.push(r.read_ue()?); // top_left
+                        slice_groups.push(r.read_ue()?); // bottom_right
                     }
                 }
                 3..=5 => {
-                    r.read_flag()?; // slice_group_change_direction_flag
+                    slice_group_change_direction_flag = r.read_flag()?;
                     slice_group_change_rate_minus1 = r.read_ue()?;
                 }
                 6 => {
                     let pic_size_in_map_units_minus1 = r.read_ue()?;
                     let bits = 32 - num_slice_groups_minus1.leading_zeros(); // Ceil(Log2(n + 1))
                     for _ in 0..=pic_size_in_map_units_minus1 {
-                        r.read_bits(bits)?;
+                        slice_groups.push(r.read_bits(bits)?); // slice_group_id
                     }
                 }
                 1 => {}
@@ -828,7 +849,9 @@ impl Pps {
             bottom_field_pic_order_in_frame_present_flag,
             num_slice_groups_minus1,
             slice_group_map_type,
+            slice_group_change_direction_flag,
             slice_group_change_rate_minus1,
+            slice_groups,
             num_ref_idx_l0_default_active_minus1,
             num_ref_idx_l1_default_active_minus1,
             weighted_pred_flag,
@@ -1000,7 +1023,7 @@ impl SliceHeader {
         sps: &Sps,
         pps: &Pps,
     ) -> Result<Self> {
-        if !matches!(nal_unit_type, NAL_SLICE | NAL_SLICE_IDR) {
+        if !matches!(nal_unit_type, NAL_SLICE | NAL_SLICE_DPA | NAL_SLICE_IDR) {
             return Err(err(format!(
                 "NAL type {nal_unit_type} is not a coded slice"
             )));
@@ -1413,6 +1436,16 @@ pub(crate) mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn x264_says_which_build_it_is() {
+        let said =
+            |words: &str| x264_build(&[&[6, 5, 90][..], &[7; 16], words.as_bytes()].concat());
+        assert_eq!(said("x264 - core 68 r1179 96e2229 - H.264"), Some(68));
+        assert_eq!(said("x264 - core 164"), Some(164));
+        assert_eq!(said("x264 - core "), None);
+        assert_eq!(said("x265 (build 199)"), None);
     }
 
     #[test]

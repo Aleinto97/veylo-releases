@@ -9,6 +9,7 @@
 mod bits;
 mod edges;
 mod frame;
+mod groups;
 mod inter;
 mod intra;
 pub(crate) mod key;
@@ -16,6 +17,7 @@ mod motion;
 mod picture;
 mod residual;
 mod slice;
+mod switch;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -31,16 +33,17 @@ use super::reel::{ahead, pack, threads, Flight, Looks, Reel, Whole};
 use super::threads::{Room as AnyRoom, Workers};
 use super::{decode_error, Packed};
 use crate::bitstream::h264::{
-    recovery_frame_cnt, ParsedNal, Pps, SliceHeader, SliceType, Sps, NAL_END_SEQUENCE,
-    NAL_END_STREAM, NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_IDR, NAL_SPS,
+    recovery_frame_cnt, x264_build, ParsedNal, Pps, SliceHeader, SliceType, Sps, NAL_END_SEQUENCE,
+    NAL_END_STREAM, NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SLICE_DPA, NAL_SLICE_DPB, NAL_SLICE_DPC,
+    NAL_SLICE_IDR, NAL_SPS,
 };
 use crate::bitstream::h264_dpb::{self, CurrentPicture, Dpb, DpbPicture, Part};
-use crate::bitstream::{packet_nals, ColorSignal, NalHeader, StreamLight, TrackUnits};
+use crate::bitstream::{packet_nals, BitReader, ColorSignal, NalHeader, StreamLight, TrackUnits};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
 use frame::{Frame, Rows, Size};
 use picture::{Maker, Picture, Room, Spare};
 use residual::Factors;
-use slice::{lists_of_pairs, Job, Reference};
+use slice::{lists_of_pairs, Job, Reference, Rest};
 
 /// The largest picture any level allows, in macroblocks (8192 x 4352), and what all that are kept for
 /// others may have together (table A-1).
@@ -52,14 +55,8 @@ fn unsupported(what: &str) -> PlayerError {
 }
 /// Whether the pictures of a sequence are ones this decoder makes.
 fn makes(sps: &Sps) -> Result<()> {
-    if sps.chroma_format_idc > 1 {
-        return Err(unsupported("whose chroma is not 4:2:0"));
-    }
     if sps.bit_depth_luma_minus8 > 6 || sps.bit_depth_chroma_minus8 > 6 {
         return Err(unsupported("of more than 14 bits"));
-    }
-    if sps.qpprime_y_zero_transform_bypass_flag {
-        return Err(unsupported("without a transform"));
     }
     let size = sps.pic_width_in_mbs() * sps.frame_height_in_mbs();
     if size > MOST || size * sps.max_num_ref_frames > MOST_KEPT {
@@ -78,6 +75,8 @@ struct Slices {
     pps: Arc<Pps>,
     factors: Arc<Factors>,
     data: Vec<u8>,
+    /// Where it comes in three parts: its number, and the other two.
+    apart: Option<(u32, Rest)>,
     lists: [Vec<Option<DpbPicture>>; 2],
 }
 
@@ -107,7 +106,7 @@ impl<S: Sample> Pictures<S> {
         (number, cur): (u32, &CurrentPicture),
         sps: &Arc<Sps>,
         slices: Vec<Slices>,
-        spare: Option<(u32, Part)>,
+        (spare, own_way): (Option<(u32, Part)>, bool),
     ) {
         let orders = [cur.top_field_order_cnt, cur.bottom_field_order_cnt];
         let part = cur.part;
@@ -149,6 +148,7 @@ impl<S: Sample> Pictures<S> {
                 pps: slice.pps,
                 factors: slice.factors,
                 data: slice.data,
+                apart: slice.apart.map(|(_, rest)| rest),
                 lists: match rows {
                     Rows::Pairs => lists_of_pairs(lists),
                     _ => vec![lists],
@@ -163,7 +163,7 @@ impl<S: Sample> Pictures<S> {
             .entry(number)
             .or_insert_with(|| Arc::new(Frame::new(self.size, number, rows)));
         let frame = Arc::clone(frame);
-        let own = Arc::new(Made(Arc::clone(&frame), part));
+        let own = Arc::new(Made(vec![Arc::clone(&frame)], part));
         let (depth, sps, stop) = (self.depth, Arc::clone(sps), Arc::clone(stop));
         workers.give(Box::new(move |room: &mut AnyRoom| {
             let promise = Promise(&frame, part, depth);
@@ -172,6 +172,7 @@ impl<S: Sample> Pictures<S> {
                     part,
                     orders,
                     smooth: true,
+                    own_way,
                 };
                 Maker::new(&frame, picture, &sps, room.of::<Room>(), spare, &stop).make(&jobs);
             });
@@ -213,81 +214,120 @@ impl<S: Sample> Drop for Promise<'_, S> {
         self.0.fill(self.1, self.2);
     }
 }
+/// (Of planes that are made apart: each has a picture of its own.)
 fn size_of(sps: &Sps) -> Size {
+    let chroma = sps.chroma_array_type();
     Size {
         columns: sps.pic_width_in_mbs() as usize,
         rows: sps.frame_height_in_mbs() as usize,
-        planes: if sps.chroma_format_idc == 0 { 1 } else { 3 },
+        planes: if chroma == 0 { 1 } else { 3 },
+        halved: match chroma {
+            3 => [0, 0],
+            2 => [1, 0],
+            _ => [1, 1],
+        },
     }
 }
 /// The bits of a sample, of luma and of chroma.
 fn depth_of(sps: &Sps) -> [u32; 2] {
     let luma = 8 + sps.bit_depth_luma_minus8;
-    match sps.chroma_format_idc {
+    match sps.chroma_array_type() {
         0 => [luma; 2],
         _ => [luma, 8 + sps.bit_depth_chroma_minus8],
     }
 }
 
-/// A picture, or a field of one, that is made or being made.
-struct Made<S: Sample>(Arc<Frame<S>>, Part);
+/// A picture, or a field of one, that is made or being made: in one frame, or in three, one for each plane.
+struct Made<S: Sample>(Vec<Arc<Frame<S>>>, Part);
 impl<S: Sample> Whole for Made<S> {
     fn ready(&self) -> bool {
-        self.0.whole(self.1)
+        self.0.iter().all(|frame| frame.whole(self.1))
     }
     fn wait(&self) {
-        self.0.wait(self.1);
+        self.0.iter().for_each(|frame| frame.wait(self.1));
     }
     fn pack(&self, looks: &Looks) -> Packed {
-        pack(
-            (self.0.size.planes, [1; 2]),
-            |c, y| self.0.line(c, y),
-            looks,
-        )
+        match &self.0[..] {
+            [one] => pack(
+                (one.size.planes, one.size.halved),
+                |c, y| one.line(c, y),
+                looks,
+            ),
+            all => pack((all.len(), [0; 2]), |c, y| all[c].line(0, y), looks),
+        }
     }
 }
 
-/// The two kinds.
+/// The two kinds: of all planes together, or, where a stream has its three planes made apart, of each.
 enum Engine {
-    Eight(Pictures<u8>),
-    Deep(Pictures<u16>),
+    Eight(Vec<Pictures<u8>>),
+    Deep(Vec<Pictures<u16>>),
+}
+/// The same for either kind.
+macro_rules! either {
+    ($engine:expr, $all:ident => $do:expr) => {
+        match $engine {
+            Engine::Eight($all) => $do,
+            Engine::Deep($all) => $do,
+        }
+    };
+}
+/// How many pictures one picture is made of.
+fn apart(sps: &Sps) -> usize {
+    if sps.separate_colour_plane_flag {
+        3
+    } else {
+        1
+    }
 }
 impl Engine {
     fn new(sps: &Sps) -> Self {
         if depth_of(sps) == [8; 2] {
-            Self::Eight(Pictures::new(sps))
+            Self::Eight((0..apart(sps)).map(|_| Pictures::new(sps)).collect())
         } else {
-            Self::Deep(Pictures::new(sps))
+            Self::Deep((0..apart(sps)).map(|_| Pictures::new(sps)).collect())
         }
     }
     fn fits(&self, sps: &Sps) -> bool {
-        let (size, depth) = match self {
-            Self::Eight(p) => (p.size, p.depth),
-            Self::Deep(p) => (p.size, p.depth),
-        };
-        size == size_of(sps) && depth == depth_of(sps)
+        let (size, depth, many) = either!(self, all => (all[0].size, all[0].depth, all.len()));
+        size == size_of(sps) && depth == depth_of(sps) && many == apart(sps)
+    }
+    /// Gives a picture, or a field of one, to the threads ([`Pictures::begin`]).
+    fn begin(
+        &mut self,
+        workers: &Workers,
+        stop: &Arc<AtomicBool>,
+        this: (u32, &CurrentPicture),
+        sps: &Arc<Sps>,
+        slices: Vec<Slices>,
+        with: (Option<(u32, Part)>, bool),
+    ) {
+        either!(self, all => {
+            let mut parts: Vec<Vec<Slices>> = all.iter().map(|_| Vec::new()).collect();
+            for slice in slices {
+                let last = parts.len() - 1;
+                parts[(slice.header.colour_plane_id as usize).min(last)].push(slice);
+            }
+            for (pictures, slices) in all.iter_mut().zip(parts) {
+                pictures.begin(workers, stop, this, sps, slices, with);
+            }
+        });
     }
     fn whole(&self, id: u32) -> Option<Arc<dyn Whole>> {
-        fn of<S: Sample>(p: &Pictures<S>, id: u32) -> Option<Arc<dyn Whole>> {
-            let frame = Arc::clone(p.kept.get(&id)?);
-            Some(Arc::new(Made(frame, Part::Whole)))
+        fn of<S: Sample>(all: &[Pictures<S>], id: u32) -> Option<Arc<dyn Whole>> {
+            let frames = all.iter().map(|p| p.kept.get(&id).cloned());
+            Some(Arc::new(Made(frames.collect::<Option<_>>()?, Part::Whole)))
         }
-        match self {
-            Self::Eight(p) => of(p, id),
-            Self::Deep(p) => of(p, id),
-        }
+        either!(self, all => of(all, id))
+    }
+    fn stand_in(&mut self, number: u32) {
+        either!(self, all => all.iter_mut().for_each(|p| p.stand_in(number)));
     }
     fn leave_alone(&self, pictures: &[DpbPicture]) {
-        match self {
-            Self::Eight(p) => p.leave_alone(pictures),
-            Self::Deep(p) => p.leave_alone(pictures),
-        }
+        either!(self, all => all.iter().for_each(|p| p.leave_alone(pictures)));
     }
     fn keep(&mut self, used: &[u32]) {
-        match self {
-            Self::Eight(p) => p.keep(used),
-            Self::Deep(p) => p.keep(used),
-        }
+        either!(self, all => all.iter_mut().for_each(|p| p.keep(used)));
     }
 }
 // ---------------------------------------------------------------------------
@@ -302,6 +342,8 @@ struct Pending {
     slices: Vec<Slices>,
     /// It is not to be made.
     skip: bool,
+    /// The planes, a bit for each that is made apart, whose first macroblock came.
+    begun: u8,
 }
 /// The stream was entered where it has no whole picture: each one mends a part of what the next are
 /// made from, and from the `count`th on they are right.
@@ -342,6 +384,8 @@ pub struct H264Decoder {
     light: StreamLight,
     grain: GrainNow,
     signal: ColorSignal,
+    /// An x264 wrote it that did some things its own way ([`picture::Picture::own_way`]).
+    own_way: bool,
 }
 
 impl H264Decoder {
@@ -376,6 +420,7 @@ impl H264Decoder {
             light: StreamLight::default(),
             grain: GrainNow::default(),
             signal: ColorSignal::from_track(track),
+            own_way: false,
         };
         for nal in &units.nals {
             if let Err(e) = it.note_set(nal) {
@@ -433,15 +478,25 @@ impl H264Decoder {
                         log::warn!("ignoring parameter set: {e}");
                     }
                 }
-                NAL_SLICE | NAL_SLICE_IDR => match self.slice(raw, packet.pts_secs) {
-                    Err(e @ PlayerError::UnsupportedCodec(_)) => return Err(e),
-                    Err(e) => log::warn!("dropping corrupt slice: {e}"),
-                    Ok(()) => {}
-                },
+                NAL_SLICE | NAL_SLICE_DPA | NAL_SLICE_IDR => {
+                    match self.slice(raw, packet.pts_secs) {
+                        Err(e @ PlayerError::UnsupportedCodec(_)) => return Err(e),
+                        Err(e) => log::warn!("dropping corrupt slice: {e}"),
+                        Ok(()) => {}
+                    }
+                }
+                NAL_SLICE_DPB | NAL_SLICE_DPC => {
+                    if let Err(e) = self.rest_of_slice(raw) {
+                        log::debug!("dropping corrupt part of a slice: {e}");
+                    }
+                }
                 NAL_SEI => {
                     self.light.take_sei(&raw[1..]);
                     self.grain.take_sei(&raw[1..], true);
                     self.recovery_point = recovery_frame_cnt(&raw[1..]).or(self.recovery_point);
+                    if let Some(build) = x264_build(raw) {
+                        self.own_way = build < 151;
+                    }
                 }
                 NAL_END_SEQUENCE | NAL_END_STREAM => self.finish(),
                 _ => {}
@@ -457,25 +512,34 @@ impl H264Decoder {
         let (first, id) = SliceHeader::peek_pps_id(&nal.rbsp)?;
         let (sps, pps, factors) = self.set(id)?;
         let kind = (nal.header.nal_unit_type, nal.header.nal_ref_idc);
-        let header = SliceHeader::parse(&nal.rbsp, kind.0, kind.1, &sps, &pps)?;
+        let mut header = SliceHeader::parse(&nal.rbsp, kind.0, kind.1, &sps, &pps)?;
         if header.redundant_pic_cnt > 0 {
             return Ok(());
         }
-        let part = Part::of(&header);
-        let other = self
-            .current
-            .as_ref()
-            .is_none_or(|current| current.cur.part != part);
-        if first == 0 || other {
+        let switches = matches!(header.slice_type, SliceType::Sp | SliceType::Si);
+        if switches && (sps.chroma_array_type() > 1 || depth_of(&sps) != [8; 2]) {
+            return Err(decode_error("H.264: a slice that no such stream has"));
+        }
+        let mut apart = None;
+        if kind.0 == NAL_SLICE_DPA {
+            // (After its header: which parts belong together.)
+            let mut bits = BitReader::new(&nal.rbsp);
+            bits.skip_bits(header.header_bit_size)?;
+            apart = Some((bits.read_ue()?, Rest::default()));
+            header.header_bit_size = bits.position();
+        }
+        let (part, plane) = (Part::of(&header), 1 << header.colour_plane_id.min(2));
+        // (Where its first macroblock comes once more, it is the next one.)
+        let other = self.current.as_ref().is_none_or(|current| {
+            current.cur.part != part || first == 0 && current.begun & plane > 0
+        });
+        if other {
             self.finish();
             makes(&sps)?;
-            if pps.num_slice_groups_minus1 > 0 {
-                return Err(unsupported("in slice groups"));
-            }
-            if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
-                return Err(unsupported("that switches streams"));
-            }
             self.start(&sps, &header, pts_secs)?;
+        }
+        if let Some(current) = self.current.as_mut().filter(|_| first == 0) {
+            current.begun |= plane;
         }
         let Some(current) = self.current.as_mut().filter(|current| !current.skip) else {
             return Ok(());
@@ -492,8 +556,36 @@ impl H264Decoder {
             pps,
             factors,
             data: nal.rbsp,
+            apart,
             lists,
         });
+        Ok(())
+    }
+    /// The second or third part of a slice that comes in three.
+    fn rest_of_slice(&mut self, raw: &[u8]) -> Result<()> {
+        let nal = ParsedNal::new(raw)?;
+        let Some(current) = &mut self.current else {
+            return Ok(());
+        };
+        let mut bits = BitReader::new(&nal.rbsp);
+        let number = bits.read_ue()?;
+        let plane = match current.sps.separate_colour_plane_flag {
+            true => bits.read_bits(2)?,
+            false => 0,
+        };
+        for slice in current.slices.iter_mut().rev() {
+            let Some((_, rest)) = slice.apart.as_mut().filter(|(own, _)| *own == number) else {
+                continue;
+            };
+            if slice.header.colour_plane_id != plane {
+                continue;
+            }
+            if !slice.pps.redundant_pic_cnt_present_flag || bits.read_ue()? == 0 {
+                let at = bits.position();
+                rest[usize::from(nal.header.nal_unit_type == NAL_SLICE_DPC)] = Some((nal.rbsp, at));
+            }
+            break;
+        }
         Ok(())
     }
 
@@ -514,6 +606,7 @@ impl H264Decoder {
                 pts_secs,
                 slices: Vec::new(),
                 skip: true,
+                begun: 0,
             });
             return Ok(());
         }
@@ -541,10 +634,8 @@ impl H264Decoder {
             });
             // Anything will do: nothing made from it is shown.
             let number = self.next_number();
-            match &mut self.engine {
-                Some(Engine::Eight(p)) => p.stand_in(number),
-                Some(Engine::Deep(p)) => p.stand_in(number),
-                None => {}
+            if let Some(engine) = &mut self.engine {
+                engine.stand_in(number);
             }
             self.dpb.stand_in(number, &cur);
         } else if self.need_keyframe {
@@ -570,6 +661,7 @@ impl H264Decoder {
             pts_secs,
             slices: Vec::new(),
             skip,
+            begun: 0,
         });
         Ok(())
     }
@@ -607,16 +699,11 @@ impl H264Decoder {
             let own = Some(p.id) == cur.first;
             (p.id, if own { cur.part.other() } else { cur.part })
         });
-        let this = (number, &cur);
-        match &mut self.engine {
-            Some(Engine::Eight(p)) => {
-                p.begin(&self.workers, &self.stop, this, &sps, slices, nearest);
-            }
-            Some(Engine::Deep(p)) => {
-                p.begin(&self.workers, &self.stop, this, &sps, slices, nearest);
-            }
-            None => return,
-        }
+        let (this, with) = ((number, &cur), (nearest, self.own_way));
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        engine.begin(&self.workers, &self.stop, this, &sps, slices, with);
         let color = ColorSignal {
             hdr_metadata: self.light.metadata,
             ..sps.color_signal()

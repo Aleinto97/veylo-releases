@@ -119,9 +119,10 @@ impl Code {
 }
 
 struct Codes {
-    count: [Code; 4],
+    count: [Code; 5],
     zeros: Vec<Code>,
-    zeros_of_chroma: Vec<Code>,
+    /// Of the averages of chroma, where there are four of them, and where there are eight.
+    zeros_of_chroma: [Vec<Code>; 2],
     run: Vec<Code>,
 }
 fn codes() -> &'static Codes {
@@ -141,9 +142,13 @@ fn codes() -> &'static Codes {
                 Code::new(COEFF_TOKEN_2.iter().copied()),
                 Code::new(COEFF_TOKEN_4.iter().copied()),
                 Code::new(COEFF_TOKEN_CHROMA_DC_420.iter().copied()),
+                Code::new(COEFF_TOKEN_CHROMA_DC_422.iter().copied()),
             ],
             zeros: plain(&TOTAL_ZEROS_4X4),
-            zeros_of_chroma: plain(&TOTAL_ZEROS_CHROMA_DC_420),
+            zeros_of_chroma: [
+                plain(&TOTAL_ZEROS_CHROMA_DC_420),
+                plain(&TOTAL_ZEROS_CHROMA_DC_422),
+            ],
             run: plain(&RUN_BEFORE),
         }
     })
@@ -166,7 +171,7 @@ pub(super) fn levels(
         Some(4..) => codes.count[2].read(bits)?,
         Some(2..) => codes.count[1].read(bits)?,
         Some(_) => codes.count[0].read(bits)?,
-        None => codes.count[3].read(bits)?,
+        None => codes.count[3 + usize::from(most == 8)].read(bits)?,
     };
     let (count, ones) = (usize::from(token >> 2), usize::from(token & 3));
     *out = [0; 16];
@@ -217,7 +222,7 @@ pub(super) fn levels(
         let table = if near.is_some() {
             &codes.zeros
         } else {
-            &codes.zeros_of_chroma
+            &codes.zeros_of_chroma[usize::from(most == 8)]
         };
         zeros = usize::from(table[count - 1].read(bits)?);
     }

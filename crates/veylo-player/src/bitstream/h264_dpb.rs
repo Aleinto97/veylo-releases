@@ -742,16 +742,11 @@ impl Dpb {
             }
             let (how, number) = match m.idc {
                 0 | 1 => {
+                    // (It is less than `max_pic_num`. Some encoders write more all the same, and mean
+                    // that it goes on around the circle.)
                     let abs_diff = i64::from(m.value) + 1;
-                    if abs_diff > max_pic_num {
-                        return Err(err("abs_diff_pic_num out of range"));
-                    }
                     pred += if m.idc == 0 { -abs_diff } else { abs_diff };
-                    if pred < 0 {
-                        pred += max_pic_num;
-                    } else if pred >= max_pic_num {
-                        pred -= max_pic_num;
-                    }
+                    pred = pred.rem_euclid(max_pic_num.max(1));
                     let wrapped = pred > cur.pic_num();
                     let number = pred - if wrapped { max_pic_num } else { 0 };
                     (Reference::ShortTerm, number)

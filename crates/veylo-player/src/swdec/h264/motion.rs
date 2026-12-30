@@ -2,7 +2,7 @@
 
 use super::super::bands::Sample;
 use super::bits::{Damaged, Done};
-use super::frame::{field_of, side, Motion, Rows, NOBODY};
+use super::frame::{field_of, Motion, Rows, NOBODY};
 use super::inter::{chroma, luma, mix, weigh, Room, Weight};
 use super::slice::{numbered, Lists, Reference, Slice, PLACES};
 use crate::bitstream::h264_dpb::Part;
@@ -568,9 +568,12 @@ impl<S: Sample> Slice<'_, '_, S> {
         let header = &self.job.header;
         let mut room = self.room.take().unwrap_or_else(|| Box::new(Room::new()));
         let Room { made, work } = &mut *room;
+        let full = self.maker.size.full();
         for c in 0..self.maker.size.planes {
-            let (n, top) = (side(c) / 4, self.maker.top[usize::from(c > 0)]);
-            let size = (wide * n, high * n);
+            let ([wide_c, high_c], top) =
+                (self.maker.size.side(c), self.maker.top[usize::from(c > 0)]);
+            let (nx, ny) = (wide_c / 4, high_c / 4);
+            let size = (wide * nx, high * ny);
             for list in 0..2 {
                 let Some(from) = usize::try_from(refs[list])
                     .ok()
@@ -579,12 +582,16 @@ impl<S: Sample> Slice<'_, '_, S> {
                     continue;
                 };
                 let far = self.moves.far[list][block].map(i32::from);
-                let line = self.line * side(c) / 16;
-                let place = [self.x * side(c) + bx * n, line + by * n].map(|v| v as i32);
+                let line = self.line * high_c / 16;
+                let place = [self.x * wide_c + bx * nx, line + by * ny].map(|v| v as i32);
                 let made = &mut made[list];
-                if c == 0 {
+                if c == 0 || full {
                     let at = (place[0] * 4 + far[0], place[1] * 4 + far[1]);
-                    luma(from, at, size, top, work, made);
+                    luma(from, c, at, size, top, work, made);
+                } else if high_c == 16 {
+                    // (As many lines as luma has: quarters of them are two eighths.)
+                    let at = (place[0] * 8 + far[0], place[1] * 8 + far[1] * 2);
+                    chroma(from, c, at, size.1, top, work, made);
                 } else {
                     // The chroma of one field lies elsewhere than that of the other (table 8-10).
                     let off = match (from.part, self.part) {
@@ -645,7 +652,7 @@ impl<S: Sample> Slice<'_, '_, S> {
                 }
             };
             let stride = self.step[c];
-            let at = self.first[c] + by * n * stride + bx * n;
+            let at = self.first[c] + by * ny * stride + bx * nx;
             let to = &mut self.maker.band.planes[c][at..];
             match size.0 {
                 16 => put::<S, 16>(to, stride, &out[..size.1]),

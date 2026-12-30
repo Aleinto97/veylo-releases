@@ -9,7 +9,8 @@ use super::super::bands::Sample;
 use super::bits::{Damaged, Done};
 use super::depth_of;
 use super::edges::Smooth;
-use super::frame::{field_of, lines_of, side, Band, Frame, Motion, Rows, Size};
+use super::frame::{field_of, lines_of, Band, Frame, Motion, Rows, Size};
+use super::groups::groups;
 use super::slice::{Job, Slice};
 use crate::bitstream::h264::{Pps, SliceHeader, Sps};
 use crate::bitstream::h264_dpb::Part;
@@ -46,17 +47,32 @@ pub(super) struct Mb {
     pub luma: u8,
     pub chroma: u8,
     pub chroma_mode: u8,
+    /// It is of the kind only slices that switch streams have (SI).
+    pub switching: bool,
+    /// Its edges are smoothed like those of an intra one.
+    pub hard: bool,
     /// Whether the averages of luma and of each chroma plane were there.
     pub averages: u8,
     pub qp: i8,
     /// Which 4 x 4 blocks of luma are in a transform with any coefficient.
     pub filled: u16,
-    /// How many coefficients the blocks have (or whether any): 16 of luma, 4 of each chroma plane.
-    pub counts: [u8; 24],
+    /// How many coefficients the blocks of each plane have (or whether any): 16 of luma, and of chroma four,
+    /// eight or as many.
+    pub counts: [[u8; 16]; 3],
     /// The modes of its parts, 2 where it has none.
     pub modes: [u8; 16],
     /// How far from what was likely its parts were told to be.
     pub told: [[[u8; 2]; 16]; 2],
+}
+impl Mb {
+    /// These blocks of plane `c` have coefficients. (For the filter only those of luma count, also where the
+    /// others are made like it.)
+    #[inline(always)]
+    pub fn fill(&mut self, c: usize, blocks: u16) {
+        if c == 0 {
+            self.filled |= blocks;
+        }
+    }
 }
 impl Default for Mb {
     fn default() -> Self {
@@ -72,10 +88,12 @@ impl Default for Mb {
             luma: 0,
             chroma: 0,
             chroma_mode: 0,
+            switching: false,
+            hard: false,
             averages: 0,
             qp: 0,
             filled: 0,
-            counts: [0; 24],
+            counts: [[0; 16]; 3],
             modes: [2; 16],
             told: [[[0; 2]; 16]; 2],
         }
@@ -88,7 +106,21 @@ pub(super) struct Room {
     mbs: Vec<Mb>,
 }
 
+/// A picture whose macroblocks are dealt out to groups, one slice after the other: no row is done before the last
+/// macroblock came.
+struct Scattered<S> {
+    /// The group of each macroblock, by its number.
+    groups: Vec<u8>,
+    /// Every row (or two, of pairs), but for the one at hand, whose place is empty.
+    rows: Vec<Row<S>>,
+}
+struct Row<S> {
+    band: Band<S>,
+    motion: Vec<Motion>,
+}
+
 pub(super) struct Maker<'a, S: Sample> {
+    sps: &'a Sps,
     pub frame: &'a Frame<S>,
     /// What of the frame is made: all of it, or one of its fields.
     pub part: Part,
@@ -103,6 +135,9 @@ pub(super) struct Maker<'a, S: Sample> {
     pub top: [i32; 2],
     /// Direct parts go by quarters.
     pub inference: bool,
+    /// Macroblocks of the finest quantiser have no transform.
+    pub plain: bool,
+    pub own_way: bool,
     pub mbs: &'a mut Vec<Mb>,
     /// How each slice wants its edges.
     pub slices: Vec<Smooth>,
@@ -114,7 +149,10 @@ pub(super) struct Maker<'a, S: Sample> {
     /// The one above it.
     pub above: Option<Band<S>>,
     /// The macroblock that comes next.
-    pub next: usize,
+    next: usize,
+    scattered: Option<Scattered<S>>,
+    /// The rows of one that was scattered, after the one at hand; the next one is the last here.
+    waiting: Vec<Row<S>>,
     /// What a macroblock is taken from that nobody can read, and whether there was one.
     spare: Option<Spare<S>>,
     borrowed: bool,
@@ -130,13 +168,17 @@ pub(super) struct Picture {
     pub orders: [i32; 2],
     /// The edges of its blocks are smoothed as the stream wants it.
     pub smooth: bool,
+    /// It is by an x264 from before its build 151, which differed from the standard: parts of 8 x 8 without a
+    /// transform are predicted from neighbours that are not smoothed, and where it is said of each whether it
+    /// has any coefficients, neighbours with another transform count as not there.
+    pub own_way: bool,
 }
 
 impl<'a, S: Sample> Maker<'a, S> {
     pub fn new(
         frame: &'a Frame<S>,
         picture: Picture,
-        sps: &Sps,
+        sps: &'a Sps,
         room: &'a mut Room,
         spare: Option<Spare<S>>,
         stop: &'a AtomicBool,
@@ -150,6 +192,7 @@ impl<'a, S: Sample> Maker<'a, S> {
         room.mbs.clear();
         room.mbs.resize(size.columns * size.rows, Mb::default());
         Self {
+            sps,
             frame,
             part: picture.part,
             orders: picture.orders,
@@ -159,6 +202,8 @@ impl<'a, S: Sample> Maker<'a, S> {
             top: depth.map(|depth| (1 << depth) - 1),
             // (Said of every stream that may have fields.)
             inference: sps.direct_8x8_inference_flag || !sps.frame_mbs_only_flag,
+            plain: sps.qpprime_y_zero_transform_bypass_flag,
+            own_way: picture.own_way,
             mbs: &mut room.mbs,
             slices: Vec::new(),
             row: 0,
@@ -166,6 +211,8 @@ impl<'a, S: Sample> Maker<'a, S> {
             band: Band::new(size, unit),
             above: None,
             next: 0,
+            scattered: None,
+            waiting: Vec::new(),
             spare,
             borrowed: false,
             smooth: picture.smooth,
@@ -184,9 +231,14 @@ impl<'a, S: Sample> Maker<'a, S> {
         u16::try_from(self.slices.len()).map_err(|_| Damaged)
     }
 
-    /// All of a picture. `jobs`: its slices, whose macroblocks come in their order. Says whether each
-    /// macroblock was one of theirs.
+    /// All of a picture. `jobs`: its slices, whose macroblocks come in their order, but where they are dealt out
+    /// to groups. Says whether each macroblock was one of theirs.
     pub fn make(mut self, jobs: &[Job<S>]) -> bool {
+        // (All slices of a picture say the same of its groups.)
+        let of = |job: &Job<S>| groups(self.sps, &job.pps, &job.header);
+        if let Some(groups) = jobs.first().and_then(of) {
+            self.scatter(groups);
+        }
         for job in jobs {
             if self.stopped() {
                 return false;
@@ -199,6 +251,7 @@ impl<'a, S: Sample> Maker<'a, S> {
             // (One whose slice is damaged is as if it had not come: the next one goes on.)
             let _ = Slice::new(job, &mut self).and_then(|mut slice| slice.run());
         }
+        self.gather();
         // (It ends with an error: there is none after the last one.)
         let _ = self.go_to(self.mbs.len());
         self.finish_row();
@@ -229,6 +282,10 @@ impl<'a, S: Sample> Maker<'a, S> {
         if let Some(at) = at.checked_sub(first) {
             return self.motion.get(at);
         }
+        if let Some(all) = &self.scattered {
+            let many = columns * self.frame.rows.unit();
+            return all.rows.get(at / many)?.motion.get(at % many);
+        }
         let (up, at) = match (at + columns).checked_sub(first) {
             Some(at) => (1, at),
             None => (2, (at + 2 * columns).checked_sub(first)?),
@@ -242,9 +299,20 @@ impl<'a, S: Sample> Maker<'a, S> {
         if mb > self.mbs.len() {
             return Err(Damaged);
         }
+        if self.scattered.is_some() {
+            let (y, x) = self.place(mb);
+            // (None comes twice.)
+            let there = self.mbs.get(y * self.size.columns + x);
+            there.filter(|mb| mb.slice == 0).ok_or(Damaged)?;
+            self.turn_to(y / self.frame.rows.unit());
+            return Ok(());
+        }
         while self.next < mb {
             self.enter(self.next);
-            self.borrow(self.next);
+            let (y, x) = self.place(self.next);
+            if self.mbs[y * self.size.columns + x].slice == 0 {
+                self.borrow(self.next);
+            }
             self.next += 1;
         }
         if mb == self.mbs.len() {
@@ -260,15 +328,62 @@ impl<'a, S: Sample> Maker<'a, S> {
             self.finish_row();
         }
     }
+    /// A macroblock is made. Says which one of its slice comes next.
+    pub fn after(&mut self, mb: usize) -> usize {
+        if let Some(Scattered { groups, .. }) = &self.scattered {
+            let own = groups.get(mb);
+            let rest = groups.iter().skip(mb + 1);
+            return mb + 1 + rest.take_while(|group| Some(*group) != own).count();
+        }
+        self.next = mb + 1;
+        self.next
+    }
+
+    /// The macroblocks of the picture come in no order from now on.
+    fn scatter(&mut self, groups: Vec<u8>) {
+        let unit = self.frame.rows.unit();
+        let rows = (0..self.size.rows / unit).map(|_| Row {
+            band: Band::new(self.size, unit),
+            motion: vec![Motion::NONE; self.size.columns * unit],
+        });
+        self.scattered = Some(Scattered {
+            groups,
+            rows: rows.collect(),
+        });
+    }
+    /// Has another row of a scattered picture at hand, with the lowest lines of the one above as they are now.
+    fn turn_to(&mut self, row: usize) {
+        let unit = self.frame.rows.unit();
+        let Some(Scattered { rows, .. }) = &mut self.scattered else {
+            return;
+        };
+        if row == self.row / unit {
+            return;
+        }
+        for i in [self.row / unit, row] {
+            std::mem::swap(&mut self.band, &mut rows[i].band);
+            std::mem::swap(&mut self.motion, &mut rows[i].motion);
+        }
+        self.row = row * unit;
+        if let Some(above) = row.checked_sub(1).and_then(|above| rows.get(above)) {
+            self.band.goes_under(&above.band, self.size, unit);
+        }
+    }
+    /// All slices of a scattered picture came: now its rows are finished one after the other, and what did not
+    /// come is found on the way.
+    fn gather(&mut self) {
+        self.turn_to(0);
+        if let Some(all) = self.scattered.take() {
+            self.waiting = all.rows;
+            self.waiting.reverse();
+            // (That of the row at hand.)
+            self.waiting.pop();
+        }
+    }
 
     /// The row at hand is made: its edges are smoothed, and the one above it is done.
     fn finish_row(&mut self) {
         let unit = self.frame.rows.unit();
-        let mut next = Band::new(self.size, unit);
-        for (c, plane) in next.planes[..self.size.planes].iter_mut().enumerate() {
-            let lines = self.size.stride(c) * unit;
-            plane[..lines].copy_from_slice(&self.band.planes[c][side(c) * lines..][..lines]);
-        }
         let before = match self.frame.rows {
             Rows::Fields => field_of(self.part) * self.size.rows,
             _ => 0,
@@ -277,6 +392,17 @@ impl<'a, S: Sample> Maker<'a, S> {
             self.frame.give_motion(before + self.row + i, motion.into());
             motion.fill(Motion::NONE);
         }
+        let next = match self.waiting.pop() {
+            Some(row) => {
+                self.motion = row.motion;
+                row.band
+            }
+            None => {
+                let mut next = Band::new(self.size, unit);
+                next.goes_under(&self.band, self.size, unit);
+                next
+            }
+        };
         match (self.smooth, self.pairs) {
             (false, _) => {}
             (true, true) => self.smooth_pairs(),
@@ -299,14 +425,18 @@ impl<'a, S: Sample> Maker<'a, S> {
         let field = row == 1 && self.mbs[at - columns].field;
         let unit = self.frame.rows.unit();
         for c in 0..self.size.planes {
-            let (n, stride) = (side(c), self.size.stride(c));
-            for line in 0..n {
-                let line = if field { 2 * line + 1 } else { row * n + line };
-                let out = &mut self.band.planes[c][(unit + line) * stride + x * n..][..n];
+            let ([wide, high], stride) = (self.size.side(c), self.size.stride(c));
+            for line in 0..high {
+                let line = if field {
+                    2 * line + 1
+                } else {
+                    row * high + line
+                };
+                let out = &mut self.band.planes[c][(unit + line) * stride + x * wide..][..wide];
                 if let Some((from, part)) = &self.spare {
                     let (first, step) = lines_of(*part);
-                    let line = (self.row * n + line) * step + first;
-                    out.copy_from_slice(&from.line(c, line)[x * n..][..n]);
+                    let line = (self.row * high + line) * step + first;
+                    out.copy_from_slice(&from.line(c, line)[x * wide..][..wide]);
                 } else {
                     out.fill(S::of(1 << (self.depth[usize::from(c > 0)] - 1)));
                 }

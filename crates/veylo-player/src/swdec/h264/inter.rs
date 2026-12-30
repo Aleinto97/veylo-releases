@@ -137,9 +137,11 @@ fn each<A: Copy, B, const N: usize, const W: usize, const LINE: usize, const OUT
     }
 }
 
-/// Luma: `wide` x `high` samples at `at`, which is in quarters of a sample.
+/// Luma, or a plane of chroma that is made like it: `wide` x `high` samples at `at`, which is in quarters of
+/// a sample.
 pub(super) fn luma<S: Sample>(
     from: &Reference<S>,
+    c: usize,
     at: (i32, i32),
     (wide, high): (usize, usize),
     top: i32,
@@ -148,17 +150,18 @@ pub(super) fn luma<S: Sample>(
 ) {
     let out = &mut out[..high];
     match (top, wide > 8) {
-        (..=255, true) => luma_of::<S, i16, 16, 21>(from, at, top, work, out),
-        (..=255, false) => luma_of::<S, i16, 8, 13>(from, at, top, work, out),
-        (..=1023, true) => luma_of::<S, u16, 16, 21>(from, at, top, work, out),
-        (..=1023, false) => luma_of::<S, u16, 8, 13>(from, at, top, work, out),
-        (_, true) => luma_of::<S, i32, 16, 21>(from, at, top, work, out),
-        (_, false) => luma_of::<S, i32, 8, 13>(from, at, top, work, out),
+        (..=255, true) => luma_of::<S, i16, 16, 21>(from, c, at, top, work, out),
+        (..=255, false) => luma_of::<S, i16, 8, 13>(from, c, at, top, work, out),
+        (..=1023, true) => luma_of::<S, u16, 16, 21>(from, c, at, top, work, out),
+        (..=1023, false) => luma_of::<S, u16, 8, 13>(from, c, at, top, work, out),
+        (_, true) => luma_of::<S, i32, 16, 21>(from, c, at, top, work, out),
+        (_, false) => luma_of::<S, i32, 8, 13>(from, c, at, top, work, out),
     }
 }
 /// `W` samples wide, for which `LINE` are read.
 fn luma_of<S: Sample, T: Sum, const W: usize, const LINE: usize>(
     from: &Reference<S>,
+    c: usize,
     at: (i32, i32),
     top: i32,
     work: &mut Work<S>,
@@ -167,12 +170,12 @@ fn luma_of<S: Sample, T: Sum, const W: usize, const LINE: usize>(
     let (x, y) = (at.0 >> 2, at.1 >> 2);
     let (dx, dy) = (at.0 & 3, at.1 & 3);
     if dx == 0 && dy == 0 {
-        return from.frame.copy(from.part, 0, (x, y), out);
+        return from.frame.copy(from.part, c, (x, y), out);
     }
     let high = out.len();
     let Work { other, own, sums } = work;
     let corner = (x - BEFORE as i32, y - BEFORE as i32);
-    let around: [&[S; LINE]; MOST] = from.frame.lines(from.part, 0, corner, high + MORE, own);
+    let around: [&[S; LINE]; MOST] = from.frame.lines(from.part, c, corner, high + MORE, own);
     // Between two samples side by side, of line `y`; and between two lines.
     let across = |y: usize, out: &mut [[S; 16]]| {
         let six = std::array::from_fn(|i| (&around[BEFORE + y..], i));
@@ -229,13 +232,29 @@ pub(super) fn chroma<S: Sample>(
     work: &mut Work<S>,
     out: &mut Block<S>,
 ) {
+    match high {
+        ..=8 => chroma_of::<S, 9>(from, c, at, high, top, work, out),
+        _ => chroma_of::<S, 17>(from, c, at, high, top, work, out),
+    }
+}
+/// `LINES`: one more than it has at most.
+#[inline(always)]
+fn chroma_of<S: Sample, const LINES: usize>(
+    from: &Reference<S>,
+    c: usize,
+    at: (i32, i32),
+    high: usize,
+    top: i32,
+    work: &mut Work<S>,
+    out: &mut Block<S>,
+) {
     let (x, y) = (at.0 >> 3, at.1 >> 3);
     let (dx, dy) = (at.0 & 7, at.1 & 7);
     let out = &mut out[..high];
     if dx == 0 && dy == 0 {
         return from.frame.copy(from.part, c, (x, y), out);
     }
-    let around: [&[S; 9]; 9] = from
+    let around: [&[S; 9]; LINES] = from
         .frame
         .lines(from.part, c, (x, y), high + 1, &mut work.own);
     let weights = [(8 - dx) * (8 - dy), dx * (8 - dy), (8 - dx) * dy, dx * dy];
