@@ -226,7 +226,7 @@ impl Maker<'_> {
         let far = self.foreseen_woven(side, block, cut);
         Ok([0, 1].map(|i| turned(i32::from(far[i]) + i32::from(by[i]), picture.reach[i])))
     }
-    /// What is foreseen of the motion of a block (10.7.3.5): by those beside it, above it, and above it to the
+    /// What is foreseen of the motion of a block (10.7.3, 5): by those beside it, above it, and above it to the
     /// right (at the end of a row, to the left), or by blocks of its own macroblock.
     fn foreseen_woven(&self, side: usize, (block, field): (usize, bool), cut: bool) -> Far {
         let (column, last) = (self.spot.column, self.blocks[0] - 1);
