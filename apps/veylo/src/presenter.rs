@@ -28,7 +28,6 @@
 //! decoders allocate for exported frames, and the picture never goes black
 //! between frames, paused or not.
 
-use egui_glow::glow::{self, HasContext};
 use std::sync::{Arc, Mutex, MutexGuard};
 use veylo_player::{
     engine::EngineFrame,
@@ -39,7 +38,7 @@ use veylo_player::{
 #[cfg(not(windows))]
 use veylo_player::render::dmabuf_egl::EglDmaBufRenderer;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(wgpu)]
 #[path = "presenter_wgpu.rs"]
 mod wgpu_path;
 
@@ -213,7 +212,7 @@ impl Pinned {
 struct Inner {
     renderer: Option<Pinned>,
     /// The wgpu picture path (eframe's wgpu renderer).
-    #[cfg(not(target_os = "android"))]
+    #[cfg(wgpu)]
     wgpu: Option<wgpu_path::WgpuVideo>,
     /// Why the CPU fallback draws (logged with the first fallback picture).
     fallback_reason: Option<String>,
@@ -351,12 +350,12 @@ impl VideoPresenter {
         Self::build(renderer, software_gl, None)
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(not(wgpu))]
     fn build(renderer: Option<Renderer>, software_gl: bool, _wgpu: Option<()>) -> Self {
         Self::build_inner(renderer, software_gl, false)
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(wgpu)]
     fn build(
         renderer: Option<Renderer>,
         software_gl: bool,
@@ -385,7 +384,7 @@ impl VideoPresenter {
             film: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 renderer,
-                #[cfg(not(target_os = "android"))]
+                #[cfg(wgpu)]
                 wgpu: None,
                 fallback_reason: None,
                 fallback_logged: None,
@@ -417,8 +416,8 @@ impl VideoPresenter {
     /// The presenter for the window eframe just made: on its wgpu device, or attached to its
     /// GL context (then call from `App::new`, on the main thread, while that context is
     /// current), or the RGBA fallback alone. Prints one line naming the renderer.
-    pub fn init(cc: &eframe::CreationContext<'_>) -> Self {
-        #[cfg(not(target_os = "android"))]
+    pub fn init(cc: &crate::shell::CreationContext<'_>) -> Self {
+        #[cfg(wgpu)]
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
             let video = wgpu_path::WgpuVideo::new(rs);
             let software = video.is_software();
@@ -461,6 +460,7 @@ impl VideoPresenter {
         let p = Self::init_in_current_gl(gl);
         if !p.has_renderer {
             let reason = p.lock().fallback_reason.clone().unwrap_or_default();
+            #[cfg(eframe)]
             if crate::gpu::gl_presenter_unavailable(&cc.egui_ctx) {
                 // The window closes before its first frame and opens again on wgpu.
                 return p.registered();
@@ -499,14 +499,9 @@ impl VideoPresenter {
     /// `cc.gl`, on the main thread, while that context is current; all
     /// later draws must happen on this thread (egui_glow paint callbacks
     /// do). Without EGL (GLX, Windows) the presenter falls back to RGBA.
-    pub fn init_in_current_gl(gl: &glow::Context) -> Self {
-        // SAFETY: plain glGetString calls on the current context.
-        let (vendor, name) = unsafe {
-            (
-                gl.get_parameter_string(glow::VENDOR),
-                gl.get_parameter_string(glow::RENDERER),
-            )
-        };
+    pub fn init_in_current_gl(gl: &crate::shell::Gl) -> Self {
+        // SAFETY: the window's context is current.
+        let [vendor, name] = unsafe { crate::shell::names(gl) };
         let software_gl = is_software_renderer_name(&name);
         let (renderer, reason) = match attach_current() {
             Ok(r) => (Some(r), None),
@@ -544,9 +539,9 @@ impl VideoPresenter {
 
     /// The wgpu pipeline was refused at its first use (the RGBA fallback draws instead).
     fn wgpu_failed(&self) -> bool {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         return self.lock().wgpu.as_ref().is_some_and(|w| w.failed);
-        #[cfg(target_os = "android")]
+        #[cfg(not(wgpu))]
         false
     }
 
@@ -860,7 +855,7 @@ impl VideoPresenter {
         if let Some(info) = inner.mac.draw_info(&inner.settings) {
             return info;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         if let Some(w) = inner.wgpu.as_ref() {
             return w.draw_info(&inner.settings);
         }
@@ -893,7 +888,7 @@ impl VideoPresenter {
         if let Some(p) = inner.renderer.as_mut() {
             p.renderer.set_settings(settings);
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         if let Some(w) = inner.wgpu.as_mut() {
             w.set_settings(settings);
         }
@@ -921,9 +916,9 @@ impl VideoPresenter {
         let layered = self.under.as_ref().is_some_and(|layer| layer.usable());
         #[cfg(target_os = "macos")]
         let layered = inner.mac.prefers_layer();
-        #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+        #[cfg(all(wgpu, not(any(windows, target_os = "macos"))))]
         let layered = false;
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         if let Some(w) = inner.wgpu.as_mut().filter(|_| !layered) {
             w.want_build();
         }
@@ -953,7 +948,7 @@ impl VideoPresenter {
                 p.renderer.release_pictures();
                 inner.resting = true;
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(wgpu)]
             if let Some(w) = inner.wgpu.as_mut() {
                 w.clear();
             }
@@ -1006,7 +1001,7 @@ impl VideoPresenter {
             return None;
         }
         let inner = self.inner.clone();
-        let release = egui_glow::CallbackFn::new(move |_, _| {
+        Some(crate::shell::drawn(rect, move |_, _| {
             let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
             // (Another film may have begun meanwhile.)
             if inner.frame.is_none() {
@@ -1014,11 +1009,7 @@ impl VideoPresenter {
                     renderer.release_textures();
                 }
             }
-        });
-        Some(egui::PaintCallback {
-            rect,
-            callback: Arc::new(release),
-        })
+        }))
     }
 
     /// Whether a picture of this film has been on the screen. (One that is only held may yet be
@@ -1033,7 +1024,7 @@ impl VideoPresenter {
             return true;
         }
         let inner = self.lock();
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         if inner
             .wgpu
             .as_ref()
@@ -1169,22 +1160,18 @@ impl VideoPresenter {
         if !self.has_renderer || self.wgpu_failed() {
             return None;
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         if self.lock().wgpu.is_some() {
             return Some(wgpu_path::paint_callback(self.inner.clone(), rect, fit));
         }
         let inner = self.inner.clone();
-        let callback = egui_glow::CallbackFn::new(move |info, _painter| {
+        Some(crate::shell::drawn(rect, move |info, _| {
             let [w, h] = info.screen_size_px;
             inner
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .paint(w, h, fit, paused);
-        });
-        Some(egui::PaintCallback {
-            rect,
-            callback: Arc::new(callback),
-        })
+        }))
     }
 
     /// Without the EGL renderer: the newest CPU picture as RGBA8, once
@@ -1194,9 +1181,9 @@ impl VideoPresenter {
     pub fn take_fallback_rgba(&self, max_width: u32) -> Option<FallbackPicture> {
         let frame = {
             let mut inner = self.lock();
-            #[cfg(not(target_os = "android"))]
+            #[cfg(wgpu)]
             let wgpu_draws = inner.wgpu.as_ref().is_some_and(|w| !w.failed);
-            #[cfg(target_os = "android")]
+            #[cfg(not(wgpu))]
             let wgpu_draws = false;
             if inner.renderer.is_some() || wgpu_draws || !inner.fresh {
                 return None;
@@ -1265,7 +1252,7 @@ impl VideoPresenter {
         {
             inner.mac = mac_path::MacOutput::none();
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(wgpu)]
         if let Some(w) = inner.wgpu.as_mut() {
             w.destroy();
         }

@@ -186,7 +186,7 @@ impl LayerLink {
         });
         if hole.is_positive() {
             ctx.layer_painter(egui::LayerId::background())
-                .add(crate::presenter_android::window_onto_layer(hole));
+                .add(crate::shell::hole(hole));
         }
         true
     }

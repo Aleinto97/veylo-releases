@@ -770,7 +770,7 @@ pub fn parse_deep_link(raw: &str) -> Option<Link> {
 }
 
 /// The link to a title's page, as [`parse_deep_link`] takes it.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", feature = "webos")))]
 pub fn title_link(kind: &str, id: &str) -> Option<String> {
     let mut page = veylo_base::url::Url::parse("https://page.invalid").ok()?;
     page.push_steps(["detail", kind, id]);

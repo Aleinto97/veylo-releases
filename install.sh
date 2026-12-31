@@ -189,12 +189,12 @@ else
     # ldd says nothing useful about a system whose C library is too old: the program has to start.
     "$stage/veylo/veylo" --version >/dev/null 2>&1 \
         || fail "This Veylo can't start here: it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40, Arch). Nothing was changed."
-    # Veylo draws with OpenGL (EGL or GLX) and reads the keyboard through xkbcommon; both are opened
-    # at run time, so ldd can't see them. Warn (don't stop): most desktops have them.
+    # Veylo draws with OpenGL (EGL) and, on Wayland, reads the keyboard through xkbcommon; both are
+    # opened at run time, so ldd can't see them. Warn (don't stop): most desktops have them.
     if command -v ldconfig >/dev/null 2>&1; then
         libs=$(ldconfig -p 2>/dev/null || true)
         if [ -n "$libs" ]; then
-            case "$libs" in *libEGL.so.1*|*libGL.so.1*) ;; *) echo "Note: no OpenGL driver found (libEGL.so.1 / libGL.so.1): install Mesa (Debian/Ubuntu: libegl1 libgl1-mesa-dri; Arch: mesa)." >&2 ;; esac
+            case "$libs" in *libEGL.so.1*) ;; *) echo "Note: no OpenGL driver found (libEGL.so.1): install Mesa (Debian/Ubuntu: libegl1 libgl1-mesa-dri; Arch: mesa)." >&2 ;; esac
             case "$libs" in *libxkbcommon.so.0*) ;; *) echo "Note: libxkbcommon.so.0 not found: install libxkbcommon (Debian/Ubuntu: libxkbcommon0)." >&2 ;; esac
         fi
     fi
