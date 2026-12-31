@@ -1,7 +1,8 @@
 //! Windows: the picture in a swap chain of its own, under the interface.
 //!
-//! The interface is drawn by wgpu on Direct3D 12 into the top visual of the window's
-//! DirectComposition tree (`gpu_windows.rs`). The picture goes into the visual below it, drawn by
+//! The interface is drawn by Direct3D 11 into the window's topmost layer (`crates/window`, with
+//! premultiplied alpha). The picture goes into a layer below it
+//! (`veylo_player::render::dcomp_windows`), drawn by
 //! the player's Direct3D 11 presenter on the device the hardware decoder decodes on:
 //!
 //! - a decoded NV12 / P010 texture is sampled where it was decoded (no `Lock`, no upload);
@@ -87,6 +88,8 @@ struct Core {
 pub struct UnderLayer {
     /// The window (also in `core`, readable without its lock).
     hwnd: isize,
+    /// It is given the decoder's own textures.
+    textures: bool,
     core: Mutex<Core>,
     fit: Mutex<FitMode>,
     /// A picture of the open session is on the layer.
@@ -104,25 +107,12 @@ impl std::fmt::Debug for UnderLayer {
     }
 }
 
-/// Why the picture is drawn by the interface's renderer instead of on a layer of its own; the
-/// exact words the stats, the profile lines and the start-of-playback line show.
-pub fn unavailable_reason(software_adapter: Option<&str>) -> Option<String> {
-    let pref = crate::gpu_windows::output_pref();
-    if pref == VideoOutputPref::Gpu {
-        return Some("VEYLO_VIDEO_OUTPUT=gpu".into());
-    }
-    if dcomp_windows::composed_window().is_none() {
-        return Some(match dcomp_windows::refusal() {
-            Some(why) => format!("no composition layer ({why})"),
-            None => "the interface is not drawn by Direct3D 12".into(),
-        });
-    }
-    // Everything runs on the CPU there: one swap chain is less work than two. `direct` asks for
-    // the layer anyway (the test suite does, to run this path without a GPU).
-    match software_adapter {
-        Some(name) if pref != VideoOutputPref::Direct => Some(format!("software adapter ({name})")),
-        _ => None,
-    }
+/// `VEYLO_VIDEO_OUTPUT`: with `gpu` the decoder hands out copies, and no textures of its own.
+fn output_pref() -> VideoOutputPref {
+    std::env::var("VEYLO_VIDEO_OUTPUT")
+        .ok()
+        .and_then(|v| VideoOutputPref::parse(&v))
+        .unwrap_or_default()
 }
 
 /// The display line's words: `layer` is `None` when the picture has no layer of its own (it is
@@ -162,19 +152,28 @@ fn transfer_of(frame: &EngineFrame) -> TransferFunction {
 }
 
 impl UnderLayer {
-    /// The layer for the window whose interface is shown through the composition tree, or why
-    /// there is none. Nothing is created yet: the swap chain and the device come with the first
-    /// picture.
-    pub fn new(software_adapter: Option<&str>) -> Result<Arc<Self>, String> {
-        if let Some(why) = unavailable_reason(software_adapter) {
-            return Err(why);
+    /// The layer for the window, or why there can be none (the exact words that the stats, the
+    /// profile lines and the start-of-playback line show). Nothing is created yet: the swap chain
+    /// and the device come with the first picture.
+    pub fn new(graphics: &veylo_window::Graphics) -> Result<Arc<Self>, String> {
+        let pref = output_pref();
+        // The decoder reads the same choice (`direct` lets a software adapter hand out textures).
+        veylo_player::hwdec::direct_output::set_video_output_pref(pref);
+        if !graphics.is_clear {
+            return Err("nothing lies under the interface here".into());
         }
-        let hwnd = dcomp_windows::composed_window()
-            .ok_or_else(|| "the interface is not drawn by Direct3D 12".to_string())?;
+        // SAFETY: the app's own window, which is there for longer than the app.
+        if !unsafe { dcomp_windows::adopt(graphics.window) } {
+            let why = dcomp_windows::refusal().unwrap_or_default();
+            return Err(format!("no composition layer ({why})"));
+        }
+        let hwnd = graphics.window as isize;
+        let textures = pref != VideoOutputPref::Gpu;
         // Decoders may hand out textures from now on.
-        d3d11_windows::set_texture_sink(true);
+        d3d11_windows::set_texture_sink(textures);
         Ok(Arc::new(Self {
             hwnd,
+            textures,
             core: Mutex::new(Core {
                 hwnd,
                 renderer: None,
@@ -206,6 +205,10 @@ impl UnderLayer {
         self.showing.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
     }
 
+    /// The decoder's own textures, too.
+    pub fn takes_textures(&self) -> bool {
+        self.textures && self.usable()
+    }
     /// The layer takes pictures (it has not failed).
     pub fn usable(&self) -> bool {
         !self.failed.load(Ordering::Acquire)
@@ -526,7 +529,7 @@ impl UnderLayer {
             }
             if self.usable() {
                 core.texture_failures = 0;
-                d3d11_windows::set_texture_sink(true);
+                d3d11_windows::set_texture_sink(self.textures);
             }
             (core.frame.take(), core.session)
         };

@@ -300,6 +300,11 @@ jobs:
         run: |
           cargo clippy -p rustmedia-core --locked --all-targets -- -D warnings
           cargo test -p rustmedia-core --locked
+      # On Windows a real one is opened: drawn in, read back, and told keys, letters, the mouse and new sizes.
+      - name: Window clippy + tests
+        run: |
+          cargo clippy -p veylo-window --locked --all-targets -- -D warnings
+          cargo test -p veylo-window --locked
       - name: App clippy (all targets)
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
       - name: App tests
@@ -514,8 +519,7 @@ jobs:
           "VEYLO_VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       # Every DLL the exe imports must be a Windows system DLL, and the optional ones (Media
       # Foundation is missing on Windows N; ANGLE is not part of Windows) must be loaded at run
-      # time, never imported: a static import would stop the app from starting. d3dcompiler_47.dll
-      # is imported by the Direct3D 12 renderer (wgpu) and is part of every Windows 10 and 11.
+      # time, never imported: a static import would stop the app from starting.
       - name: The installed exe imports only system DLLs
         shell: pwsh
         run: |
@@ -545,37 +549,19 @@ jobs:
             if ($run.Name -eq 'version' -and ((Get-Content $out -Raw) -notmatch "(^|\s)$([regex]::Escape($env:VEYLO_VERSION))(\s|$)")) { throw "--version did not print $env:VEYLO_VERSION" }
           }
           if (Test-Path (Join-Path $data 'last-panic.txt')) { Get-Content (Join-Path $data 'last-panic.txt'); throw 'The self-test panicked' }
-      # Runs the default backend as users get it (Direct3D 12 through wgpu; WARP on a runner
-      # without a GPU) and prints the adapter the app reported. Only if no renderer at all could
-      # start (exit 2) is test-only Mesa llvmpipe put beside the INSTALLED exe and the check
-      # repeated, and the job summary says so: that run proves the app works when OpenGL exists,
-      # not that this runner's driver works.
+      # As users get it: Direct3D 11, on the processor (WARP) on a runner without graphics.
       - name: Launch the installed copy (+ picture test)
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $out = Join-Path $env:GITHUB_WORKSPACE 'ci-out'
           $clip = Join-Path $env:GITHUB_WORKSPACE 'apps\veylo\assets\colour-bars.mp4'
           pwsh tools/ci/launch-check.ps1 -Exe $env:VEYLO_EXE -Shot "$out\windows.png" -Seconds 30
-          $code = $LASTEXITCODE
-          $how = 'the runner''s own graphics driver'
-          if ($code -eq 2) {
-            pwsh tools/ci/windows-mesa.ps1 -Dest (Split-Path $env:VEYLO_EXE)
-            if ($LASTEXITCODE -ne 0) { throw 'Could not set up test-only Mesa' }
-            $env:GALLIUM_DRIVER = 'llvmpipe'
-            $how = "test-only Mesa llvmpipe $env:MESA_TAG (software OpenGL; the runner had no usable OpenGL)"
-            Write-Host "::warning::Windows launch check: the runner has no usable OpenGL; retrying with $how"
-            pwsh tools/ci/launch-check.ps1 -Exe $env:VEYLO_EXE -Shot "$out\windows-mesa.png" -Seconds 30
-            $code = $LASTEXITCODE
-          }
-          "### Windows launch check`n`nGraphics: $how.`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-          if ($code -ne 0) { throw "Windows launch check failed ($code) with $how" }
+          if ($LASTEXITCODE -ne 0) { throw "Windows launch check failed ($LASTEXITCODE)" }
           pwsh tools/ci/launch-check.ps1 -Exe $env:VEYLO_EXE -Shot "$out\windows-bars.png" -Seconds 20 -RequireVideo -AppArgs $clip
-          if ($LASTEXITCODE -ne 0) { throw "Picture test failed ($LASTEXITCODE) with $how" }
-      # The renderer reads back its own frame and measures the six bars: the default renderer must
-      # be Direct3D 12 and must draw the picture on the GPU path (fallback=0), in the right colours.
-      - name: Renderer colour test (Direct3D 12)
+          if ($LASTEXITCODE -ne 0) { throw "Picture test failed ($LASTEXITCODE)" }
+      # The layer under the interface is read back and its six bars are measured: the picture must be drawn there
+      # (fallback=0), in the right colours.
+      - name: Renderer colour test (Direct3D 11)
         shell: pwsh
         run: |
           $out = Join-Path $env:GITHUB_WORKSPACE 'ci-out'
@@ -592,7 +578,8 @@ jobs:
           Write-Host $line
           if ($p.ExitCode -ne 0) { throw "The colour test exited $($p.ExitCode)" }
           if ($line -notmatch '^Veylo picture pass ') { throw 'No pass line' }
-          if ($line -notmatch ' renderer=wgpu "wgpu \S+ Direct3D 12') { throw 'The default renderer is not Direct3D 12' }
+          if ($line -notmatch ' renderer=direct3d "Direct3D 11 ') { throw 'The interface is not drawn by Direct3D 11' }
+          if ($line -notmatch ' under_layer=1 ') { throw 'The picture has no layer of its own' }
           if ($line -notmatch ' fallback=0 ') { throw 'The picture came from the CPU fallback' }
       # Windows PowerShell, as Veylo starts it. Made-up packages: another drive, "[x]" in the path, a
       # folder with other people's files, a copy that does not start.

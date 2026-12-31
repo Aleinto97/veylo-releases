@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use veylo_base::library::Library;
 use veylo_player::hwdec::starfish;
-use veylo_window::{due::Due, gl::is, gl::Gl, stage::Stage, Create};
+use veylo_window::{due::Due, gl::is, gl::Gl, paint::Painter, stage::Stage, Create};
 
 // ---------------------------------------------------------------------------
 // SDL2, as far as it is needed
@@ -823,7 +823,9 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
     let rings = Arc::clone(&bell);
     let due = Arc::new(Due::new(move || rings.ring()));
     // SAFETY: as above; it is asked for nothing on any other thread.
-    let mut stage = unsafe { Stage::new(&gl, Arc::clone(&due), false, create)? };
+    let painter = unsafe { Painter::new(Arc::clone(&gl), false)? };
+    // SAFETY: as above.
+    let mut stage = unsafe { Stage::new(Box::new(painter), Some(gl), Arc::clone(&due), create)? };
     let ctx = stage.ctx().clone();
 
     let began = Instant::now();
@@ -972,7 +974,7 @@ pub fn leave(status: i32) -> ! {
 #[cfg(feature = "webos-dev")]
 mod dev {
     use super::*;
-    use veylo_window::paint::Painter;
+    use veylo_window::paint::Paint;
 
     pub const DIR: &str = "/media/developer/temp/veylo-dev";
     static SHOT: Mutex<Option<String>> = Mutex::new(None);
@@ -1048,7 +1050,7 @@ mod dev {
         OPEN.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
-    pub fn screenshot(painter: &Painter, size: [u32; 2]) {
+    pub fn screenshot(painter: &dyn Paint, size: [u32; 2]) {
         let Some(name) = SHOT.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };

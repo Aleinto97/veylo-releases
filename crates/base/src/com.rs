@@ -70,6 +70,107 @@ impl<K: Kind> Drop for Held<K> {
     }
 }
 
+/// An object of any kind, given back when this goes. (What [`objects!`] declares is made of one.)
+#[derive(Debug)]
+pub struct Object(NonNull<c_void>);
+impl Object {
+    /// What a function says that makes one: whether it could, and where it is.
+    ///
+    /// # Safety
+    /// Where `said` is no error, `made` is an object, and it is ours.
+    pub unsafe fn made(said: i32, made: *mut c_void) -> Result<Self, Failed> {
+        check(said)?;
+        NonNull::new(made).map(Self).ok_or(Failed(POINTER))
+    }
+    pub fn raw(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+    /// The function at this place of its table.
+    ///
+    /// # Safety
+    /// The table is that long.
+    pub unsafe fn function(&self, at: usize) -> *const c_void {
+        // SAFETY: it begins with where its table is; and the caller's.
+        unsafe { *(*self.raw().cast::<*const *const c_void>()).add(at) }
+    }
+    /// The same object, as it is known by another name.
+    pub fn query(&self, id: &Guid) -> Result<Self, Failed> {
+        // SAFETY: every table begins with these three.
+        unsafe {
+            let table = *self.raw().cast::<*const Unknown>();
+            let mut found = std::ptr::null_mut();
+            let said = ((*table).query)(self.raw(), id, &mut found);
+            Self::made(said, found)
+        }
+    }
+}
+impl Clone for Object {
+    fn clone(&self) -> Self {
+        // SAFETY: as above; one more holds it.
+        unsafe {
+            let table = *self.raw().cast::<*const Unknown>();
+            ((*table).add)(self.raw());
+        }
+        Self(self.0)
+    }
+}
+impl Drop for Object {
+    fn drop(&mut self) {
+        // SAFETY: as above, and this one was not given back yet.
+        unsafe {
+            let table = *self.raw().cast::<*const Unknown>();
+            ((*table).release)(self.raw());
+        }
+    }
+}
+/// Kinds of objects: what each is called, and those of its functions that are used, by their places in its table.
+#[macro_export]
+macro_rules! objects {
+    ($($(#[$doc:meta])* $name:ident $id:literal {
+        $($(#[$about:meta])* $function:ident = $at:literal ($($arg:ident: $of:ty),*) $(-> $out:ty)?;)*
+    })*) => { $(
+        $(#[$doc])*
+        #[derive(Clone, Debug)]
+        pub struct $name($crate::com::Object);
+        #[allow(dead_code)]
+        impl $name {
+            pub const ID: $crate::com::Guid = $crate::com::Guid::new($id);
+            /// # Safety
+            /// Where `said` is no error, `made` is an object of this kind, and it is ours.
+            pub unsafe fn made(said: i32, made: *mut ::std::ffi::c_void) -> Result<Self, $crate::com::Failed> {
+                // SAFETY: the caller's.
+                unsafe { $crate::com::Object::made(said, made) }.map(Self)
+            }
+            /// Another kind that this object is as well.
+            pub fn from(object: &$crate::com::Object) -> Result<Self, $crate::com::Failed> {
+                object.query(&Self::ID).map(Self)
+            }
+            pub fn object(&self) -> &$crate::com::Object {
+                &self.0
+            }
+            pub fn raw(&self) -> *mut ::std::ffi::c_void {
+                self.0.raw()
+            }
+            $(
+                $(#[$about])*
+                /// # Safety
+                /// What goes to it is what its papers say.
+                #[allow(clippy::too_many_arguments)]
+                pub unsafe fn $function(&self, $($arg: $of),*) $(-> $out)? {
+                    // SAFETY: at this place of the table stands a function with this signature; and the caller's.
+                    unsafe {
+                        let function = ::std::mem::transmute::<
+                            *const ::std::ffi::c_void,
+                            unsafe extern "system" fn(*mut ::std::ffi::c_void $(, $of)*) $(-> $out)?,
+                        >(self.0.function($at));
+                        function(self.raw() $(, $arg)*)
+                    }
+                }
+            )*
+        }
+    )* };
+}
+
 /// A call that did not do what it was asked for, by its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failed(pub i32);

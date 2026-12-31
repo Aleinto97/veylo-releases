@@ -1,12 +1,11 @@
 //! The window's DirectComposition layer for the picture on Windows.
 //!
-//! The app's interface is drawn by wgpu on Direct3D 12 and the picture by
+//! The app's interface is drawn by its window (`crates/window`) and the picture by
 //! [`super::d3d11`] on the decoder's Direct3D 11 device. Each has its own
 //! swap chain, on one of the window's two composition targets:
 //!
 //! ```text
 //! topmost target   the interface's swap chain, premultiplied alpha
-//!                  (egui-wgpu's `present_above_child_windows`)
 //! lower target     video: the picture's swap chain, SDR or HDR10 with metadata
 //! ```
 //!
@@ -16,8 +15,8 @@
 //! does not repaint the interface.
 //!
 //! `dcomp.dll` is loaded at run time from System32 (it is not a static
-//! import of the package). Everything here can fail: the callers then keep
-//! the copy path, the picture drawn by the interface's renderer.
+//! import of the package). Everything here can fail: the callers then have
+//! the picture converted on the processor, and the interface shows it.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -114,12 +113,11 @@ fn build(hwnd: isize) -> std::result::Result<Tree, String> {
     // caller's live window.
     unsafe {
         // A window has one topmost target: when it is taken, it is the
-        // interface's. When it is free the interface presents some other way
-        // (OpenGL, or egui-wgpu could not), and a picture underneath would be
-        // hidden by it.
+        // interface's. When it is free the interface presents some other way,
+        // and a picture underneath would be hidden by it.
         match device.CreateTargetForHwnd(window, true) {
             Err(e) if e.code() == ALREADY_COMPOSED => {}
-            Ok(_) => return Err("the interface is not drawn by Direct3D 12".into()),
+            Ok(_) => return Err("the interface is on no layer".into()),
             Err(e) => return Err(format!("CreateTargetForHwnd(topmost): {e}")),
         }
         let target = device
@@ -151,7 +149,7 @@ fn build(hwnd: isize) -> std::result::Result<Tree, String> {
 }
 
 /// Makes the picture's layer under the interface of `hwnd`, once the
-/// interface's renderer has its surface (egui presents into the window's
+/// interface has its own (it is presented into the window's
 /// topmost composition target). False, with the reason in [`refusal`], when
 /// the window cannot have one.
 ///

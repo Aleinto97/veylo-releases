@@ -25,6 +25,7 @@ use crate::due::Due;
 use crate::egl::Egl;
 use crate::gl::Gl;
 use crate::input::{Input, Scrolled, Stroke};
+use crate::paint::Painter;
 use crate::stage::Stage;
 use crate::{Create, Failed, Look};
 
@@ -304,7 +305,9 @@ pub fn run(_look: &Look, create: Create<'_>) -> Result<(), Failed> {
     let gl = Arc::new(unsafe { Gl::find(&|name| window.egl.find(name))? });
     let due = Arc::new(Due::new(wake));
     // SAFETY: as above.
-    let mut stage = unsafe { Stage::new(&gl, Arc::clone(&due), true, create)? };
+    let painter = unsafe { Painter::new(Arc::clone(&gl), true)? };
+    // SAFETY: as above.
+    let mut stage = unsafe { Stage::new(Box::new(painter), Some(gl), Arc::clone(&due), create)? };
     let ended = window.play(&mut stage, &due);
     if matches!(ended, Err(Failed::Lost(_))) {
         stage.lost();

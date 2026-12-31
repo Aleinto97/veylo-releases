@@ -27,6 +27,7 @@ use crate::due::Due;
 use crate::egl::{self, Egl};
 use crate::gl::Gl;
 use crate::input::Input;
+use crate::paint::Painter;
 use crate::stage::{Stage, Wishes};
 use crate::{Create, Failed, Look};
 
@@ -71,7 +72,10 @@ pub fn run(look: &Look, create: &mut Option<Create<'_>>) -> Result<(), Failed> {
     let gl = Arc::new(unsafe { Gl::find(&|name| egl.find(name))? });
     let create = create.take().ok_or("one window is enough")?;
     // SAFETY: as above.
-    let mut stage = unsafe { Stage::new(&gl, Arc::clone(&window.due), true, create)? };
+    let painter = unsafe { Painter::new(Arc::clone(&gl), true)? };
+    // SAFETY: as above.
+    let mut stage =
+        unsafe { Stage::new(Box::new(painter), Some(gl), Arc::clone(&window.due), create)? };
     let ended = window.play(&mut stage, &egl, &canvas);
     if matches!(ended, Err(Failed::Lost(_))) {
         stage.lost();

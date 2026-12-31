@@ -10,20 +10,9 @@
 //!   (`presenter_wgpu.rs`): CPU planes uploaded (on Metal the decoder's own memory read in
 //!   place), the same Y'CbCr, PQ / HLG tone mapping and gamut code as the window player.
 //!
-//! The default per platform ([`default_backend`]):
+//! On a Mac there is a choice ([`plan`]):
 //!
-//! - Windows: **wgpu** on Direct3D 12. Windows has no EGL, so the GL presenter cannot attach at
-//!   all, and machines without an OpenGL 3 driver (virtual machines, remote desktop, the basic
-//!   display driver) get no window from glow; Direct3D 12 is on every Windows 10 / 11, with the
-//!   WARP software adapter where there is no GPU.
-//!   It presents into the window's topmost DirectComposition target with premultiplied alpha
-//!   (`gpu_windows.rs`), over a Direct3D 11 swap chain of the picture's own on a lower target
-//!   (`presenter_windows.rs`): decoder textures drawn without a copy, HDR10 when the display is
-//!   in HDR. Anything that fails there leaves the copy path drawn by wgpu.
-//! - Linux and LG's televisions: the window is our own (`crates/window`) and draws with OpenGL on EGL,
-//!   the zero-copy path; there is nothing to choose, and no wgpu in the program.
-//! - Android: **gl**: EGL, the zero-copy path.
-//! - macOS: **wgpu** on Metal. Its window surface is see-through, so a system video layer
+//! - **wgpu** on Metal, unless another is asked for. Its window surface is see-through, so a system video layer
 //!   under it shows VideoToolbox's pixel buffers as they are (`presenter_macos.rs`): zero-copy,
 //!   and HDR (EDR) on a screen with headroom. The UI is not repainted for the picture's sake.
 //!   What the layer cannot take is drawn by the wgpu colour pipeline from the decoder's own
@@ -31,7 +20,14 @@
 //!   copied and uploaded, HDR always tone-mapped; it keeps four picture features the wgpu shader
 //!   lacks (dynamic HDR peak, contrast recovery, CAS sharpening, debanding).
 //!
-//! `VEYLO_RENDERER=wgpu` or `VEYLO_RENDERER=gl` picks one on Windows and macOS. Whatever the choice, a renderer that cannot start is followed by the other
+//! Everywhere else the window is our own (`crates/window`), and what draws in it is the system's, of which there is one:
+//!
+//! - Linux, LG's televisions and Android: OpenGL on EGL, the zero-copy path.
+//! - Windows: Direct3D 11, on the processor where there are no graphics (virtual machines, remote desktop). The
+//!   interface is laid over a swap chain of the picture's own (`presenter_windows.rs`): decoder textures drawn without
+//!   a copy, HDR10 when the display is in HDR.
+//!
+//! `VEYLO_RENDERER=wgpu` or `VEYLO_RENDERER=gl` picks one there. Whatever the choice, a renderer that cannot start is followed by the other
 //! one, and an automatic choice of gl whose picture path cannot attach (GLX, a broken EGL) moves
 //! to wgpu. wgpu's own variables keep working: `WGPU_BACKEND` (`dx12`, `vulkan`, `metal`, `gl`),
 //! `WGPU_ADAPTER_NAME` (part of an adapter's name), `WGPU_POWER_PREF` (`low`, `high`).
@@ -49,6 +45,7 @@ use std::time::Duration;
 pub enum Backend {
     Gl,
     Wgpu,
+    Direct3d,
 }
 
 /// Which picture settings do something here; the player's sheet and Settings show only those.
@@ -63,7 +60,7 @@ pub fn picture() -> Picture {
     let any = !cfg!(feature = "webos");
     Picture {
         any,
-        shader: any && running() != Some(Backend::Wgpu),
+        shader: any && running().is_none_or(|backend| backend == Backend::Gl),
     }
 }
 
@@ -72,6 +69,7 @@ impl Backend {
         match self {
             Backend::Gl => "gl",
             Backend::Wgpu => "wgpu",
+            Backend::Direct3d => "direct3d",
         }
     }
 
@@ -79,45 +77,8 @@ impl Backend {
     fn other(self) -> Self {
         match self {
             Backend::Gl => Backend::Wgpu,
-            Backend::Wgpu => Backend::Gl,
+            _ => Backend::Gl,
         }
-    }
-}
-
-/// Where the app runs, as far as the renderer choice goes.
-#[cfg(eframe)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    Windows,
-    MacOs,
-    Android,
-}
-
-#[cfg(eframe)]
-impl Platform {
-    /// This process.
-    pub fn current() -> Self {
-        if cfg!(target_os = "android") {
-            Platform::Android
-        } else if cfg!(windows) {
-            Platform::Windows
-        } else {
-            Platform::MacOs
-        }
-    }
-
-    /// Whether this build has the wgpu renderer (every platform but Android).
-    fn has_wgpu(self) -> bool {
-        self != Platform::Android
-    }
-}
-
-/// The renderer a platform starts with when `VEYLO_RENDERER` names none (see the module).
-#[cfg(eframe)]
-pub fn default_backend(platform: Platform) -> Backend {
-    match platform {
-        Platform::Windows | Platform::MacOs => Backend::Wgpu,
-        Platform::Android => Backend::Gl,
     }
 }
 
@@ -136,13 +97,10 @@ pub fn parse_request(value: Option<&str>) -> Result<Option<Backend>, String> {
     }
 }
 
-/// The renderers to try, in order: the requested (or default) one, then the other one.
+/// The renderers to try, in order: the requested one (wgpu unless one is named, see the module), then the other one.
 #[cfg(eframe)]
-pub fn plan(platform: Platform, requested: Option<Backend>) -> Vec<Backend> {
-    let first = requested.unwrap_or_else(|| default_backend(platform));
-    if !platform.has_wgpu() {
-        return vec![Backend::Gl];
-    }
+pub fn plan(requested: Option<Backend>) -> Vec<Backend> {
+    let first = requested.unwrap_or(Backend::Wgpu);
     vec![first, first.other()]
 }
 
@@ -156,18 +114,11 @@ static RUNNING: AtomicU8 = AtomicU8::new(NONE);
 #[cfg(eframe)]
 static SURFACE_CLEAR: AtomicBool = AtomicBool::new(false);
 
-/// Whether a platform layer under the UI's surface would be seen (see [`clear_surface`]).
+/// Whether a platform layer under the UI's surface would be seen: under wgpu's, whose Metal layer
+/// composites over the system video layer under it.
 #[cfg(target_os = "macos")]
 pub fn surface_is_clear() -> bool {
     SURFACE_CLEAR.load(Ordering::Relaxed)
-}
-
-/// Whether `backend`'s window surface is made see-through on `platform`: wgpu on macOS, whose
-/// Metal layer composites over the system video layer under it. Nowhere else: no other
-/// platform puts a layer under the UI, and a see-through window costs the compositor work.
-#[cfg(eframe)]
-pub fn clear_surface(platform: Platform, backend: Backend) -> bool {
-    platform == Platform::MacOs && backend == Backend::Wgpu
 }
 /// `VEYLO_RENDERER` named the running renderer: no switching by itself.
 #[cfg(eframe)]
@@ -189,6 +140,7 @@ fn code(b: Backend) -> u8 {
     match b {
         Backend::Gl => 1,
         Backend::Wgpu => 2,
+        Backend::Direct3d => 3,
     }
 }
 
@@ -204,6 +156,7 @@ pub fn running() -> Option<Backend> {
     match RUNNING.load(Ordering::Relaxed) {
         1 => Some(Backend::Gl),
         2 => Some(Backend::Wgpu),
+        3 => Some(Backend::Direct3d),
         _ => None,
     }
 }
@@ -215,7 +168,6 @@ pub fn running() -> Option<Backend> {
 pub fn gl_presenter_unavailable(ctx: &egui::Context) -> bool {
     if FORCED.load(Ordering::Relaxed)
         || WGPU_TRIED.load(Ordering::Relaxed)
-        || !Platform::current().has_wgpu()
         || running() != Some(Backend::Gl)
     {
         return false;
@@ -253,11 +205,15 @@ pub fn device_lost() -> bool {
     DEVICE_LOST.load(Ordering::Relaxed)
 }
 
-/// The window is our own: it draws with OpenGL, and nothing else can.
+/// The window is our own, and what draws in it is the system's: there is no choice.
 #[cfg(not(eframe))]
-pub fn on_gl(ctx: &egui::Context) {
+pub fn on_own(ctx: &egui::Context) {
     started();
-    RUNNING.store(code(Backend::Gl), Ordering::Relaxed);
+    let backend = match cfg!(windows) {
+        true => Backend::Direct3d,
+        false => Backend::Gl,
+    };
+    RUNNING.store(code(backend), Ordering::Relaxed);
     profile::install(ctx);
 }
 
@@ -304,7 +260,6 @@ pub fn run_native(
     create: Creator,
 ) -> eframe::Result {
     started();
-    let platform = Platform::current();
     let env = std::env::var("VEYLO_RENDERER").ok();
     let requested = match parse_request(env.as_deref()) {
         Ok(r) => r,
@@ -318,13 +273,11 @@ pub fn run_native(
     FORCED.store(requested.is_some(), Ordering::Relaxed);
     #[cfg(wgpu)]
     {
-        options.wgpu_options = wgpu_setup::configuration(platform, false);
+        options.wgpu_options = wgpu_setup::configuration(false);
     }
-    #[cfg(windows)]
-    crate::gpu_windows::install();
     let create = std::rc::Rc::new(create);
     let mut last = None;
-    let mut queue = plan(platform, requested);
+    let mut queue = plan(requested);
     let mut i = 0;
     #[cfg(wgpu)]
     let mut gl_ran = false;
@@ -338,7 +291,7 @@ pub fn run_native(
             // wgpu-hal has turned into a panic.
             #[cfg(wgpu)]
             if gl_ran {
-                options.wgpu_options = wgpu_setup::configuration(platform, true);
+                options.wgpu_options = wgpu_setup::configuration(true);
             }
         }
         #[cfg(wgpu)]
@@ -346,18 +299,13 @@ pub fn run_native(
             gl_ran |= backend == Backend::Gl;
         }
         RUNNING.store(code(backend), Ordering::Relaxed);
-        let clear = clear_surface(platform, backend);
+        let clear = backend == Backend::Wgpu;
         SURFACE_CLEAR.store(clear, Ordering::Relaxed);
-        if platform == Platform::MacOs {
-            // The window itself is made opaque again by the video layer's black backing.
-            options.viewport.transparent = Some(clear);
-        }
+        // The window itself is made opaque again by the video layer's black backing.
+        options.viewport.transparent = Some(clear);
         options.renderer = match backend {
             Backend::Gl => eframe::Renderer::Glow,
-            #[cfg(wgpu)]
-            Backend::Wgpu => eframe::Renderer::Wgpu,
-            #[cfg(target_os = "android")]
-            Backend::Wgpu => continue,
+            _ => eframe::Renderer::Wgpu,
         };
         let create = create.clone();
         let result = eframe::run_native(
@@ -366,10 +314,6 @@ pub fn run_native(
             Box::new(move |cc| {
                 *CONTEXT.lock().unwrap_or_else(|p| p.into_inner()) = Some(cc.egui_ctx.clone());
                 profile::install(&cc.egui_ctx);
-                #[cfg(windows)]
-                if backend == Backend::Wgpu {
-                    crate::gpu_windows::adopt(cc);
-                }
                 (*create)(cc)
             }),
         );
@@ -442,17 +386,10 @@ pub(crate) mod wgpu_setup {
 
     static SURFACE_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-    /// Backends tried when `WGPU_BACKEND` is not set: Direct3D 12 alone on Windows (Vulkan
-    /// loaders run third-party layers at start, and wgpu's GL needs the OpenGL driver this
-    /// renderer exists to avoid), Metal on macOS.
-    /// `WGPU_BACKEND`'s choice or the platform's, without GL once an OpenGL window has run in
+    /// `WGPU_BACKEND`'s choice or Metal, without GL once an OpenGL window has run in
     /// this process (unless GL is all that was asked for).
-    pub fn backends(
-        env: Option<wgpu::Backends>,
-        platform: Platform,
-        after_gl: bool,
-    ) -> wgpu::Backends {
-        let chosen = env.unwrap_or_else(|| default_backends(platform));
+    pub fn backends(env: Option<wgpu::Backends>, after_gl: bool) -> wgpu::Backends {
+        let chosen = env.unwrap_or(wgpu::Backends::METAL);
         let without_gl = chosen - wgpu::Backends::GL;
         if after_gl && !without_gl.is_empty() {
             without_gl
@@ -461,15 +398,8 @@ pub(crate) mod wgpu_setup {
         }
     }
 
-    pub fn default_backends(platform: Platform) -> wgpu::Backends {
-        match platform {
-            Platform::Windows => wgpu::Backends::DX12,
-            _ => wgpu::Backends::METAL,
-        }
-    }
-
-    pub fn configuration(platform: Platform, after_gl: bool) -> egui_wgpu::WgpuConfiguration {
-        let backends = backends(wgpu::Backends::from_env(), platform, after_gl);
+    pub fn configuration(after_gl: bool) -> egui_wgpu::WgpuConfiguration {
+        let backends = backends(wgpu::Backends::from_env(), after_gl);
         egui_wgpu::WgpuConfiguration {
             surface: egui_wgpu::SurfaceConfig {
                 // FIFO: no tearing, and a frame waits for the display instead of spinning.
@@ -494,11 +424,6 @@ pub(crate) mod wgpu_setup {
                 native_adapter_selector: Some(Arc::new(select_adapter)),
                 device_descriptor: Arc::new(device_descriptor),
             }),
-            // Windows: egui presents into a DirectComposition visual above the window's
-            // content, and the picture's own swap chain sits on a visual beneath it (see
-            // `gpu_windows`), so the interface draws over the video with alpha.
-            #[cfg(windows)]
-            present_above_child_windows: crate::gpu_windows::layered(),
             on_surface_status: Arc::new(on_surface_status),
         }
     }
@@ -722,33 +647,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_per_platform() {
-        assert_eq!(default_backend(Platform::Windows), Backend::Wgpu);
-        assert_eq!(default_backend(Platform::Android), Backend::Gl);
-        assert_eq!(default_backend(Platform::MacOs), Backend::Wgpu);
-    }
-
-    #[test]
-    fn only_metal_on_macos_gets_a_see_through_surface() {
-        for platform in [Platform::Windows, Platform::Android, Platform::MacOs] {
-            assert!(!clear_surface(platform, Backend::Gl));
-            assert_eq!(
-                clear_surface(platform, Backend::Wgpu),
-                platform == Platform::MacOs
-            );
-        }
-        // macOS starts on the renderer that can show the layer, with OpenGL behind it.
-        assert_eq!(
-            plan(Platform::MacOs, None),
-            vec![Backend::Wgpu, Backend::Gl]
-        );
+    fn wgpu_comes_first_and_the_other_renderer_follows() {
+        assert_eq!(plan(None), [Backend::Wgpu, Backend::Gl]);
+        assert_eq!(plan(Some(Backend::Gl)), [Backend::Gl, Backend::Wgpu]);
     }
 
     /// Regression: where neither OpenGL nor Vulkan could draw the video, the window that worked
     /// was closed for one that did not open, and Veylo did not start.
     #[test]
     fn a_window_left_for_wgpu_is_come_back_to() {
-        let mut queue = plan(Platform::Windows, Some(Backend::Gl));
+        let mut queue = plan(Some(Backend::Gl));
         assert_eq!(queue, [Backend::Gl, Backend::Wgpu]);
         leave_gl(&mut queue, 1);
         assert_eq!(queue, [Backend::Gl, Backend::Wgpu, Backend::Gl]);
@@ -769,17 +677,6 @@ mod tests {
         assert_eq!(parse_request(Some("glow")), Ok(Some(Backend::Gl)));
         assert_eq!(parse_request(Some("vulkan")), Ok(Some(Backend::Wgpu)));
         assert_eq!(parse_request(Some("d3d11")), Err("d3d11".into()));
-    }
-
-    #[test]
-    fn the_other_renderer_follows() {
-        assert_eq!(plan(Platform::Windows, None), [Backend::Wgpu, Backend::Gl]);
-        assert_eq!(
-            plan(Platform::Windows, Some(Backend::Gl)),
-            [Backend::Gl, Backend::Wgpu]
-        );
-        // No wgpu in the Android library, whatever is asked.
-        assert_eq!(plan(Platform::Android, Some(Backend::Wgpu)), [Backend::Gl]);
     }
 
     #[test]
@@ -846,15 +743,13 @@ mod tests {
 
         #[test]
         fn wgpu_after_opengl_leaves_out_its_gl_backend() {
-            use crate::gpu::{wgpu_setup::backends, Platform};
+            use crate::gpu::wgpu_setup::backends;
             use wgpu::Backends as B;
-            let windows = Platform::Windows;
             let both = Some(B::VULKAN | B::GL);
-            assert_eq!(backends(both, windows, false), B::VULKAN | B::GL);
-            assert_eq!(backends(both, windows, true), B::VULKAN);
-            assert_eq!(backends(Some(B::GL), windows, true), B::GL);
-            assert_eq!(backends(None, windows, true), B::DX12);
-            assert_eq!(backends(None, Platform::MacOs, false), B::METAL);
+            assert_eq!(backends(both, false), B::VULKAN | B::GL);
+            assert_eq!(backends(both, true), B::VULKAN);
+            assert_eq!(backends(Some(B::GL), true), B::GL);
+            assert_eq!(backends(None, false), B::METAL);
         }
 
         #[test]

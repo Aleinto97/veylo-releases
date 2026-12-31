@@ -1,12 +1,11 @@
 # Launch check for the INSTALLED native app on Windows (CI): start it on a fresh temporary store,
 # require it alive after -Seconds with no panic and none of the start errors, then keep a
 # screenshot that must show a picture. It also reports which renderer the app got (VEYLO_PROFILE
-# prints "Veylo profile WGPU <api> <adapter>" or "Veylo profile GL <vendor> <renderer>").
+# prints "Veylo profile D3D11 <adapter>").
 #
 #   pwsh tools/ci/launch-check.ps1 -Exe <veylo-dx.exe> -Shot <screenshot.png> [-Seconds 30] [-AppArgs ...]
 #
-# Exit codes: 0 passed; 2 no renderer could open a window (neither Direct3D 12 nor OpenGL: the
-# caller may retry with test-only Mesa llvmpipe beside the exe); 1 any other failure.
+# Exit codes: 0 passed; 1 it did not.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Shot,
@@ -33,18 +32,9 @@ function Show-Output {
     foreach ($f in @($errLog, $log)) { if (Test-Path $f) { Write-Host "--- $f"; Get-Content $f -Tail 60 } }
     if (Test-Path $panic) { Write-Host '--- last-panic.txt'; Get-Content $panic }
 }
-function GL-Line {
-    if (Test-Path $errLog) { (Select-String -Path $errLog -Pattern 'Veylo profile (GL|WGPU) ' | Select-Object -First 1).Line }
+function Graphics-Line {
+    if (Test-Path $errLog) { (Select-String -Path $errLog -Pattern 'Veylo profile D3D11 ' | Select-Object -First 1).Line }
 }
-function No-GL {
-    # The window never got a GL context: eframe's own error, or an exit without a panic.
-    if (Test-Path $errLog) {
-        if (Select-String -Path $errLog -SimpleMatch -Quiet -Pattern 'Could not create the native GPU window') { return $true }
-        if (Select-String -Path $errLog -Quiet -Pattern '(?i)(glutin|opengl|wgl|egl|NoAvailablePixelFormat|GL version|wgpu|adapter)') { return $true }
-    }
-    return $false
-}
-
 $startArgs = @{ FilePath = $Exe; PassThru = $true; RedirectStandardError = $errLog; RedirectStandardOutput = $log }
 if ($AppArgs.Count -gt 0) { $startArgs.ArgumentList = $AppArgs }
 $script:code = 0
@@ -55,24 +45,14 @@ try {
         Start-Sleep -Seconds 1
         if (Test-Path $panic) {
             Show-Output
-            if (Select-String -Path $panic -Quiet -Pattern '(?i)(glow|opengl|shader|glsl|wgl|egl|glutin|gl version|wgpu)') {
-                Write-Host "::warning::Veylo panicked in its OpenGL setup after ${t}s. $(GL-Line)"
-                $script:code = 2
-            } else {
-                Write-Host "::error::Veylo panicked after ${t}s"
-                $script:code = 1
-            }
+            Write-Host "::error::Veylo panicked after ${t}s"
+            $script:code = 1
             return
         }
         if ($process.HasExited) {
             Show-Output
-            if (No-GL) {
-                Write-Host "::warning::Veylo could not open an OpenGL window after ${t}s (exit $($process.ExitCode)). $(GL-Line)"
-                $script:code = 2
-            } else {
-                Write-Host "::error::Veylo exited (code $($process.ExitCode)) after ${t}s"
-                $script:code = 1
-            }
+            Write-Host "::error::Veylo exited (code $($process.ExitCode)) after ${t}s"
+            $script:code = 1
             return
         }
     }
@@ -81,8 +61,8 @@ try {
             Show-Output; Write-Host "::error::Veylo logged `"$bad`""; $script:code = 1; return
         }
     }
-    $gl = GL-Line
-    if ($gl) { Write-Host $gl } else { Write-Host '(no renderer line in the output: VEYLO_PROFILE printed nothing)' }
+    $graphicsLine = Graphics-Line
+    if ($graphicsLine) { Write-Host $graphicsLine } else { Write-Host '(no renderer line in the output: VEYLO_PROFILE printed nothing)' }
 
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen

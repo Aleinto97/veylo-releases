@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.42.0"
+version = "0.43.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -41,32 +41,27 @@ libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.
 veylo-picture-check = { path = "../../crates/picture-check" }
 
-# Linux, LG's televisions and Android: our own windows and what draws the interface in them (`shell.rs`).
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# Everywhere but on a Mac: our own windows and what draws the interface in them (`shell.rs`).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 veylo-window = { path = "../../crates/window" }
 # Characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
 # in provider titles and searches) come from the system's own fonts, found on demand through its font
-# fallback (fontconfig, Android's fonts.xml; DirectWrite and Core Text by eframe's `system_fonts`).
+# fallback (fontconfig, Android's fonts.xml, DirectWrite; Core Text by eframe's `system_fonts`).
 egui_system_font_provider = "0.38.1"
 
-# The second renderer for the UI and the video (src/gpu.rs): eframe's wgpu painter (Direct3D 12 on
-# Windows, Metal on macOS) and the player's wgpu colour pipeline for the picture.
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-# `clipboard`: the system's, for Copy (the Recovery Key, a sign-in link, diagnostics) and Ctrl/Cmd+V:
+# The window on a Mac (src/gpu.rs): eframe's, with its wgpu painter on Metal and the player's wgpu colour pipeline for
+# the picture.
+[target.'cfg(target_os = "macos")'.dependencies]
+# `clipboard`: the system's, for Copy (the Recovery Key, a sign-in link, diagnostics) and Cmd+V:
 # without it eframe copies to itself only.
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "wgpu", "clipboard"] }
 egui_glow = "0.38.1"
 veylo-player = { path = "../../crates/veylo-player", default-features = false, features = ["wgpu-render"] }
-# The same wgpu eframe 0.38 is built on; named here for its backends (wgpu always builds Vulkan
-# and GLES on Windows).
-wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "wgsl"] }
+# The same wgpu eframe 0.38 is built on; named here for its backends.
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
-# eframe's own egui-wgpu, with the interface presented into a DirectComposition visual above the
-# window's content (premultiplied alpha): the player's picture goes in a visual underneath
-# (src/gpu_windows.rs).
-egui-wgpu = { version = "0.38.1", features = ["windows-present-above-child-windows"] }
 
 [dev-dependencies]
 # A clock the tests can turn: what waits for a silent server.

@@ -6,13 +6,13 @@
 //! frames are uploaded into textures. It attaches to eframe's own GL
 //! context as a *shared* context, so egui's GL state survives each draw.
 //!
-//! On eframe's wgpu renderer (Direct3D 12, Vulkan, Metal; see `gpu.rs`) the
+//! On eframe's wgpu renderer (Metal; see `gpu.rs`) the
 //! picture goes through the player's wgpu colour pipeline instead
 //! (`presenter_wgpu.rs`): CPU pictures uploaded, on Metal the decoder's
-//! read in place, the same colour handling.
+//! read in place, the same colour handling. On Windows it has a layer of its
+//! own under the interface (`presenter_windows.rs`).
 //!
-//! Where neither can draw (GLX without the wgpu renderer, no GPU pipeline at
-//! all) the presenter still takes frames and hands CPU pictures out as RGBA8
+//! Where none of them can draw the presenter still takes frames and hands CPU pictures out as RGBA8
 //! ([`VideoPresenter::take_fallback_rgba`]) for an egui texture, tone-mapped
 //! on the CPU, with one log line saying so and why.
 //!
@@ -118,6 +118,7 @@ impl FallbackPicture {
 pub const FALLBACK_MAX_WIDTH: u32 = 1920;
 
 /// Whether a `GL_RENDERER` string names a software rasteriser.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn is_software_renderer_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
@@ -407,7 +408,7 @@ impl VideoPresenter {
             #[cfg(windows)]
             under: None,
             #[cfg(windows)]
-            under_declined: Arc::from("the interface is not drawn by Direct3D 12"),
+            under_declined: Arc::from("there is no window"),
             #[cfg(target_os = "android")]
             hdr_layer: Arc::default(),
         }
@@ -416,6 +417,42 @@ impl VideoPresenter {
     /// The presenter for the window eframe just made: on its wgpu device, or attached to its
     /// GL context (then call from `App::new`, on the main thread, while that context is
     /// current), or the RGBA fallback alone. Prints one line naming the renderer.
+    #[cfg(windows)]
+    pub fn init(cc: &crate::shell::CreationContext<'_>) -> Self {
+        let mut p = Self::new_unavailable();
+        let Some(graphics) = cc.graphics else {
+            return p.registered();
+        };
+        p.software_gl = graphics.is_software;
+        p.label = Arc::from(format!("Direct3D 11 · {}", graphics.name).as_str());
+        eprintln!("veylo: drawing with {}", p.label);
+        let declined = match under_path::UnderLayer::new(graphics) {
+            Ok(layer) => {
+                p.under = Some(layer);
+                String::new()
+            }
+            Err(why) => {
+                eprintln!(
+                    "veylo: no video layer under the interface ({why}): pictures are converted on the \
+                     CPU, at most {FALLBACK_MAX_WIDTH} pixels wide, HDR tone-mapped"
+                );
+                p.lock().fallback_reason = Some(why.clone());
+                why
+            }
+        };
+        p.profile = Arc::from(
+            format!(
+                "Veylo profile D3D11 {} software={} video_layer={} declined={declined:?}",
+                graphics.name,
+                u8::from(graphics.is_software),
+                u8::from(p.under.is_some()),
+            )
+            .as_str(),
+        );
+        p.under_declined = Arc::from(declined.as_str());
+        p.registered()
+    }
+    #[cfg(not(windows))]
     pub fn init(cc: &crate::shell::CreationContext<'_>) -> Self {
         #[cfg(wgpu)]
         if let Some(rs) = cc.wgpu_render_state.as_ref() {
@@ -431,25 +468,6 @@ impl VideoPresenter {
             p.label = Arc::from(label.as_str());
             p.profile = Arc::from(profile.as_str());
             eprintln!("veylo: drawing with {label}");
-            #[cfg(windows)]
-            {
-                let adapter = rs.adapter.get_info().name;
-                match under_path::UnderLayer::new(software.then_some(adapter.as_str())) {
-                    Ok(layer) => {
-                        p.under = Some(layer);
-                        p.under_declined = Arc::from("");
-                        p.profile = Arc::from(format!("{profile} video_layer=1").as_str());
-                        eprintln!("veylo: video layer under the interface (Direct3D 11, zero-copy, HDR10 when the display is)");
-                    }
-                    Err(why) => {
-                        p.profile = Arc::from(
-                            format!("{profile} video_layer=0 declined=\"{why}\"").as_str(),
-                        );
-                        eprintln!("veylo: no video layer under the interface: {why}");
-                        p.under_declined = Arc::from(why.as_str());
-                    }
-                }
-            }
             return p.registered();
         }
         let Some(gl) = cc.gl.as_ref() else {
@@ -484,7 +502,7 @@ impl VideoPresenter {
         CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The renderer and adapter (`"wgpu · Direct3D 12 · Intel(R) UHD Graphics"`).
+    /// The renderer and adapter (`"Direct3D 11 · Intel(R) UHD Graphics"`).
     pub fn backend_label(&self) -> &str {
         &self.label
     }
@@ -498,7 +516,8 @@ impl VideoPresenter {
     /// Attaches to eframe's GL context. Call from `App::new` with
     /// `cc.gl`, on the main thread, while that context is current; all
     /// later draws must happen on this thread (egui_glow paint callbacks
-    /// do). Without EGL (GLX, Windows) the presenter falls back to RGBA.
+    /// do). Without EGL (GLX) the presenter falls back to RGBA.
+    #[cfg(not(windows))]
     pub fn init_in_current_gl(gl: &crate::shell::Gl) -> Self {
         // SAFETY: the window's context is current.
         let [vendor, name] = unsafe { crate::shell::names(gl) };
@@ -532,9 +551,14 @@ impl VideoPresenter {
     }
 
     /// Whether a GPU renderer draws the picture: the EGL / CGL renderer on GL, the wgpu
-    /// pipeline on wgpu (else the RGBA fallback does).
+    /// pipeline on wgpu, the layer under the interface on Windows (else the RGBA fallback does).
     pub fn has_gl_renderer(&self) -> bool {
-        self.has_renderer && !self.wgpu_failed()
+        #[cfg(windows)]
+        return self.under.as_ref().is_some_and(|u| u.usable());
+        #[cfg(not(windows))]
+        {
+            self.has_renderer && !self.wgpu_failed()
+        }
     }
 
     /// The wgpu pipeline was refused at its first use (the RGBA fallback draws instead).
@@ -549,7 +573,7 @@ impl VideoPresenter {
     pub fn supports_dmabuf_import(&self) -> bool {
         // Windows: decoder textures are drawn by the layer under the interface.
         #[cfg(windows)]
-        if self.under.as_ref().is_some_and(|u| u.usable()) {
+        if self.under.as_ref().is_some_and(|u| u.takes_textures()) {
             return true;
         }
         #[cfg(target_os = "macos")]
@@ -912,12 +936,8 @@ impl VideoPresenter {
         // One pipeline serves every transfer: build it before the first picture, on the interface's
         // own thread. Not where a layer under the interface takes the pictures: should it refuse
         // one, the pipeline is built then.
-        #[cfg(windows)]
-        let layered = self.under.as_ref().is_some_and(|layer| layer.usable());
         #[cfg(target_os = "macos")]
         let layered = inner.mac.prefers_layer();
-        #[cfg(all(wgpu, not(any(windows, target_os = "macos"))))]
-        let layered = false;
         #[cfg(wgpu)]
         if let Some(w) = inner.wgpu.as_mut().filter(|_| !layered) {
             w.want_build();
@@ -1287,11 +1307,6 @@ fn attach_current() -> Result<Renderer, String> {
         }
         Err(e) => Err(format!("the GL video presenter cannot attach: {e}")),
     }
-}
-
-#[cfg(windows)]
-fn attach_current() -> Result<Renderer, String> {
-    Err("OpenGL on Windows has no EGL for the GL video presenter".into())
 }
 
 /// Width / height of the picture as shown: sample aspect ratio and a
