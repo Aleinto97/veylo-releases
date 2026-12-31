@@ -1,21 +1,31 @@
-//! The way in from `NativeActivity`, private storage, and what is asked of Java. No Java UI is
-//! involved: the activity is `dev.veylo.nativeapp.VeyloActivity` (android/java), a NativeActivity that
-//! also keeps the add-on link it was opened with. Also logcat, TV detection, in-app updates
-//! (VeyloUpdate.java) and links. The window itself is `crates/window`'s.
+//! The way in from `NativeActivity`, private storage, and what is asked of Android besides the window, which is
+//! `crates/window`'s. There is no interface of Java's: all is asked from here through Android's own classes, and what
+//! it calls is answered here (`crates/base`, java). Of our own there are four small classes without a word of what to
+//! do (android/java): the activity, what the keyboard on the screen writes into, the buttons of headphones, and a door
+//! for everything else.
 use std::{
     ffi::c_void,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex, OnceLock, PoisonError,
     },
 };
 use veylo_base::error::{Context, Result};
-use veylo_base::java::{self, Java, Object, Value};
+use veylo_base::java::{self, on_main, sdk, Java, Object, Value};
 use veylo_window::android as window;
+
+pub mod account;
+pub mod codecs;
+pub mod files;
+pub mod film;
+pub mod screen;
+pub mod surface;
+pub mod update;
+
 static FILES: OnceLock<PathBuf> = OnceLock::new();
-/// Bumped whenever immersive mode changes, or the window says that what the system draws over it
-/// did (the keyboard, the bars, the camera's side): cached window insets are asked again.
+/// Bumped whenever the system's bars are hidden or shown, or the window says that what the system draws over it
+/// changed (the keyboard, the bars, the camera's side): cached window insets are asked again.
 static INSETS_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Where Android begins (the manifest's `android.app.func_name`).
 ///
@@ -23,9 +33,38 @@ static INSETS_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Called by `NativeActivity` alone, on its main thread, with its own pointers.
 #[no_mangle]
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn Veylo_onCreate(activity: *mut c_void, _saved: *mut c_void, _size: usize) {
+pub unsafe extern "C" fn Veylo_onCreate(activity: *mut c_void, saved: *mut c_void, _size: usize) {
+    let hears = window::Hears {
+        seen: |is| {
+            if is {
+                film::back();
+            } else {
+                film::left();
+            }
+            update::seen(is);
+        },
+        intent: keep_link,
+        result: files::came,
+        covered: || {
+            covered();
+            wake();
+        },
+        // Memory that is free but kept goes back to the system. (The main thread does not wait for it.)
+        trim: || {
+            let thread = std::thread::Builder::new().name("veylo-trim".into());
+            let _ = thread.spawn(veylo_player::pool::trim_process_memory);
+        },
+        // The progress and the settings that still wait. (Downloads under way go on at the next start, and an update
+        // that was handed on does not need Veylo any more.)
+        ends: || crate::backend::save_before_the_end(std::time::Duration::from_secs(2)),
+    };
+    // Before anything else can fail: whatever is said reaches logcat.
+    route_stdio_to_logcat();
     // SAFETY: what the caller says.
-    unsafe { window::begin(activity, main) };
+    unsafe { window::begin(activity, saved, main, hears) };
+    if let Err(why) = java::with(film::register) {
+        eprintln!("The buttons of headphones reach nobody: {why:#}");
+    }
 }
 /// Whether the frame that begins is the last one before Veylo leaves a television's screen: the
 /// pictures of its pages, up to 40 MB of a set that has little for anybody, go with it.
@@ -35,8 +74,6 @@ pub fn leaves() -> bool {
 
 /// On a thread of its own.
 fn main() {
-    // Before anything else can fail: stdout/stderr (every `eprintln!`) and panics reach logcat.
-    route_stdio_to_logcat();
     let Some(dir) = window::files() else {
         log("Veylo can't start: Android gave it no private storage");
         return;
@@ -163,18 +200,10 @@ pub fn is_tv() -> bool {
     let characteristics = property(c"ro.build.characteristics")
         .is_some_and(|v| v.split(',').any(|c| c.trim() == "tv"));
     let asked = java::with(|java| {
-        // Configuration.UI_MODE_TYPE_TELEVISION
-        let mode = java.call(java.service("uimode")?, c"getCurrentModeType", c"()I", &[])?;
-        let kinds = c"()Landroid/content/pm/PackageManager;";
-        let has = java.call(java.activity()?, c"getPackageManager", kinds, &[])?;
-        let leanback = java.text("android.software.leanback")?;
-        let has = java.call(
-            has.object().context("no packages")?,
-            c"hasSystemFeature",
-            c"(Ljava/lang/String;)Z",
-            &[leanback.into()],
-        )?;
-        Ok(mode.int() == 4 || has.truth())
+        // `Configuration.UI_MODE_TYPE_TELEVISION`
+        let mode = "android/app/UiModeManager.getCurrentModeType()I";
+        let mode = java.call(java.service("uimode")?, mode, &[])?;
+        Ok(mode.int() == 4 || has(java, "android.software.leanback")?)
     });
     match asked {
         Ok(tv) => *TV.get_or_init(|| tv || characteristics),
@@ -182,79 +211,87 @@ pub fn is_tv() -> bool {
     }
 }
 
-/// Hand a downloaded, verified update APK to Android's installer (VeyloUpdate.java). Returns
-/// "installing" (Android's "Update this app?" screen follows), or "permission" when the viewer
-/// must first allow Veylo to install apps (that Settings page is opened; press Update again after).
-/// Copies the APK into an installer session: call it off the UI thread (`spawn_blocking`).
-/// A failure after the hand-off arrives later through [`update_error`].
-pub fn install_update(apk: &Path) -> Result<String> {
-    java::with(|java| {
-        let class = java.own_class(UPDATE)?;
-        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)Ljava/lang/String;";
-        let with = [
-            java.activity()?.into(),
-            java.text(&apk.to_string_lossy())?.into(),
-        ];
-        let status = java.call_static(class, c"install", kinds, &with)?;
-        java.read_value(status)
-            .context("no status of the installer")
-    })
-    .map_err(|_| veylo_base::error!(tr!("Couldn't start Android's installer")))
+// ---------------------------------------------------------------------------------------------------------------------
+// What several of these ask for
+
+fn has(java: Java<'_>, feature: &str) -> Result<bool> {
+    let has = "android/content/pm/PackageManager.hasSystemFeature(Ljava/lang/String;)Z";
+    Ok(java
+        .call(packages(java)?, has, &[java.text(feature)?.into()])?
+        .truth())
+}
+fn packages(java: Java<'_>) -> Result<Object<'_>> {
+    let all = "android/content/Context.getPackageManager()Landroid/content/pm/PackageManager;";
+    let all = java.call(java.activity()?, all, &[])?;
+    all.object().context("no packages")
+}
+/// What Android calls Veylo.
+fn package(java: Java<'_>) -> Result<String> {
+    let name = "android/content/Context.getPackageName()Ljava/lang/String;";
+    let name = java.call(java.activity()?, name, &[])?;
+    java.read_value(name).context("no name")
+}
+/// What is there for as long as the process, whatever becomes of the activity.
+fn whole_app(java: Java<'_>) -> Result<Object<'_>> {
+    let app = "android/content/Context.getApplicationContext()Landroid/content/Context;";
+    let app = java.call(java.activity()?, app, &[])?;
+    app.object().context("no app")
+}
+fn window_of(java: Java<'_>) -> Result<Object<'_>> {
+    let window = "android/app/Activity.getWindow()Landroid/view/Window;";
+    let window = java.call(java.activity()?, window, &[])?;
+    window.object().context("no window")
+}
+/// `Uri`
+fn address<'a>(java: Java<'a>, address: &str) -> Result<Object<'a>> {
+    let parse = "android/net/Uri.parse(Ljava/lang/String;)Landroid/net/Uri;";
+    let address = java.call_static(parse, &[java.text(address)?.into()])?;
+    address.object().context("no address")
+}
+fn open(java: Java<'_>, context: Object<'_>, intent: Object<'_>) -> Result<()> {
+    let start = "android/content/Context.startActivity(Landroid/content/Intent;)V";
+    java.call(context, start, &[intent.into()]).map(|_| ())
 }
 
-/// Whether Android puts an update in without asking anybody.
-pub fn updates_quietly() -> bool {
-    let kinds = c"(Landroid/app/Activity;)Z";
-    ask_class(UPDATE, c"canBeQuiet", kinds, &[], |said| said.truth()).unwrap_or(false)
-}
-/// Has the APK ready, so that it only takes a word once Veylo is left. (Slow, as [`install_update`].)
-pub fn prepare_update(apk: &Path) -> Result<()> {
-    java::with(|java| {
-        let class = java.own_class(UPDATE)?;
-        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)V";
-        let with = [
-            java.activity()?.into(),
-            java.text(&apk.to_string_lossy())?.into(),
-        ];
-        java.call_static(class, c"prepare", kinds, &with)?;
-        Ok(())
-    })
-    .map_err(|_| veylo_base::error!(tr!("Couldn't start Android's installer")))
-}
-/// A film was opened or closed.
-pub fn update_minds_film(is: bool) {
-    let _ = java::with(|java| {
-        let class = java.own_class(UPDATE)?;
-        java.call_static(class, c"hasFilm", c"(Z)V", &[is.into()])?;
-        Ok(())
-    });
-}
-const UPDATE: &str = "dev.veylo.nativeapp.VeyloUpdate";
+// ---------------------------------------------------------------------------------------------------------------------
+// Links, and what else wakes the interface
 
-/// How the last update ended after it was handed to Android, once; None while nothing went wrong.
-/// The viewer said no (`Some(None)`), or the installer refused it, or its question could not be
-/// shown: why, in plain words, never a path or URL. Poll it while an update is in progress.
-pub fn update_error() -> Option<Option<String>> {
-    let said = take_static_string(UPDATE, c"takeError")?;
-    if said.is_empty() {
-        return Some(None);
+/// The latest link that opened Veylo or reached it, until somebody asks for it.
+static LINK: Mutex<Option<String>> = Mutex::new(None);
+/// Longer ones are no add-on links.
+const LONGEST: usize = 8192;
+/// The address in an intent.
+const DATA: &str = "android/content/Intent.getData()Landroid/net/Uri;";
+
+/// Keeps the link an intent brings. (It is never logged: an add-on's address can have a key in it.)
+fn keep_link(java: Java<'_>, intent: Object<'_>) -> Result<()> {
+    /// Opened anew from the list of apps: it was taken when it came.
+    const FROM_HISTORY: i32 = 0x0010_0000;
+    let action = "android/content/Intent.getAction()Ljava/lang/String;";
+    let action = java.read_value(java.call(intent, action, &[])?);
+    let flags = java.call(intent, "android/content/Intent.getFlags()I", &[])?;
+    if action.as_deref() != Some("android.intent.action.VIEW") || flags.int() & FROM_HISTORY != 0 {
+        return Ok(());
     }
-    // The Java side speaks English; the installer's own words after it are in the system's.
-    Some(Some(
-        match said.strip_prefix("The update wasn't installed: ") {
-            Some(why) => tr!("The update wasn't installed: {why}"),
-            None => crate::lang::say(&said).to_owned(),
-        },
-    ))
+    let link = "android/content/Intent.getDataString()Ljava/lang/String;";
+    let link = java.read_value(java.call(intent, link, &[])?);
+    let ours = |link: &String| {
+        let scheme = link.split_once(':').map(|(scheme, _)| scheme);
+        link.len() <= LONGEST
+            && scheme.is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case("stremio") || scheme.eq_ignore_ascii_case("veylo")
+            })
+    };
+    if let Some(link) = link.filter(ours) {
+        *LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some(link);
+        arrived();
+    }
+    Ok(())
 }
-
-/// The `stremio:` or `veylo:` link that opened the app or reached it while it runs, once
-/// (VeyloActivity keeps the latest). None when there is none. Never log it: an add-on link can
-/// carry a key. Cheap enough to poll a few times a second, e.g. on every resume.
+/// The `stremio:` or `veylo:` link that opened the app or reached it while it runs, once. Never log it. Cheap enough
+/// to ask a few times a second.
 pub fn launch_link() -> Option<String> {
-    let link = take_static_string("dev.veylo.nativeapp.VeyloActivity", c"takeLink")?;
-    let (scheme, _) = link.split_once(':')?;
-    (scheme.eq_ignore_ascii_case("stremio") || scheme.eq_ignore_ascii_case("veylo")).then_some(link)
+    LINK.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// The UI that a link reaching the running app wakes (see `wake_on_links`).
@@ -267,87 +304,23 @@ static LINK_ARRIVED: AtomicBool = AtomicBool::new(false);
 pub fn link_arrived() -> bool {
     LINK_ARRIVED.swap(false, Ordering::AcqRel)
 }
-
+/// Has the interface look at what waits for it here: a link, a picked file.
+fn arrived() {
+    LINK_ARRIVED.store(true, Ordering::Release);
+    wake();
+}
+fn wake() {
+    if let Some(ctx) = LINK_WAKE.get() {
+        ctx.request_repaint();
+    }
+}
 /// Lets a link that reaches the running app wake the UI. An idle app draws no frames, and the
 /// link is only taken on a frame (app.rs `poll_android`), so until something else moved it sat
-/// unread. VeyloActivity calls its `linkArrived` once it keeps a link (or a picked file); this
-/// registers it, and `saveNow` (see `save_now`), `insetsChanged` and `giveBack` with it.
+/// unread.
 pub fn wake_on_links(ctx: &egui::Context) {
-    extern "system" fn wake(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
-        LINK_ARRIVED.store(true, Ordering::Release);
-        if let Some(ctx) = LINK_WAKE.get() {
-            ctx.request_repaint();
-        }
-    }
-    extern "system" fn insets_changed(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
-        INSETS_EPOCH.fetch_add(1, Ordering::Relaxed);
-        if let Some(ctx) = LINK_WAKE.get() {
-            ctx.request_repaint();
-        }
-    }
-    /// Memory that is free but kept goes back to the system. On Java's main thread, which does not
-    /// wait for it.
-    extern "system" fn give_back(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
-        let _ = std::thread::Builder::new()
-            .name("veylo-trim".into())
-            .spawn(veylo_player::pool::trim_process_memory);
-    }
-    if LINK_WAKE.set(ctx.clone()).is_err() {
-        return;
-    }
-    let registered = java::with(|java| {
-        let class = java.own_class("dev.veylo.nativeapp.VeyloActivity")?;
-        // SAFETY: each is a static native method's function, `()V`: they take Java's table and
-        // the class and return nothing.
-        unsafe {
-            java.register(
-                class,
-                &[
-                    (c"linkArrived", c"()V", wake as *const c_void),
-                    (c"saveNow", c"()V", save_now as *const c_void),
-                    (c"insetsChanged", c"()V", insets_changed as *const c_void),
-                    (c"giveBack", c"()V", give_back as *const c_void),
-                ],
-            )
-        }
-    });
-    if let Err(e) = registered {
-        eprintln!("Links reaching the running app wait for the next frame: {e:#}");
-    }
+    let _ = LINK_WAKE.set(ctx.clone());
 }
 
-/// VeyloActivity is being destroyed and ends the process next: write the progress and the settings
-/// that still wait. On Java's main thread, so never for longer than two seconds.
-extern "system" fn save_now(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void) {
-    crate::backend::save_before_the_end(std::time::Duration::from_secs(2));
-}
-
-/// Call `static String name()` on one of the app's classes, None when it returns null or fails.
-pub(crate) fn take_static_string(class: &str, name: &std::ffi::CStr) -> Option<String> {
-    java::with(|java| {
-        let class = java.own_class(class)?;
-        let said = java.call_static(class, name, c"()Ljava/lang/String;", &[])?;
-        Ok(java.read_value(said))
-    })
-    .ok()
-    .flatten()
-}
-/// Calls a static method of one of the app's classes that takes the activity first, and `with` after it.
-fn ask_class<T>(
-    class: &str,
-    name: &std::ffi::CStr,
-    kinds: &std::ffi::CStr,
-    with: &[Value<'_>],
-    what: impl FnOnce(Value<'_>) -> T,
-) -> Result<T> {
-    java::with(|java| {
-        let class = java.own_class(class)?;
-        let mut all = vec![java.activity()?.into()];
-        all.extend_from_slice(with);
-        Ok(what(java.call_static(class, name, kinds, &all)?))
-    })
-}
-const ACCOUNT: &str = "dev.veylo.nativeapp.VeyloAccount";
 /// NativeActivity's content rect (left, top, right, bottom in pixels; zero until known).
 pub fn content_rect() -> (i32, i32, i32, i32) {
     window::content_rect().into()
@@ -360,12 +333,10 @@ pub fn probe(window: (i32, i32), content: (i32, i32, i32, i32)) -> crate::insets
         content,
         ..Default::default()
     };
+    probe.sdk = sdk();
     let _ = java::with(|java| {
-        let version = java.class(c"android/os/Build$VERSION")?;
-        probe.sdk = java.static_number(version, c"SDK_INT")?;
-        let activity = java.activity()?;
-        probe.bars = bar_dimensions(java, activity);
-        let told = window_insets(java, activity, probe.sdk).ok().flatten();
+        probe.bars = bar_dimensions(java);
+        let told = window_insets(java, probe.sdk).ok().flatten();
         (probe.reported, probe.keyboard) =
             told.map_or((None, None), |(bars, keys)| (Some(bars), keys));
         Ok(())
@@ -373,22 +344,20 @@ pub fn probe(window: (i32, i32), content: (i32, i32, i32, i32)) -> crate::insets
     probe
 }
 /// The framework's own status and navigation bar heights, (0, 0) where unknown.
-fn bar_dimensions(java: Java<'_>, activity: Object<'_>) -> (i32, i32) {
+fn bar_dimensions(java: Java<'_>) -> (i32, i32) {
     let size = |name: &str| -> Result<i32> {
-        let kinds = c"()Landroid/content/res/Resources;";
-        let all = java.call(activity, c"getResources", kinds, &[])?.object();
+        let all = "android/content/Context.getResources()Landroid/content/res/Resources;";
+        let all = java.call(java.activity()?, all, &[])?.object();
         let all = all.context("no resources")?;
         let words = [java.text(name)?, java.text("dimen")?, java.text("android")?];
-        let kinds = c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I";
-        let id = java
-            .call(all, c"getIdentifier", kinds, &words.map(Value::from))?
-            .int();
+        let id = "android/content/res/Resources.getIdentifier(Ljava/lang/String;\
+                  Ljava/lang/String;Ljava/lang/String;)I";
+        let id = java.call(all, id, &words.map(Value::from))?.int();
         if id == 0 {
             return Ok(0);
         }
-        Ok(java
-            .call(all, c"getDimensionPixelSize", c"(I)I", &[id.into()])?
-            .int())
+        let size = "android/content/res/Resources.getDimensionPixelSize(I)I";
+        Ok(java.call(all, size, &[id.into()])?.int())
     };
     let status = size("status_bar_height").unwrap_or(0);
     let nav = size("navigation_bar_height").unwrap_or(0);
@@ -400,59 +369,45 @@ fn bar_dimensions(java: Java<'_>, activity: Object<'_>) -> (i32, i32) {
 /// not attached.
 fn window_insets(
     java: Java<'_>,
-    activity: Object<'_>,
     sdk: i32,
 ) -> Result<Option<(crate::insets::PxInsets, Option<i32>)>> {
-    let kinds = c"()Landroid/view/Window;";
-    let Some(window) = java.call(activity, c"getWindow", kinds, &[])?.object() else {
-        return Ok(None);
-    };
     // `peekDecorView` never builds the view hierarchy (this is not the UI thread).
-    let kinds = c"()Landroid/view/View;";
-    let Some(decor) = java.call(window, c"peekDecorView", kinds, &[])?.object() else {
+    let view = "android/view/Window.peekDecorView()Landroid/view/View;";
+    let Some(view) = java.call(window_of(java)?, view, &[])?.object() else {
         return Ok(None);
     };
-    let kinds = c"()Landroid/view/WindowInsets;";
-    let Some(insets) = java
-        .call(decor, c"getRootWindowInsets", kinds, &[])?
-        .object()
-    else {
+    let insets = "android/view/View.getRootWindowInsets()Landroid/view/WindowInsets;";
+    let Some(insets) = java.call(view, insets, &[])?.object() else {
         return Ok(None);
     };
     if sdk >= 30 {
-        let all = java.class(c"android/view/WindowInsets$Type")?;
-        let ty = |name| {
-            Ok::<i32, veylo_base::error::Error>(java.call_static(all, name, c"()I", &[])?.int())
-        };
-        let bars = ty(c"systemBars")? | ty(c"displayCutout")?;
-        let keyboard = ty(c"ime")?;
-        let of = |types: i32| -> Result<Option<crate::insets::PxInsets>> {
-            let kinds = c"(I)Landroid/graphics/Insets;";
-            let Some(sides) = java
-                .call(insets, c"getInsets", kinds, &[types.into()])?
-                .object()
-            else {
+        let kind = |line| Ok::<_, veylo_base::error::Error>(java.call_static(line, &[])?.int());
+        let bars = kind("30 android/view/WindowInsets$Type.systemBars()I")?
+            | kind("30 android/view/WindowInsets$Type.displayCutout()I")?;
+        let keyboard = kind("30 android/view/WindowInsets$Type.ime()I")?;
+        let of = |kinds: i32| -> Result<Option<crate::insets::PxInsets>> {
+            let of = "30 android/view/WindowInsets.getInsets(I)Landroid/graphics/Insets;";
+            let Some(sides) = java.call(insets, of, &[kinds.into()])?.object() else {
                 return Ok(None);
             };
             Ok(Some(crate::insets::PxInsets {
-                top: java.number(sides, c"top")?,
-                bottom: java.number(sides, c"bottom")?,
-                left: java.number(sides, c"left")?,
-                right: java.number(sides, c"right")?,
+                top: java.number(sides, "29 android/graphics/Insets.top:I")?,
+                bottom: java.number(sides, "29 android/graphics/Insets.bottom:I")?,
+                left: java.number(sides, "29 android/graphics/Insets.left:I")?,
+                right: java.number(sides, "29 android/graphics/Insets.right:I")?,
             }))
         };
         // (Nothing of a keyboard that is away.)
         let (bars, keyboard) = (of(bars)?, of(keyboard)?.map(|k| k.bottom));
         Ok(bars.map(|bars| (bars, keyboard)))
     } else {
-        let edge =
-            |name| Ok::<i32, veylo_base::error::Error>(java.call(insets, name, c"()I", &[])?.int());
+        let edge = |line| Ok::<_, veylo_base::error::Error>(java.call(insets, line, &[])?.int());
         let bars = crate::insets::PxInsets {
-            top: edge(c"getSystemWindowInsetTop")?,
+            top: edge("android/view/WindowInsets.getSystemWindowInsetTop()I")?,
             // (The keyboard is in the other one while it is up.)
-            bottom: edge(c"getStableInsetBottom")?,
-            left: edge(c"getSystemWindowInsetLeft")?,
-            right: edge(c"getSystemWindowInsetRight")?,
+            bottom: edge("android/view/WindowInsets.getStableInsetBottom()I")?,
+            left: edge("android/view/WindowInsets.getSystemWindowInsetLeft()I")?,
+            right: edge("android/view/WindowInsets.getSystemWindowInsetRight()I")?,
         };
         Ok(Some((bars, None)))
     }
@@ -466,55 +421,15 @@ pub fn open_url(url: &str) -> Result<()> {
         tr!("Not a web address")
     );
     java::with(|java| {
-        let kinds = c"(Ljava/lang/String;)Landroid/net/Uri;";
-        let with = [java.text(url)?.into()];
-        let uri = java.call_static(java.class(c"android/net/Uri")?, c"parse", kinds, &with)?;
+        let intent = "android/content/Intent.<init>(Ljava/lang/String;Landroid/net/Uri;)V";
         let view = java.text("android.intent.action.VIEW")?;
-        let intent = java.make(
-            java.class(c"android/content/Intent")?,
-            c"(Ljava/lang/String;Landroid/net/Uri;)V",
-            &[view.into(), uri],
-        )?;
+        let intent = java.make(intent, &[view.into(), address(java, url)?.into()])?;
         // `Intent.FLAG_ACTIVITY_NEW_TASK`
-        let kinds = c"(I)Landroid/content/Intent;";
-        java.call(intent, c"addFlags", kinds, &[0x1000_0000.into()])?;
-        let kinds = c"(Landroid/content/Intent;)V";
-        java.call(java.activity()?, c"startActivity", kinds, &[intent.into()])?;
-        Ok(())
+        let add = "android/content/Intent.addFlags(I)Landroid/content/Intent;";
+        java.call(intent, add, &[0x1000_0000.into()])?;
+        open(java, java.activity()?, intent)
     })
     .map_err(|_| veylo_base::error!(tr!("No browser could open the page")))
-}
-
-/// Writes a file into Downloads, where the viewer finds it. Where it is there.
-pub fn save_to_downloads(name: &str, kind: &str, data: &[u8]) -> Result<String> {
-    let place = java::with(|java| {
-        let class = java.own_class("dev.veylo.nativeapp.VeyloFiles")?;
-        let kinds =
-            c"(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;";
-        let with = [
-            java.activity()?,
-            java.text(name)?,
-            java.text(kind)?,
-            java.bytes(data)?,
-        ];
-        let with = with.map(Value::from);
-        let place = java.call_static(class, c"saveToDownloads", kinds, &with)?;
-        Ok(java.read_value(place))
-    })?;
-    place.context(tr!("Couldn't write the file"))
-}
-/// Opens Android's file picker; false where there is none. What was picked comes as
-/// [`picked_file`].
-pub fn pick_file() -> bool {
-    let files = "dev.veylo.nativeapp.VeyloFiles";
-    ask_class(files, c"pick", c"(Landroid/app/Activity;)Z", &[], |said| {
-        said.truth()
-    })
-    .unwrap_or(false)
-}
-/// Veylo's copy of the file picked last, once.
-pub fn picked_file() -> Option<PathBuf> {
-    take_static_string("dev.veylo.nativeapp.VeyloFiles", c"takePicked").map(Into::into)
 }
 
 pub use window::{copy as copy_text, paste as paste_text};
@@ -523,305 +438,40 @@ pub fn insets_epoch() -> u64 {
     INSETS_EPOCH.load(Ordering::Relaxed)
 }
 
-/// What a film asks of Android and Android of the film (VeyloPlayback.java): the screen stays on
-/// and other sound stops while it plays; it pauses when the headphones go, a call comes or the
-/// app is left; and the headphones' button, the small window's and a watch's reach it.
-pub mod film {
-    use super::*;
-    use std::sync::Mutex;
-    use std::time::Instant;
-    use veylo_player::engine::EngineState;
-
-    const PLAYBACK: &str = "dev.veylo.nativeapp.VeyloPlayback";
-
-    /// The films in a player, and those of them that play: of two sessions the older one ends
-    /// after the newer has begun.
-    static FILMS: Mutex<(u32, u32)> = Mutex::new((0, 0));
-    /// What was told last (VeyloPlayback's own numbers).
-    static TOLD: AtomicU32 = AtomicU32::new(0);
-    /// 0: nothing; 1: pause; 2: go on.
-    static WISH: AtomicU32 = AtomicU32::new(0);
-    /// Veylo is behind another app.
-    static AWAY: AtomicBool = AtomicBool::new(false);
-    /// What else is asked for, which the player's screen does as if a key had been pressed.
-    static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
-    /// Which episode it is, and whether there is one to go on to: the player's screen knows.
-    static BESIDE: Mutex<(String, bool)> = Mutex::new((String::new(), false));
-    /// Counts what changes there.
-    static BESIDES: AtomicU32 = AtomicU32::new(0);
-
-    /// VeyloPlayback's own numbers, from 3 on.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub enum Asked {
-        Stop,
-        Next,
-        Previous,
-        Forward,
-        Back,
-        /// To this second.
-        Seek(f64),
-    }
-
-    /// A film in a player.
-    pub struct Open {
-        /// What Android was told of it last, and when.
-        told: Option<(About, Instant)>,
-    }
-
-    /// What Android shows of a film.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct About {
-        at: f64,
-        length: f64,
-        plays: bool,
-        /// How fast its time runs now.
-        speed: f64,
-        beside: u32,
-    }
-
-    impl About {
-        /// Whether `now`, `secs` later, is what follows from it by itself.
-        fn leads_to(&self, now: &About, secs: f64) -> bool {
-            const NEAR: f64 = 1.5;
-            let from = About {
-                at: now.at,
-                ..*self
-            };
-            from == *now && (self.at + self.speed * secs - now.at).abs() < NEAR
-        }
-    }
-
-    impl Default for Open {
-        fn default() -> Self {
-            // (What was wished of the one before is not for this one.)
-            WISH.store(0, Ordering::Release);
-            ASKED.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            beside("", false);
-            count(|f| f.0 += 1);
-            Self { told: None }
-        }
-    }
-
-    impl Open {
-        /// Asked with every picture; says something only where Android would be wrong by now.
-        pub fn is_at(&mut self, title: &str, s: &EngineState) {
-            if !s.loaded {
-                return;
-            }
-            let plays = !s.paused && !s.ended;
-            let now = About {
-                at: s.position_secs.max(0.),
-                length: s.duration_secs.max(0.),
-                plays,
-                speed: if plays && !s.buffering { s.speed } else { 0. },
-                beside: BESIDES.load(Ordering::Relaxed),
-            };
-            let right = (self.told.as_ref())
-                .is_some_and(|(was, when)| was.leads_to(&now, when.elapsed().as_secs_f64()));
-            if !right {
-                self.told = Some((now, Instant::now()));
-                about(title, now);
-            }
-        }
-    }
-
-    impl Drop for Open {
-        fn drop(&mut self) {
-            count(|f| f.0 = f.0.saturating_sub(1));
-        }
-    }
-
-    /// Which episode it is ("" for a film), and whether there is one, or a clip, to go on to.
-    pub fn beside(line: &str, next: bool) {
-        let mut known = BESIDE.lock().unwrap_or_else(|p| p.into_inner());
-        if known.0 != line || known.1 != next {
-            *known = (line.to_owned(), next);
-            BESIDES.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// One that plays.
-    pub struct Hold(());
-
-    impl Hold {
-        pub fn new() -> Self {
-            count(|f| f.1 += 1);
-            Self(())
-        }
-    }
-
-    impl Drop for Hold {
-        fn drop(&mut self) {
-            count(|f| f.1 = f.1.saturating_sub(1));
-        }
-    }
-
-    /// Whether Android wants the film to go on (after a call) or to pause, once.
-    pub fn wish() -> Option<bool> {
-        match WISH.swap(0, Ordering::AcqRel) {
-            1 => Some(false),
-            2 => Some(true),
-            _ => None,
-        }
-    }
-
-    /// Whether nobody sees the film: Veylo is not on the screen, not even as a small window.
-    pub fn away() -> bool {
-        AWAY.load(Ordering::Acquire)
-    }
-
-    /// What else was asked of the film since the last call.
-    pub fn asked() -> Vec<Asked> {
-        std::mem::take(&mut *ASKED.lock().unwrap_or_else(|p| p.into_inner()))
-    }
-
-    fn count(change: impl FnOnce(&mut (u32, u32))) {
-        // Held while Java is told, so that the last word is the right one.
-        let mut films = FILMS.lock().unwrap_or_else(|p| p.into_inner());
-        change(&mut films);
-        let state = match *films {
-            (_, 1..) => 2,
-            (1.., 0) => 1,
-            (0, 0) => 0,
-        };
-        if TOLD.swap(state, Ordering::AcqRel) != state {
-            tell(state);
-        }
-    }
-
-    extern "system" fn wished(_table: *mut c_void, _class: *mut c_void, what: i32, at: i64) {
-        let asked = match what {
-            1 | 2 => {
-                println!(
-                    "Android wants the film to {}",
-                    if what == 2 { "go on" } else { "pause" }
-                );
-                WISH.store(what as u32, Ordering::Release);
-                return;
-            }
-            3 => Asked::Stop,
-            4 => Asked::Next,
-            5 => Asked::Previous,
-            6 => Asked::Forward,
-            7 => Asked::Back,
-            8 => Asked::Seek(at as f64 / 1000.),
-            9 => return AWAY.store(true, Ordering::Release),
-            10 => {
-                // (Before the film asks for it.)
-                crate::video_layer_android::expect_surface();
-                return AWAY.store(false, Ordering::Release);
-            }
-            _ => return,
-        };
-        ASKED.lock().unwrap_or_else(|p| p.into_inner()).push(asked);
-        if let Some(ctx) = LINK_WAKE.get() {
-            ctx.request_repaint();
-        }
-    }
-
-    fn tell(state: u32) {
-        static LINKED: AtomicBool = AtomicBool::new(false);
-        let told = java::with(|java| {
-            let class = java.own_class(PLAYBACK)?;
-            if !LINKED.swap(true, Ordering::AcqRel) {
-                // SAFETY: a static native method's function, `(IJ)V`: Java's table, the class, an int
-                // and a long, and nothing back; it lives as long as the library.
-                unsafe { java.register(class, &[(c"wish", c"(IJ)V", wished as *const c_void)])? };
-            }
-            let with = [java.activity()?.into(), (state as i32).into()];
-            java.call_static(class, c"film", c"(Landroid/app/Activity;I)V", &with)?;
-            Ok(())
-        });
-        if let Err(e) = told {
-            eprintln!("Android was not told of the film: {e:#}");
-        }
-    }
-
-    fn about(title: &str, now: About) {
-        let (line, next) = BESIDE.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let told = java::with(|java| {
-            let class = java.own_class(PLAYBACK)?;
-            let with = [
-                java.activity()?.into(),
-                java.text(title)?.into(),
-                java.text(&line)?.into(),
-                ((now.at * 1000.) as i64).into(),
-                ((now.length * 1000.) as i64).into(),
-                now.plays.into(),
-                (now.speed as f32).into(),
-                next.into(),
-            ];
-            let kinds = c"(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;JJZFZ)V";
-            java.call_static(class, c"about", kinds, &with)?;
-            Ok(())
-        });
-        if let Err(e) = told {
-            eprintln!("Android was not told where the film is: {e:#}");
-        }
-    }
-}
-
-/// Toggle Android sticky immersive fullscreen (hides status/navigation bars; restores normal
-/// edge-to-edge system bars on exit).
-pub fn set_immersive(on: bool) {
+fn covered() {
     INSETS_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let kinds = c"(Landroid/app/Activity;Z)V";
-    let _ = ask_class(ACCOUNT, c"setImmersive", kinds, &[on.into()], |_| ());
-}
-
-/// Whether this Android device supports Picture-in-Picture (cached once per process).
-pub fn pip_supported() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        let kinds = c"(Landroid/app/Activity;)Z";
-        ask_class(ACCOUNT, c"isPipSupported", kinds, &[], |said| said.truth()).unwrap_or(false)
-    })
 }
 
 /// Says something in a line of the system's own, and waits until it was there to be read: Veylo is
 /// about to end, and before Android 11 the line would go with it.
 pub fn toast(text: &str) {
-    let said = java::with(|java| {
-        let class = java.own_class("dev.veylo.nativeapp.VeyloActivity")?;
-        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)V";
-        let with = [java.activity()?.into(), java.text(text)?.into()];
-        java.call_static(class, c"toast", kinds, &with).map(|_| ())
+    let text = text.to_owned();
+    on_main(move || {
+        let said = java::with(|java| {
+            let line = "android/widget/Toast.makeText(Landroid/content/Context;\
+                        Ljava/lang/CharSequence;I)Landroid/widget/Toast;";
+            // `Toast.LENGTH_LONG`
+            let with = [java.activity()?.into(), java.text(&text)?.into(), 1.into()];
+            let line = java.call_static(line, &with)?.object();
+            java.call(
+                line.context("no line")?,
+                "android/widget/Toast.show()V",
+                &[],
+            )
+            .map(|_| ())
+        });
+        if let Err(why) = said {
+            eprintln!("Nothing was said: {why:#}");
+        }
     });
-    if said.is_ok() {
-        std::thread::sleep(std::time::Duration::from_millis(3500));
-    }
-}
-
-/// Request Picture-in-Picture mode for the activity with the video's aspect ratio `num:den`.
-pub fn enter_pip(num: i32, den: i32) -> bool {
-    let kinds = c"(Landroid/app/Activity;II)Z";
-    let shape = [num.into(), den.into()];
-    ask_class(ACCOUNT, c"enterPip", kinds, &shape, |said| said.truth()).unwrap_or(false)
-}
-
-/// Keep Android 12+ auto-enter PiP parameters synced with playback state.
-pub fn update_pip(playing: bool, num: i32, den: i32) {
-    let kinds = c"(Landroid/app/Activity;ZII)V";
-    let now = [playing.into(), num.into(), den.into()];
-    let _ = ask_class(ACCOUNT, c"updatePip", kinds, &now, |_| ());
-}
-
-/// Whether the activity is currently displayed inside a Picture-in-Picture window.
-pub fn is_in_pip() -> bool {
-    java::with(|java| {
-        let is_small = java.call(java.activity()?, c"isInPictureInPictureMode", c"()Z", &[])?;
-        Ok(is_small.truth())
-    })
-    .unwrap_or(false)
+    std::thread::sleep(std::time::Duration::from_millis(3500));
 }
 
 /// The network in use is paid by what comes over it: mobile data, or a Wi-Fi said to be so.
 pub fn is_metered() -> bool {
     java::with(|java| {
-        let network = java.service("connectivity")?;
-        Ok(java
-            .call(network, c"isActiveNetworkMetered", c"()Z", &[])?
-            .truth())
+        let is = "android/net/ConnectivityManager.isActiveNetworkMetered()Z";
+        Ok(java.call(java.service("connectivity")?, is, &[])?.truth())
     })
     .unwrap_or(false)
 }
@@ -829,25 +479,25 @@ pub fn is_metered() -> bool {
 /// history (the remote's Back on the television's Home).
 pub fn move_to_back() {
     let _ = java::with(|java| {
-        java.call(java.activity()?, c"moveTaskToBack", c"(Z)Z", &[true.into()])
+        let back = "android/app/Activity.moveTaskToBack(Z)Z";
+        java.call(java.activity()?, back, &[true.into()])
             .map(|_| ())
     });
 }
-
-/// Start Android's native Google account sheet (`dev.veylo.nativeapp.VeyloAccount`, backed by
-/// platform CredentialManager on Android 14+). The answer is polled via `account_result()`.
-pub fn google_id_token(web_client: &str) -> Result<()> {
-    java::with(|java| {
-        let class = java.own_class(ACCOUNT)?;
-        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)V";
-        let with = [java.activity()?.into(), java.text(web_client)?.into()];
-        java.call_static(class, c"signInWithGoogle", kinds, &with)
-            .map(|_| ())
+/// Whether somebody may look into this build: CI's test APK.
+pub fn is_debuggable() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| {
+        java::with(|java| {
+            let about = "android/content/Context.getApplicationInfo()\
+                         Landroid/content/pm/ApplicationInfo;";
+            let about = java.call(java.activity()?, about, &[])?.object();
+            // `FLAG_DEBUGGABLE`
+            let flags = "android/content/pm/ApplicationInfo.flags:I";
+            Ok(java.number(about.context("nothing about the app")?, flags)? & 2 != 0)
+        })
+        .unwrap_or(false)
     })
-}
-/// Take the pending result from `VeyloAccount` (`token:...`, `cancel:`, `fallback:...`, `error:...`).
-pub fn account_result() -> Option<String> {
-    take_static_string(ACCOUNT, c"take")
 }
 /// The model that versions until 0.26 unpacked here, 60 to 70 MB: nothing reads it any more, and a
 /// set that is full cannot take an update.

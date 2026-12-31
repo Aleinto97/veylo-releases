@@ -11,6 +11,7 @@ members = [
     "crates/lang",
     "crates/media-proxy",
     "crates/picture-check",
+    "crates/tools",
     "crates/type",
     "crates/ui",
     "crates/veylo-player",

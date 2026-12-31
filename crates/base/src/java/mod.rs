@@ -1,11 +1,23 @@
 //! Java, as Android has it: what a program without any of its own asks of the system by it (`<jni.h>`).
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+mod door;
+#[cfg(target_os = "android")]
+mod main_thread;
+mod names;
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::marker::PhantomData;
 use std::ptr::{null, null_mut, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::error::{Context, Result};
+
+pub use self::door::Door;
+#[cfg(target_os = "android")]
+pub use self::main_thread::{on_main, on_main_after, Later};
+use self::names::Name;
 
 /// The machine Java runs in, and the activity (a global reference): both stay as long as the process.
 static MACHINE: AtomicPtr<Machine> = AtomicPtr::new(null_mut());
@@ -64,9 +76,11 @@ functions! {
     pop_frame = 20 (result: Handle) -> Handle;
     new_global = 21 (object: Handle) -> Handle;
     drop_global = 22 (object: Handle);
+    is_same = 24 (one: Handle, other: Handle) -> u8;
     new_local = 25 (object: Handle) -> Handle;
     new_object = 30 (class: Handle, method: Handle, with: *const Argument) -> Handle;
     class_of = 31 (object: Handle) -> Handle;
+    is_one_of = 32 (object: Handle, class: Handle) -> u8;
     method = 33 (class: Handle, name: *const c_char, kinds: *const c_char) -> Handle;
     call_object = 36 (object: Handle, method: Handle, with: *const Argument) -> Handle;
     call_truth = 39 (object: Handle, method: Handle, with: *const Argument) -> u8;
@@ -74,8 +88,13 @@ functions! {
     call_long = 54 (object: Handle, method: Handle, with: *const Argument) -> i64;
     call_float = 57 (object: Handle, method: Handle, with: *const Argument) -> f32;
     call_nothing = 63 (object: Handle, method: Handle, with: *const Argument);
+    call_parent_truth = 69 (object: Handle, class: Handle, method: Handle, with: *const Argument) -> u8;
+    call_parent_nothing = 93 (object: Handle, class: Handle, method: Handle, with: *const Argument);
     field = 94 (class: Handle, name: *const c_char, kind: *const c_char) -> Handle;
+    get_object = 95 (object: Handle, field: Handle) -> Handle;
     get_int = 100 (object: Handle, field: Handle) -> i32;
+    get_long = 101 (object: Handle, field: Handle) -> i64;
+    set_int = 109 (object: Handle, field: Handle, to: i32);
     static_method = 113 (class: Handle, name: *const c_char, kinds: *const c_char) -> Handle;
     call_static_object = 116 (class: Handle, method: Handle, with: *const Argument) -> Handle;
     call_static_truth = 119 (class: Handle, method: Handle, with: *const Argument) -> u8;
@@ -87,7 +106,13 @@ functions! {
     get_static_int = 150 (class: Handle, field: Handle) -> i32;
     new_text = 163 (letters: *const u16, long: i32) -> Handle;
     text_long = 164 (text: Handle) -> i32;
+    list_long = 171 (list: Handle) -> i32;
+    new_list = 172 (long: i32, class: Handle, with: Handle) -> Handle;
+    get_of_list = 173 (list: Handle, at: i32) -> Handle;
+    set_in_list = 174 (list: Handle, at: i32, to: Handle);
     new_bytes = 176 (long: i32) -> Handle;
+    new_ints = 179 (long: i32) -> Handle;
+    get_ints = 203 (ints: Handle, from: i32, long: i32, into: *mut i32);
     set_bytes = 208 (bytes: Handle, from: i32, long: i32, with: *const u8);
     register = 215 (class: Handle, methods: *const Method, many: i32) -> i32;
     read_text = 220 (text: Handle, from: i32, long: i32, into: *mut u16);
@@ -130,6 +155,12 @@ impl<'a> Value<'a> {
             _ => 0,
         }
     }
+    pub fn float(self) -> f32 {
+        match self {
+            Self::Float(float) => float,
+            _ => 0.,
+        }
+    }
     pub fn object(self) -> Option<Object<'a>> {
         match self {
             Self::Object(object) => object,
@@ -167,17 +198,30 @@ impl<'a> From<Object<'a>> for Value<'a> {
     }
 }
 
-/// From now on this is where Java is.
+/// From now on this is where Java is. On its main thread.
 ///
 /// # Safety
 /// The machine of this process, and a global reference to its activity.
-pub unsafe fn begin(machine: *mut c_void, activity: *mut c_void) {
+pub unsafe fn begin(machine: *mut c_void, activity: *mut c_void) -> Result<()> {
     MACHINE.store(machine.cast(), Ordering::Release);
     ACTIVITY.store(activity, Ordering::Release);
+    #[cfg(target_os = "android")]
+    main_thread::listen()?;
+    with(door::register)
 }
 /// Whether there is anything to ask yet.
 pub fn is_there() -> bool {
     !ACTIVITY.load(Ordering::Acquire).is_null()
+}
+/// Which Android this is (26 is Android 8).
+pub fn sdk() -> i32 {
+    static SDK: OnceLock<i32> = OnceLock::new();
+    let ask = || with(|java| java.static_number("android/os/Build$VERSION.SDK_INT:I"));
+    if let Some(sdk) = SDK.get() {
+        return *sdk;
+    }
+    // (Asked before there is anybody to ask, it is not the answer for ever.)
+    ask().map_or(0, |sdk| *SDK.get_or_init(|| sdk))
 }
 
 /// A thread of ours has to say good-bye before it ends.
@@ -256,17 +300,56 @@ pub fn with<T>(ask: impl for<'a> FnOnce(Java<'a>) -> Result<T>) -> Result<T> {
         ask(java)
     }
 }
-/// For whom Java calls something of ours: what it hands over is there for as long as the call takes.
+/// For whom Java calls something of ours: what is asked and handed over is there for as long as the call takes.
+/// Nothing that goes wrong in it goes back to Java, which could not do anything about it either: it gets `or`.
 ///
 /// # Safety
-/// `table` and `object` are what came with a call of Java's.
-pub unsafe fn read_argument(table: *mut c_void, text: *mut c_void) -> String {
+/// `table` is what came with the call, and `'a` no longer than that.
+pub unsafe fn called<'a, T>(
+    table: *mut c_void,
+    or: T,
+    answer: impl FnOnce(Java<'a>) -> Result<T>,
+) -> T {
     let java = Java(table.cast(), PhantomData);
-    let text = NonNull::new(text).map(|text| Object(text, PhantomData));
-    text.map(|text| java.read(text)).unwrap_or_default()
+    let answer = std::panic::AssertUnwindSafe(|| answer(java));
+    // (Whoever falls over has said why.)
+    let said = std::panic::catch_unwind(answer).unwrap_or_else(|_| Err(crate::error!("")));
+    // SAFETY: plain calls on this thread's table.
+    unsafe {
+        if java.table().has_exception() != 0 {
+            java.table().exception_clear();
+        }
+    }
+    said.unwrap_or_else(|why| {
+        let why = format!("{why:#}");
+        if !why.is_empty() {
+            eprintln!("What Java called: {why}");
+        }
+        or
+    })
+}
+/// What came with a call, if it is something.
+///
+/// # Safety
+/// What came with a call, and `'a` no longer than that.
+pub unsafe fn came<'a>(object: *mut c_void) -> Option<Object<'a>> {
+    NonNull::new(object).map(|object| Object(object, PhantomData))
 }
 
+/// What is known of a name once it has been looked for: its class (kept for ever), and the method or the field.
+#[derive(Clone, Copy)]
+struct Known {
+    class: NonNull<c_void>,
+    part: Handle,
+}
+// SAFETY: a global reference and an identity, which are every thread's.
+unsafe impl Send for Known {}
+
 /// Java, for this thread, now.
+///
+/// Whatever is asked for is said in one line, as Java's own tools write it: the class, the name, and the kinds of what
+/// goes to it and comes from it. Before it may stand the Android it came with, where that is a later one than Veylo
+/// needs. `tools/native/android-names.sh` holds every such line against the lists of the SDK.
 #[derive(Clone, Copy)]
 pub struct Java<'a>(*mut Table, PhantomData<&'a ()>);
 impl<'a> Java<'a> {
@@ -276,7 +359,7 @@ impl<'a> Java<'a> {
         unsafe { &mut *self.0 }
     }
     /// What Java said no to is told by the name of its complaint.
-    fn check(&self, doing: &CStr) -> Result<()> {
+    fn check(&self, doing: &str) -> Result<()> {
         let table = self.table();
         // SAFETY: plain calls; the complaint is put away before anything else is asked.
         unsafe {
@@ -295,7 +378,7 @@ impl<'a> Java<'a> {
             table.exception_clear();
             let said = NonNull::new(said).map(|said| self.read(Object(said, PhantomData)));
             let said = said.unwrap_or_else(|| "no".into());
-            Err(crate::error!("Java: {}: {said}", doing.to_string_lossy()))
+            Err(crate::error!("Java: {doing}: {said}"))
         }
     }
     fn object(&self, found: Handle) -> Option<Object<'a>> {
@@ -308,164 +391,237 @@ impl<'a> Java<'a> {
         let activity = unsafe { self.table().new_local(ACTIVITY.load(Ordering::Acquire)) };
         self.object(activity).context("there is no activity")
     }
-    /// A class of the system's, `android/net/Uri`.
-    pub fn class(&self, name: &CStr) -> Result<Object<'a>> {
+    /// A class of the system's, `android/net/Uri`, or of the app's: only the activity knows where those are.
+    pub fn class(&self, name: &str) -> Result<Object<'a>> {
+        if name.starts_with(OURS) {
+            let loader = "android/content/Context.getClassLoader()Ljava/lang/ClassLoader;";
+            let loader = self.call(self.activity()?, loader, &[])?.object();
+            let load = "java/lang/ClassLoader.loadClass(Ljava/lang/String;)Ljava/lang/Class;";
+            let name = self.text(&name.replace('/', "."))?.into();
+            let class = self.call(loader.context("no classes")?, load, &[name])?;
+            return class.object().context("no such class");
+        }
         // SAFETY: a name that ends as it should.
-        let class = unsafe { self.table().find_class(name.as_ptr()) };
+        let class = unsafe { self.table().find_class(names::c(name).as_ptr()) };
         self.check(name)?;
         self.object(class).context("no such class")
     }
-    /// A class of the app's, `dev.veylo.nativeapp.VeyloFiles`: only the activity knows where these are.
-    pub fn own_class(&self, name: &str) -> Result<Object<'a>> {
-        let activity = self.activity()?;
-        let kinds = c"()Ljava/lang/ClassLoader;";
-        let loader = self.call(activity, c"getClassLoader", kinds, &[])?.object();
-        let kinds = c"(Ljava/lang/String;)Ljava/lang/Class;";
-        let name = self.text(name)?.into();
-        let class = self.call(loader.context("no classes")?, c"loadClass", kinds, &[name])?;
-        class.object().context("no such class")
+    /// What a line means here. It is looked for once.
+    fn known(&self, line: &'static str, kind: Part) -> Result<(Name, Known)> {
+        static KNOWN: Mutex<Option<HashMap<&'static str, Known>>> = Mutex::new(None);
+        let name = names::parse(line).context("not a name of Java's")?;
+        let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = known().as_ref().and_then(|all| all.get(line)) {
+            return Ok((name, *known));
+        }
+        crate::ensure!(
+            name.since == 0 || name.since <= sdk(),
+            "{line}: not on this Android"
+        );
+        let class = self.class(name.class)?;
+        let table = self.table();
+        let (called, kinds) = (names::c(name.name), names::c(name.kinds));
+        let (class, called, kinds) = (class.as_ptr(), called.as_ptr(), kinds.as_ptr());
+        // SAFETY: a class, and names that end as they should.
+        let part = unsafe {
+            match kind {
+                Part::Method => table.method(class, called, kinds),
+                Part::Static => table.static_method(class, called, kinds),
+                Part::Field => table.field(class, called, kinds),
+                Part::StaticField => table.static_field(class, called, kinds),
+            }
+        };
+        self.check(line)?;
+        // SAFETY: a class that is there.
+        let class = NonNull::new(unsafe { table.new_global(class) }).context("Java has no room")?;
+        let one = Known { class, part };
+        known().get_or_insert_default().insert(line, one);
+        Ok((name, one))
     }
+    /// The same for something that is asked of an object, which has to be one of that class.
+    fn known_of(
+        &self,
+        object: Object<'_>,
+        line: &'static str,
+        kind: Part,
+    ) -> Result<(Name, Known)> {
+        let (name, known) = self.known(line, kind)?;
+        // SAFETY: an object and a class.
+        let is_one = unsafe {
+            self.table()
+                .is_one_of(object.as_ptr(), known.class.as_ptr())
+        };
+        crate::ensure!(is_one != 0, "{line}: of something else");
+        Ok((name, known))
+    }
+
     /// One of the system's services, `clipboard`.
     pub fn service(&self, name: &str) -> Result<Object<'a>> {
-        let kinds = c"(Ljava/lang/String;)Ljava/lang/Object;";
+        let get = "android/content/Context.getSystemService(Ljava/lang/String;)Ljava/lang/Object;";
         let name = self.text(name)?.into();
-        let service = self.call(self.activity()?, c"getSystemService", kinds, &[name])?;
+        let service = self.call(self.activity()?, get, &[name])?;
         service.object().context("no such service")
     }
 
-    /// Calls a method. `kinds`: what goes to it and what comes from it, as Java writes that.
+    /// Calls a method.
     pub fn call(
         &self,
         object: Object<'_>,
-        name: &CStr,
-        kinds: &CStr,
+        line: &'static str,
         with: &[Value<'_>],
     ) -> Result<Value<'a>> {
-        let table = self.table();
-        // SAFETY: a method of this name that takes these kinds of things, which are there.
-        let method = unsafe {
-            let class = table.class_of(object.as_ptr());
-            table.method(class, name.as_ptr(), kinds.as_ptr())
-        };
-        self.check(name)?;
-        let with = arguments(kinds, with)?;
-        let (object, with) = (object.as_ptr(), with.as_ptr());
-        // SAFETY: as above, and what comes from it is of the kind that is asked for.
+        let (name, Known { part, .. }) = self.known_of(object, line, Part::Method)?;
+        let with = arguments(name.kinds, with)?;
+        let (object, with, table) = (object.as_ptr(), with.as_ptr(), self.table());
+        // SAFETY: a method of the object's class that takes these kinds of things, which are there; and what comes from
+        // it is of the kind that is asked for.
         let value = unsafe {
-            match comes_from(kinds) {
+            match comes_from(name.kinds) {
                 b'V' => {
-                    table.call_nothing(object, method, with);
+                    table.call_nothing(object, part, with);
                     Value::Nothing
                 }
-                b'Z' => Value::Truth(table.call_truth(object, method, with) != 0),
-                b'I' => Value::Int(table.call_int(object, method, with)),
-                b'J' => Value::Long(table.call_long(object, method, with)),
-                b'F' => Value::Float(table.call_float(object, method, with)),
-                _ => Value::Object(self.object(table.call_object(object, method, with))),
+                b'Z' => Value::Truth(table.call_truth(object, part, with) != 0),
+                b'I' => Value::Int(table.call_int(object, part, with)),
+                b'J' => Value::Long(table.call_long(object, part, with)),
+                b'F' => Value::Float(table.call_float(object, part, with)),
+                _ => Value::Object(self.object(table.call_object(object, part, with))),
             }
         };
-        self.check(name)?;
+        self.check(line)?;
         Ok(value)
     }
-    /// The same, of a class itself.
-    pub fn call_static(
+    /// Calls the method of the class the line names, though the object's own class has another one in its place: what
+    /// `super.` is to Java.
+    pub fn call_parent(
         &self,
-        class: Object<'_>,
-        name: &CStr,
-        kinds: &CStr,
+        object: Object<'_>,
+        line: &'static str,
         with: &[Value<'_>],
     ) -> Result<Value<'a>> {
-        let table = self.table();
-        // SAFETY: as in `call`.
-        let method = unsafe { table.static_method(class.as_ptr(), name.as_ptr(), kinds.as_ptr()) };
-        self.check(name)?;
-        let with = arguments(kinds, with)?;
-        let (class, with) = (class.as_ptr(), with.as_ptr());
+        let (name, Known { part, class }) = self.known_of(object, line, Part::Method)?;
+        let with = arguments(name.kinds, with)?;
+        let (object, class) = (object.as_ptr(), class.as_ptr());
+        let (with, table) = (with.as_ptr(), self.table());
         // SAFETY: as in `call`.
         let value = unsafe {
-            match comes_from(kinds) {
+            match comes_from(name.kinds) {
                 b'V' => {
-                    table.call_static_nothing(class, method, with);
+                    table.call_parent_nothing(object, class, part, with);
                     Value::Nothing
                 }
-                b'Z' => Value::Truth(table.call_static_truth(class, method, with) != 0),
-                b'I' => Value::Int(table.call_static_int(class, method, with)),
-                b'J' => Value::Long(table.call_static_long(class, method, with)),
-                b'F' => Value::Float(table.call_static_float(class, method, with)),
-                _ => Value::Object(self.object(table.call_static_object(class, method, with))),
+                b'Z' => Value::Truth(table.call_parent_truth(object, class, part, with) != 0),
+                _ => crate::bail!("{line}: of a kind nobody asked for yet"),
             }
         };
-        self.check(name)?;
+        self.check(line)?;
         Ok(value)
     }
-    /// Makes one of a class. `kinds`: what goes to it.
-    pub fn make(&self, class: Object<'_>, kinds: &CStr, with: &[Value<'_>]) -> Result<Object<'a>> {
-        let table = self.table();
-        let name = c"<init>";
+    /// Calls a method of a class itself.
+    pub fn call_static(&self, line: &'static str, with: &[Value<'_>]) -> Result<Value<'a>> {
+        let (name, Known { part, class }) = self.known(line, Part::Static)?;
+        let with = arguments(name.kinds, with)?;
+        let (class, with, table) = (class.as_ptr(), with.as_ptr(), self.table());
         // SAFETY: as in `call`.
-        let method = unsafe { table.method(class.as_ptr(), name.as_ptr(), kinds.as_ptr()) };
-        self.check(name)?;
-        let with = arguments(kinds, with)?;
+        let value = unsafe {
+            match comes_from(name.kinds) {
+                b'V' => {
+                    table.call_static_nothing(class, part, with);
+                    Value::Nothing
+                }
+                b'Z' => Value::Truth(table.call_static_truth(class, part, with) != 0),
+                b'I' => Value::Int(table.call_static_int(class, part, with)),
+                b'J' => Value::Long(table.call_static_long(class, part, with)),
+                b'F' => Value::Float(table.call_static_float(class, part, with)),
+                _ => Value::Object(self.object(table.call_static_object(class, part, with))),
+            }
+        };
+        self.check(line)?;
+        Ok(value)
+    }
+    /// Makes one of a class: `android/os/Bundle.<init>()V`.
+    pub fn make(&self, line: &'static str, with: &[Value<'_>]) -> Result<Object<'a>> {
+        let (name, Known { part, class }) = self.known(line, Part::Method)?;
+        crate::ensure!(name.name == "<init>", "{line}: makes nothing");
+        let with = arguments(name.kinds, with)?;
         // SAFETY: as in `call`.
-        let made = unsafe { table.new_object(class.as_ptr(), method, with.as_ptr()) };
-        self.check(name)?;
+        let made = unsafe { self.table().new_object(class.as_ptr(), part, with.as_ptr()) };
+        self.check(line)?;
         self.object(made).context("Java made nothing")
     }
-    /// A number that is part of something.
-    pub fn number(&self, object: Object<'_>, name: &CStr) -> Result<i32> {
-        let table = self.table();
-        // SAFETY: a field of this name that is a number.
-        let number = unsafe {
-            let class = table.class_of(object.as_ptr());
-            let field = table.field(class, name.as_ptr(), c"I".as_ptr());
-            self.check(name)?;
-            table.get_int(object.as_ptr(), field)
-        };
-        self.check(name)?;
-        Ok(number)
+    /// For whoever has a function of the system's that wants it (`JNIEnv*`).
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.0.cast()
+    }
+    /// Something that is part of something else.
+    pub fn part(&self, object: Object<'_>, line: &'static str) -> Result<Option<Object<'a>>> {
+        let (name, Known { part, .. }) = self.known_of(object, line, Part::Field)?;
+        crate::ensure!(name.kinds.starts_with(['L', '[']), "{line}: a number");
+        // SAFETY: a field of its class that is an object.
+        Ok(self.object(unsafe { self.table().get_object(object.as_ptr(), part) }))
+    }
+    /// A number that is part of something: `android/graphics/Insets.top:I`.
+    pub fn number(&self, object: Object<'_>, line: &'static str) -> Result<i32> {
+        let (name, Known { part, .. }) = self.known_of(object, line, Part::Field)?;
+        crate::ensure!(name.kinds == "I", "{line}: not such a number");
+        // SAFETY: a field of its class that is a number.
+        Ok(unsafe { self.table().get_int(object.as_ptr(), part) })
+    }
+    pub fn set_number(&self, object: Object<'_>, line: &'static str, to: i32) -> Result<()> {
+        let (name, Known { part, .. }) = self.known_of(object, line, Part::Field)?;
+        crate::ensure!(name.kinds == "I", "{line}: not such a number");
+        // SAFETY: as above.
+        unsafe { self.table().set_int(object.as_ptr(), part, to) };
+        Ok(())
+    }
+    pub fn long_number(&self, object: Object<'_>, line: &'static str) -> Result<i64> {
+        let (name, Known { part, .. }) = self.known_of(object, line, Part::Field)?;
+        crate::ensure!(name.kinds == "J", "{line}: not such a number");
+        // SAFETY: as above.
+        Ok(unsafe { self.table().get_long(object.as_ptr(), part) })
     }
     /// A number of a class itself.
-    pub fn static_number(&self, class: Object<'_>, name: &CStr) -> Result<i32> {
-        let table = self.table();
+    pub fn static_number(&self, line: &'static str) -> Result<i32> {
+        let (name, Known { part, class }) = self.known(line, Part::StaticField)?;
+        crate::ensure!(name.kinds == "I", "{line}: not such a number");
         // SAFETY: as above.
-        let number = unsafe {
-            let field = table.static_field(class.as_ptr(), name.as_ptr(), c"I".as_ptr());
-            self.check(name)?;
-            table.get_static_int(class.as_ptr(), field)
-        };
-        self.check(name)?;
-        Ok(number)
+        Ok(unsafe { self.table().get_static_int(class.as_ptr(), part) })
+    }
+    pub fn is_same(&self, one: Object<'_>, other: Object<'_>) -> bool {
+        // SAFETY: two that are there.
+        unsafe { self.table().is_same(one.as_ptr(), other.as_ptr()) != 0 }
     }
 
     pub fn text(&self, text: &str) -> Result<Object<'a>> {
         let letters: Vec<u16> = text.encode_utf16().collect();
-        let long = i32::try_from(letters.len())
-            .ok()
-            .context("too long for Java")?;
+        let long = long(&letters)?;
         // SAFETY: as many letters as it says.
         let text = unsafe { self.table().new_text(letters.as_ptr(), long) };
-        self.check(c"a text")?;
+        self.check("a text")?;
         self.object(text).context("Java has no room for a text")
     }
-    /// What a text of Java's says.
-    pub fn read(&self, text: Object<'_>) -> String {
+    /// The letters of a text of Java's, as Java counts them.
+    pub fn letters(&self, text: Object<'_>) -> Vec<u16> {
         let table = self.table();
         // SAFETY: a text, and room for as many letters as it has.
         unsafe {
             let long = table.text_long(text.as_ptr()).max(0);
             let mut letters = vec![0_u16; long as usize];
             table.read_text(text.as_ptr(), 0, long, letters.as_mut_ptr());
-            String::from_utf16_lossy(&letters)
+            letters
         }
+    }
+    /// What a text of Java's says.
+    pub fn read(&self, text: Object<'_>) -> String {
+        String::from_utf16_lossy(&self.letters(text))
     }
     /// What a method that gives a text said.
     pub fn read_value(&self, value: Value<'_>) -> Option<String> {
         value.object().map(|text| self.read(text))
     }
+    /// A `byte[]`.
     pub fn bytes(&self, bytes: &[u8]) -> Result<Object<'a>> {
-        let long = i32::try_from(bytes.len())
-            .ok()
-            .context("too long for Java")?;
+        let long = long(bytes)?;
         let table = self.table();
         // SAFETY: as many bytes as it says.
         let made = unsafe {
@@ -475,8 +631,54 @@ impl<'a> Java<'a> {
             }
             made
         };
-        self.check(c"bytes")?;
+        self.check("bytes")?;
         self.object(made).context("Java has no room for bytes")
+    }
+    /// An `int[]` with room for so many.
+    pub fn new_numbers(&self, many: i32) -> Result<Object<'a>> {
+        // SAFETY: a plain call.
+        let made = unsafe { self.table().new_ints(many) };
+        self.check("numbers")?;
+        self.object(made).context("Java has no room for numbers")
+    }
+    /// What is in an `int[]`.
+    pub fn numbers(&self, numbers: Object<'_>) -> Vec<i32> {
+        let table = self.table();
+        // SAFETY: such a list, and room for as many as it has.
+        unsafe {
+            let long = table.list_long(numbers.as_ptr()).max(0);
+            let mut all = vec![0; long as usize];
+            table.get_ints(numbers.as_ptr(), 0, long, all.as_mut_ptr());
+            all
+        }
+    }
+    /// An `Object[]` of a class, with these in it.
+    pub fn list(&self, class: &str, of: &[Object<'_>]) -> Result<Object<'a>> {
+        let class = self.class(class)?;
+        let table = self.table();
+        // SAFETY: a class, and as many as there is room for.
+        let made = unsafe {
+            let made = table.new_list(long(of)?, class.as_ptr(), null_mut());
+            self.check("a list")?;
+            for (at, one) in of.iter().enumerate() {
+                table.set_in_list(made, at as i32, one.as_ptr());
+            }
+            made
+        };
+        self.check("a list")?;
+        self.object(made).context("Java has no room for a list")
+    }
+    /// How many an `Object[]` has.
+    pub fn many(&self, list: Object<'_>) -> i32 {
+        // SAFETY: a list.
+        unsafe { self.table().list_long(list.as_ptr()) }
+    }
+    /// One of an `Object[]`.
+    pub fn one_of(&self, list: Object<'_>, at: i32) -> Result<Option<Object<'a>>> {
+        // SAFETY: a list; Java says no where it is too short.
+        let one = unsafe { self.table().get_of_list(list.as_ptr(), at) };
+        self.check("one of a list")?;
+        Ok(self.object(one))
     }
     /// From now on these are the `native` methods of a class: their names, what goes to them and comes from them, and
     /// the functions.
@@ -486,9 +688,10 @@ impl<'a> Java<'a> {
     /// they say.
     pub unsafe fn register(
         &self,
-        class: Object<'_>,
+        class: &str,
         methods: &[(&CStr, &CStr, *const c_void)],
     ) -> Result<()> {
+        let class = self.class(class)?;
         let methods = methods.iter().map(|(name, kinds, call)| Method {
             name: name.as_ptr(),
             kinds: kinds.as_ptr(),
@@ -501,22 +704,31 @@ impl<'a> Java<'a> {
             self.table()
                 .register(class.as_ptr(), methods.as_ptr(), many)
         };
-        self.check(c"native methods")?;
+        self.check("native methods")?;
         crate::ensure!(done == 0, "Java does not take them");
         Ok(())
     }
 }
+/// Where the app's own classes are.
+const OURS: &str = "dev/veylo/";
+#[derive(Clone, Copy)]
+enum Part {
+    Method,
+    Static,
+    Field,
+    StaticField,
+}
+fn long<T>(list: &[T]) -> Result<i32> {
+    i32::try_from(list.len()).ok().context("too long for Java")
+}
 /// What comes from a method of these kinds.
-fn comes_from(kinds: &CStr) -> u8 {
-    let kinds = kinds.to_bytes();
-    let end = kinds.iter().position(|byte| *byte == b')');
-    end.and_then(|end| kinds.get(end + 1))
-        .copied()
-        .unwrap_or(b'V')
+fn comes_from(kinds: &str) -> u8 {
+    let from = kinds.split_once(')').map(|(_, from)| from);
+    from.and_then(|from| from.bytes().next()).unwrap_or(b'V')
 }
 /// What goes to it, if that is as much as its kinds say.
-fn arguments(kinds: &CStr, with: &[Value<'_>]) -> Result<Vec<Argument>> {
-    let mut kinds = kinds.to_bytes().iter().copied().skip(1);
+fn arguments(kinds: &str, with: &[Value<'_>]) -> Result<Vec<Argument>> {
+    let mut kinds = kinds.bytes().skip(1);
     let mut values = with.iter();
     loop {
         let mut kind = kinds.next().unwrap_or(b')');
@@ -544,7 +756,8 @@ fn arguments(kinds: &CStr, with: &[Value<'_>]) -> Result<Vec<Argument>> {
     Ok(with.iter().map(|value| value.argument()).collect())
 }
 
-/// A text of Java's own that is kept (`Global`), from one time to the next.
+/// Something of Java's that is kept, from one time to the next.
+#[derive(Debug)]
 pub struct Global(NonNull<c_void>);
 // SAFETY: a global reference is every thread's.
 unsafe impl Send for Global {}
@@ -571,33 +784,5 @@ impl Drop for Global {
     }
 }
 
-/// Names that end as Java wants them.
-pub fn name(text: &str) -> CString {
-    CString::new(text).unwrap_or_default()
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_goes_to_a_method_is_what_it_takes() {
-        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;JZF[B)V";
-        let fits = [
-            Value::Object(None),
-            Value::Object(None),
-            7_i64.into(),
-            true.into(),
-            1_f32.into(),
-            Value::Object(None),
-        ];
-        assert!(arguments(kinds, &fits).is_ok_and(|all| all.len() == 6));
-        assert!(arguments(kinds, &fits[..5]).is_err());
-        assert!(arguments(c"(I)I", &[7_i64.into()]).is_err());
-        assert!(arguments(c"()V", &[]).is_ok() && arguments(c"()V", &[1.into()]).is_err());
-        assert_eq!(
-            (comes_from(kinds), comes_from(c"()[B"), comes_from(c"(I)J")),
-            (b'V', b'[', b'J')
-        );
-    }
-}
+mod tests;

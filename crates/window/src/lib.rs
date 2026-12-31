@@ -16,6 +16,8 @@ pub mod paint;
 #[cfg(any(target_os = "linux", windows, test))]
 mod places;
 pub mod stage;
+#[cfg(any(target_os = "android", test))]
+mod typed;
 #[cfg(windows)]
 mod windows;
 

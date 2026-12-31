@@ -99,6 +99,8 @@ unsafe extern "C" {
 
     pub fn ANativeActivity_finish(activity: *mut Activity);
 
+    pub fn malloc(long: usize) -> Handle;
+
     pub fn AConfiguration_new() -> Handle;
     pub fn AConfiguration_delete(configuration: Handle);
     pub fn AConfiguration_fromAssetManager(configuration: Handle, assets: Handle);

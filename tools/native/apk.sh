@@ -55,9 +55,13 @@ for tool in "$bt/aapt2" "$bt/d8" "$bt/zipalign" "$android_jar" "$ndk_bin/llvm-st
 done
 api=$(basename "$platform"); api=${api#android-}
 [[ "$api" =~ ^[0-9]+$ ]] && [ "$api" -ge 34 ] \
-    || { echo "android.jar must be API 34 or newer (android.credentials.* in VeyloAccount.java): got $platform" >&2; exit 1; }
+    || { echo "The platform must be API 34 or newer (what Rust asks of Android for): got $platform" >&2; exit 1; }
 command -v javac >/dev/null && command -v jar >/dev/null || { echo "javac and jar (JDK 17) are required" >&2; exit 1; }
 echo "APK tools: $(basename "$bt") build-tools, android-$api, NDK $(basename "$ndk")"
+
+# Every part of Android that Rust names is there, and since when it says (a wrong name shows only when it is asked for).
+(cd "$root" && "${cargo_cmd[@]}" run --quiet --locked -p veylo-tools -- \
+    android-names "$platform/data/api-versions.xml" "$app/src" "$root/crates")
 
 work=$(mktemp -d)
 trap 'rm -rf -- "${work:?}"' EXIT
@@ -68,8 +72,8 @@ mapfile -t java_files < <(find "$java_src" -name '*.java' -type f 2>/dev/null | 
 [ "${#java_files[@]}" -gt 0 ] || { echo "No Java sources under $java_src" >&2; exit 1; }
 mkdir -p "$work/classes" "$work/dex"
 javac -encoding UTF-8 --release 11 -Xlint:all -classpath "$android_jar" -d "$work/classes" "${java_files[@]}"
-# Every class javac made (VeyloUpdate$1 and the like too) must reach classes.dex: Rust and Android
-# load them by name, and a missing one only shows at run time.
+# Every class javac made must reach classes.dex: Rust and Android load them by name, and a missing one only shows at
+# run time.
 classes=()
 while IFS= read -r f; do rel=${f#"$work/classes"/}; classes+=(--class "${rel%.class}"); done \
     < <(find "$work/classes" -name '*.class' -type f | sort)

@@ -188,6 +188,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "veylo-tools"
+version = "0.1.0"
+dependencies = [
+ "veylo-base",
+]
+
+[[package]]
 name = "veylo-type"
 version = "0.1.0"
 dependencies = [

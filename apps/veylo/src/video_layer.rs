@@ -15,16 +15,13 @@ use veylo_player::{render::VideoRenderSettings, FitMode};
 const MAX_DV_DECODERS: usize = 16;
 const MAX_DV_PAIRS: usize = 64;
 
-/// `VeyloVideoLayer.dolbyVisionDecoders()`'s list: one decoder per line, its codec name, then
-/// `profile:level` pairs. Names that are not plain codec names and malformed pairs are skipped;
-/// a profile listed twice keeps its highest level.
-pub fn parse_dv_decoders(list: &str) -> Vec<DolbyVisionDecoder> {
+/// Android's Dolby Vision decoders for the player: by name, with `(profile, level)` pairs. Names that are not plain
+/// ones and pairs that say nothing are left out; a profile listed twice keeps its highest level.
+pub fn dolby_vision_decoders(
+    found: impl IntoIterator<Item = (String, Vec<(i32, i32)>)>,
+) -> Vec<DolbyVisionDecoder> {
     let mut out: Vec<DolbyVisionDecoder> = Vec::new();
-    for line in list.lines() {
-        let mut words = line.split_ascii_whitespace();
-        let Some(name) = words.next() else {
-            continue;
-        };
+    for (name, pairs) in found {
         let plain = !name.is_empty()
             && name.len() <= 128
             && name
@@ -34,13 +31,7 @@ pub fn parse_dv_decoders(list: &str) -> Vec<DolbyVisionDecoder> {
             continue;
         }
         let mut profile_levels: Vec<(i32, i32)> = Vec::new();
-        for pair in words.take(MAX_DV_PAIRS) {
-            let Some((p, l)) = pair.split_once(':') else {
-                continue;
-            };
-            let (Ok(p), Ok(l)) = (p.parse::<i32>(), l.parse::<i32>()) else {
-                continue;
-            };
+        for (p, l) in pairs.into_iter().take(MAX_DV_PAIRS) {
             if p <= 0 || l <= 0 {
                 continue;
             }
@@ -51,7 +42,7 @@ pub fn parse_dv_decoders(list: &str) -> Vec<DolbyVisionDecoder> {
         }
         if !profile_levels.is_empty() {
             out.push(DolbyVisionDecoder {
-                name: name.to_owned(),
+                name,
                 profile_levels,
             });
         }
@@ -478,13 +469,18 @@ mod tests {
 
     #[test]
     fn dolby_vision_decoder_lists() {
-        let list = "c2.vendor.dolby.decoder 32:256 256:64 256:256 bad 1:x\n\
-                    \n\
-                    OMX.evil\u{1b}name 32:256\n\
-                    c2.vendor.empty\n\
-                    c2.vendor.dolby.decoder 128:256\n\
-                    OMX.MTK.VIDEO.DECODER.DVHE 16:256 -1:5\n";
-        let d = parse_dv_decoders(list);
+        let one = |name: &str, pairs: &[(i32, i32)]| (name.to_owned(), pairs.to_vec());
+        let d = dolby_vision_decoders([
+            one(
+                "c2.vendor.dolby.decoder",
+                &[(32, 256), (256, 64), (256, 256), (1, 0)],
+            ),
+            one("OMX.evil\u{1b}name", &[(32, 256)]),
+            one("", &[(32, 256)]),
+            one("c2.vendor.empty", &[]),
+            one("c2.vendor.dolby.decoder", &[(128, 256)]),
+            one("OMX.MTK.VIDEO.DECODER.DVHE", &[(16, 256), (-1, 5)]),
+        ]);
         assert_eq!(
             d,
             vec![
@@ -498,9 +494,9 @@ mod tests {
                 },
             ]
         );
-        assert!(parse_dv_decoders("").is_empty());
-        let many: String = (0..40).map(|i| format!("c2.d{i} 256:256\n")).collect();
-        assert_eq!(parse_dv_decoders(&many).len(), MAX_DV_DECODERS);
+        assert!(dolby_vision_decoders([]).is_empty());
+        let many = (0..40).map(|i| one(&format!("c2.d{i}"), &[(256, 256)]));
+        assert_eq!(dolby_vision_decoders(many).len(), MAX_DV_DECODERS);
     }
 
     #[test]

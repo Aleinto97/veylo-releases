@@ -9,7 +9,7 @@ const MOST: u64 = 64 * 1024 * 1024;
 /// Writes `data` as a file the viewer can find: into their Downloads folder. Where it is.
 pub fn save_for_viewer(name: &str, kind: &str, data: &[u8]) -> Result<String> {
     #[cfg(target_os = "android")]
-    return crate::android::save_to_downloads(name, kind, data);
+    return crate::android::files::save_to_downloads(name, kind, data);
     #[cfg(not(target_os = "android"))]
     {
         let _ = kind;
