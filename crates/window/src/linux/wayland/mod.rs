@@ -57,7 +57,11 @@ const WANTED: [Kind; 17] = [
 pub fn run(look: &Look, create: &mut Option<Create<'_>>) -> Result<(), Failed> {
     let mut window = Window::open(look)?;
     // SAFETY: the line stays open for longer than this.
-    let egl = unsafe { Egl::open(Some(egl::WAYLAND), window.link.display(), &|_| Some(0))? };
+    let egl = unsafe {
+        Egl::open(Some(egl::WAYLAND), window.link.display(), false, &|_| {
+            Some(0)
+        })?
+    };
     let canvas = Canvas::new(window.surface, window.view.pixels())?;
     // SAFETY: made for this surface; it goes after this.
     unsafe { egl.draw_into(canvas.window.as_ptr())? };

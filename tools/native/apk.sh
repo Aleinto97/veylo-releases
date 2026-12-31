@@ -3,11 +3,13 @@
 # (manifest, resources, licences), zipalign (16 KB pages). The APKs come out UNSIGNED:
 # tools/release.sh (or release.yml's sign-android job) signs them with the release key.
 #
-#   tools/native/apk.sh <out-dir> arm64|armv7|x86_64-test...
+#   tools/native/apk.sh <out-dir> arm64|armv7|x86_64-test|x86_64-next...
 #     arm64        -> <out-dir>/unsigned-veylo-android-arm64.apk   (phones, tablets, 64-bit TVs)
 #     armv7        -> <out-dir>/unsigned-veylo-android-armv7.apk   (32-bit Android TVs)
 #     x86_64-test  -> <out-dir>/unsigned-veylo-android-x86_64-test.apk: debuggable, for the CI
 #                     emulator only, never published
+#     x86_64-next  -> <out-dir>/unsigned-veylo-android-x86_64-next.apk: the same again as a version
+#                     to come, which the emulator's television updates itself to
 #
 # Inputs (apps/veylo/android/): AndroidManifest.xml with @VERSION_CODE@, @VERSION_NAME@ and
 # @DEBUGGABLE@; res/ (aapt2 compile); java/**/*.java (plain Java against android.jar: no AndroidX,
@@ -30,7 +32,7 @@ out_dir=${1:?usage: tools/native/apk.sh <out-dir> arm64|armv7|x86_64-test...}
 shift
 [ "$#" -gt 0 ] || { echo "usage: tools/native/apk.sh <out-dir> arm64|armv7|x86_64-test..." >&2; exit 1; }
 for v in "$@"; do
-    case "$v" in arm64|armv7|x86_64-test) ;; *) echo "Unknown APK variant $v (arm64, armv7, x86_64-test)" >&2; exit 1 ;; esac
+    case "$v" in arm64|armv7|x86_64-test|x86_64-next) ;; *) echo "Unknown APK variant $v (arm64, armv7, x86_64-test, x86_64-next)" >&2; exit 1 ;; esac
 done
 mkdir -p "$out_dir"
 out_dir=$(cd "$out_dir" && pwd)
@@ -161,5 +163,12 @@ for v in "$@"; do
         arm64) assemble arm64 arm64-v8a aarch64-linux-android aarch64-linux-android veylo-android-arm64.apk release ;;
         armv7) assemble armv7 armeabi-v7a thumbv7neon-linux-androideabi armv7a-linux-androideabi veylo-android-armv7.apk release ;;
         x86_64-test) assemble x86_64-test x86_64 x86_64-linux-android x86_64-linux-android veylo-android-x86_64-test.apk test ;;
+        x86_64-next)
+            rm -f "$work/base-test.apk"
+            (
+                version=99.0.0 version_code=$((version_code + 1))
+                assemble x86_64-next x86_64 x86_64-linux-android x86_64-linux-android veylo-android-x86_64-next.apk test
+            )
+            rm -f "$work/base-test.apk" ;;
     esac
 done

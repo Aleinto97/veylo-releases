@@ -427,6 +427,9 @@ fn launch() {
             // say anything to.)
             Err(veylo_window::Failed::Lost(why) | veylo_window::Failed::Gone(why)) => {
                 eprintln!("veylo: {why}");
+                // (Nobody starts it anew there.)
+                #[cfg(target_os = "android")]
+                message_box(tr!("The graphics driver stopped working. Start Veylo again; should it happen more often, install the latest driver."));
             }
         }
     }

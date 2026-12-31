@@ -49,7 +49,7 @@ pub fn run(look: &Look, create: &mut Option<Create<'_>>) -> Result<(), Failed> {
             .or((visual.class == 4 && visual.depth > 24).then_some(0))
     };
     // SAFETY: the line stays open for longer than this.
-    let egl = unsafe { Egl::open(Some(egl::X11), server.display, &fits)? };
+    let egl = unsafe { Egl::open(Some(egl::X11), server.display, false, &fits)? };
     let mut window = Window::open(server, look, egl.visual())?;
     // SAFETY: made for this number; it goes after this.
     unsafe { egl.draw_into(std::ptr::without_provenance_mut(window.window as usize))? };

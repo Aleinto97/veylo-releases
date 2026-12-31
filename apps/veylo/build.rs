@@ -14,11 +14,9 @@ fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
     // `eframe`: the window is eframe's, and not our own (crates/window). `wgpu`: there is a second renderer.
     println!("cargo::rustc-check-cfg=cfg(eframe, wgpu)");
-    if env::var_os("CARGO_FEATURE_WEBOS").is_none() && target != "linux" {
+    if matches!(&target[..], "windows" | "macos") {
         println!("cargo::rustc-cfg=eframe");
-        if target != "android" {
-            println!("cargo::rustc-cfg=wgpu");
-        }
+        println!("cargo::rustc-cfg=wgpu");
     }
     if target == "windows" {
         // The app icon in veylo-dx.exe (Explorer, the taskbar, install.ps1's shortcuts). MSVC

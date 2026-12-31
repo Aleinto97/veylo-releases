@@ -48,13 +48,21 @@ impl PoolState {
 
 static PLANE_POOL: Mutex<PoolState> = Mutex::new(PoolState::new());
 
+fn pool() -> &'static Mutex<PoolState> {
+    #[cfg(test)]
+    if let Some(own) = OWN.get() {
+        return own;
+    }
+    &PLANE_POOL
+}
 /// Locks the pool. A thread that panicked while holding it (nothing in
 /// here panics, but a poisoned lock must not disable pooling for the rest
 /// of the process) leaves buffers that are still valid: the lock is taken
 /// over and the byte count recomputed.
 fn lock_pool() -> MutexGuard<'static, PoolState> {
-    PLANE_POOL.lock().unwrap_or_else(|poisoned| {
-        PLANE_POOL.clear_poison();
+    let pool = pool();
+    pool.lock().unwrap_or_else(|poisoned| {
+        pool.clear_poison();
         let mut pool = poisoned.into_inner();
         pool.total_cap = pool.buffers.iter().map(Vec::capacity).sum();
         pool
@@ -281,12 +289,16 @@ fn android_purge() {
     }
 }
 
-/// The pool is process-global and tests run in parallel: tests that
-/// inspect or clear it hold this lock.
 #[cfg(test)]
-pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
-    static SERIAL: Mutex<()> = Mutex::new(());
-    SERIAL.lock().unwrap_or_else(|p| p.into_inner())
+thread_local! {
+    static OWN: std::cell::Cell<Option<&'static Mutex<PoolState>>> =
+        const { std::cell::Cell::new(None) };
+}
+/// Tests run side by side, and their decoders all use the process' pool: one that looks at what is in it has a pool
+/// of its own, for its thread.
+#[cfg(test)]
+pub(crate) fn own_pool() {
+    OWN.set(Some(Box::leak(Box::new(Mutex::new(PoolState::new())))));
 }
 
 #[cfg(test)]
@@ -295,8 +307,7 @@ mod tests {
 
     #[test]
     fn recycles_and_clears_large_planes() {
-        let _g = serial();
-        clear();
+        own_pool();
         let len = 128 * 1024;
         let mut buf = take_plane_writable(len);
         assert_eq!(buf.len(), len);
@@ -318,14 +329,9 @@ mod tests {
         clear();
     }
 
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        test_serial()
-    }
-
     #[test]
     fn writable_prefers_initialized_buffers() {
-        let _g = serial();
-        clear();
+        own_pool();
         let len = 256 * 1024;
         let short = Vec::<u8>::with_capacity(len + 1024);
         let short_ptr = short.as_ptr();
@@ -350,8 +356,7 @@ mod tests {
 
     #[test]
     fn eviction_and_clear_keep_the_budget() {
-        let _g = serial();
-        clear();
+        own_pool();
         let len = 128 * 1024;
         for _ in 0..(MAX_POOLED_BUFFERS + 3) {
             recycle_plane(vec![1u8; len]);
@@ -375,8 +380,7 @@ mod tests {
 
     #[test]
     fn two_4k_p010_frames_stay_pooled() {
-        let _g = serial();
-        clear();
+        own_pool();
         for _ in 0..2 {
             recycle_plane(vec![0u8; UHD_P010_LUMA]);
             recycle_plane(vec![0u8; UHD_P010_CHROMA]);
@@ -401,16 +405,16 @@ mod tests {
 
     #[test]
     fn a_poisoned_lock_does_not_disable_the_pool() {
-        let _g = serial();
-        clear();
+        own_pool();
         recycle_plane(vec![0u8; 256 * 1024]);
+        let own = pool();
         let _ = std::thread::spawn(|| {
-            let _held = PLANE_POOL.lock().unwrap_or_else(|p| p.into_inner());
+            let _held = own.lock().unwrap_or_else(|p| p.into_inner());
             panic!("poison the pool");
         })
         .join();
         assert_eq!(stats(), (1, 256 * 1024), "the pool is recovered");
-        assert!(!PLANE_POOL.is_poisoned());
+        assert!(!own.is_poisoned());
         let len = 256 * 1024;
         let got = take_plane_writable(len);
         assert_eq!(got.len(), len);
@@ -421,11 +425,10 @@ mod tests {
 
     #[test]
     fn clear_does_not_hold_the_lock_while_freeing() {
-        let _g = serial();
-        clear();
+        own_pool();
         recycle_plane(vec![0u8; 512 * 1024]);
         clear();
         // The lock is free (and not poisoned) right after.
-        assert!(PLANE_POOL.try_lock().is_ok());
+        assert!(pool().try_lock().is_ok());
     }
 }

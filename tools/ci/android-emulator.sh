@@ -27,6 +27,10 @@
 # button of headphones must reach it, and paused behind another app it lets its decoder go and shows
 # its picture again when it is called back.
 #
+# A television's updates ask nobody. Beside the APK lies `veylo-ci-next.apk`, the same as a version to
+# come: a made-up release on this machine (fake-release.py) has it, Veylo fetches it unasked, stays as it
+# is for as long as somebody has it open, and is the new version once it is left.
+#
 # Beside the APK may lie `player-tests`: the player's own unit tests built for this machine. Those of
 # the Android decoder compile for Android alone, so they run here (phone).
 set -euo pipefail
@@ -232,6 +236,51 @@ play_clip() {
     echo "playback ($mode): picture shown, controls over it, layer gone after leaving"
 }
 
+version_there() { adb shell dumpsys package "$pkg" | tr -d '\r' | sed -n 's/^ *versionName=//p' | head -1; }
+check_update() {
+    local next=$1 work before port key deadline
+    work=$(mktemp -d)
+    cp "$next" "$work/veylo-android-x86_64-test.apk"
+    python3 "$here/fake-release.py" --tag v99.0.0 "$work/veylo-android-x86_64-test.apk" >"$work/said" 2>"$work/log" &
+    server=$!
+    trap 'kill "$server" 2>/dev/null || true' EXIT
+    for _ in $(seq 1 100); do grep -q '^port=' "$work/said" 2>/dev/null && break; sleep 0.1; done
+    port=$(sed -n 's/^port=//p' "$work/said") key=$(sed -n 's/^key=//p' "$work/said")
+    [ -n "$port" ] && [ -n "$key" ] || fail "update: the made-up release is not served"
+    adb reverse "tcp:$port" "tcp:$port" >/dev/null
+    adb shell setprop debug.veylo_update_feed "http://127.0.0.1:$port"
+    adb shell setprop debug.veylo_update_key "$key"
+    # As somebody allowed it once, for the first update.
+    adb shell appops set "$pkg" REQUEST_INSTALL_PACKAGES allow
+    adb shell am force-stop "$pkg"
+    adb logcat -c || true
+    before=$(version_there)
+    start_app
+    deadline=$((SECONDS + 90))
+    until has '99.0.0 goes in once Veylo is left' "$(adb logcat -d -s veylo:* 2>/dev/null || true)"; do
+        (( SECONDS < deadline )) || { cat "$work/log"; fail "update: Veylo did not fetch it by itself"; }
+        sleep 2
+    done
+    sleep 5
+    check_running "update: while somebody has Veylo open"
+    [ "$(version_there)" = "$before" ] || fail "update: it went in while Veylo was open"
+    adb shell input keyevent 3
+    deadline=$((SECONDS + 90))
+    until [ "$(version_there)" = 99.0.0 ]; do
+        (( SECONDS < deadline )) || { adb shell dumpsys activity activities | grep -a ResumedActivity; fail "update: it did not go in after Veylo was left"; }
+        sleep 2
+    done
+    adb exec-out screencap -p >"$out/android-$profile-updated.png"
+    adb logcat -b crash -c || true
+    start_app
+    sleep 8
+    check_running "update: the new version"
+    adb shell setprop debug.veylo_update_feed '""'
+    kill "$server" 2>/dev/null || true
+    rm -rf "$work"
+    echo "update: $before fetched 99.0.0 by itself, and was replaced once it was left"
+}
+
 wait_ready
 if [ -s "$(dirname "$apk")/player-tests" ] && [ "$profile" = phone ]; then
     echo "The player's own tests of the Android decoder"
@@ -340,5 +389,7 @@ if has "$look" "$(adb shell cmd overlay list 2>/dev/null | tr -d '\r' || true)";
 else
     echo "::notice::Android $profile: no overlay to change the system's look with; not tested"
 fi
+next=$(dirname "$apk")/veylo-ci-next.apk
+if [ "$profile" = tv ] && [ -s "$next" ]; then check_update "$next"; fi
 adb logcat -d >"$out/logcat-$profile.txt" 2>&1 || true
 echo "Android $profile: passed"

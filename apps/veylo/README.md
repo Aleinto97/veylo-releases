@@ -35,7 +35,7 @@ Hardware decoding is enabled by default. The player requests VA-API on Linux, Me
 
 ## Rendering
 
-The interface and the picture are drawn by the GPU on every platform. On Linux and LG televisions the window is Veylo's own (`crates/window`); elsewhere it is eframe's, with one of two renderers (`src/gpu.rs`):
+The interface and the picture are drawn by the GPU on every platform. On Linux, LG televisions and Android the window is Veylo's own (`crates/window`); on Windows and macOS it is eframe's, with one of two renderers (`src/gpu.rs`):
 
 | Platform | Default | Picture path |
 | --- | --- | --- |

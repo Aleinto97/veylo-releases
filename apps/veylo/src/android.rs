@@ -1,106 +1,43 @@
-//! NativeActivity entry point and private storage. No Java UI is involved: the activity is
-//! `dev.veylo.nativeapp.VeyloActivity` (android/java), a NativeActivity that also keeps the add-on
-//! link it was opened with. Also logcat, TV detection, in-app updates (VeyloUpdate.java) and links.
+//! The way in from `NativeActivity`, private storage, and what is asked of Java. No Java UI is
+//! involved: the activity is `dev.veylo.nativeapp.VeyloActivity` (android/java), a NativeActivity that
+//! also keeps the add-on link it was opened with. Also logcat, TV detection, in-app updates
+//! (VeyloUpdate.java) and links. The window itself is `crates/window`'s.
 use std::{
+    ffi::c_void,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        OnceLock,
     },
 };
 use veylo_base::error::{Context, Result};
-use winit::platform::android::activity::AndroidApp;
+use veylo_base::java::{self, Java, Object, Value};
+use veylo_window::android as window;
 static FILES: OnceLock<PathBuf> = OnceLock::new();
-/// The activity, kept for questions about its window (see `probe`) and JNI calls. There is one for
-/// the life of the process: VeyloActivity ends the process when it is destroyed.
-static APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 /// Bumped whenever immersive mode changes, or the window says that what the system draws over it
 /// did (the keyboard, the bars, the camera's side): cached window insets are asked again.
 static INSETS_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Where Android begins, before `android_main` (the manifest's `android.app.func_name`).
-///
-/// Android calls an activity "paused" as soon as another one has the focus, though it may well be
-/// seen: as the small window a film goes on in, beside another app, under a question of the
-/// system's. winit draws nothing from that word on: the small window stood still, or showed a corner
-/// of the picture, and nothing of the film was noted. So the word is kept back until the activity
-/// leaves the screen, which Android always tells next.
+/// Where Android begins (the manifest's `android.app.func_name`).
 ///
 /// # Safety
 /// Called by `NativeActivity` alone, on its main thread, with its own pointers.
 #[no_mangle]
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn Veylo_onCreate(
-    activity: *mut ndk_sys::ANativeActivity,
-    saved: *mut std::ffi::c_void,
-    size: usize,
-) {
-    extern "C" {
-        fn ANativeActivity_onCreate(
-            activity: *mut ndk_sys::ANativeActivity,
-            saved: *mut std::ffi::c_void,
-            size: usize,
-        );
-    }
-    // SAFETY: the entry point Android would have called itself, with what it was called with. It
-    // fills `callbacks`, which live as long as the activity and are read on this thread.
-    unsafe {
-        ANativeActivity_onCreate(activity, saved, size);
-        let told = &mut *(*activity).callbacks;
-        if let (Some(pause), Some(stop)) = (told.onPause, told.onStop) {
-            let _ = ON_PAUSE.set((pause, stop));
-            told.onPause = Some(pause_later);
-            told.onStop = Some(pause_and_stop);
-        }
-    }
+pub unsafe extern "C" fn Veylo_onCreate(activity: *mut c_void, _saved: *mut c_void, _size: usize) {
+    // SAFETY: what the caller says.
+    unsafe { window::begin(activity, main) };
 }
-type Told = unsafe extern "C" fn(*mut ndk_sys::ANativeActivity);
-static ON_PAUSE: OnceLock<(Told, Told)> = OnceLock::new();
-static PAUSED: AtomicBool = AtomicBool::new(false);
-unsafe extern "C" fn pause_later(_: *mut ndk_sys::ANativeActivity) {
-    PAUSED.store(true, Ordering::Relaxed);
-}
-unsafe extern "C" fn pause_and_stop(activity: *mut ndk_sys::ANativeActivity) {
-    let Some((pause, stop)) = ON_PAUSE.get() else {
-        return;
-    };
-    last_frame();
-    // SAFETY: android-activity's own callbacks, on the thread and with the activity they expect.
-    unsafe {
-        // (Seen again in between it goes on as if nothing had been said: `onResume` is told anyway.)
-        if PAUSED.swap(false, Ordering::Relaxed) {
-            pause(activity);
-        }
-        stop(activity);
-    }
-}
-
-/// Veylo leaves a television's screen: the pictures of its pages, up to 40 MB of a set that has little
-/// for anybody, go with one more frame, drawn while there is a surface to draw on.
-static LEAVING: AtomicBool = AtomicBool::new(false);
-fn last_frame() {
-    let Some(ctx) = LINK_WAKE.get().filter(|_| is_tv()) else {
-        return;
-    };
-    LEAVING.store(true, Ordering::Release);
-    ctx.request_repaint();
-    // Until it has begun: what comes next waits for the end of it by itself. (The activity is behind
-    // another one by now, and a frame is a matter of 16 ms.)
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    while LEAVING.load(Ordering::Acquire) && std::time::Instant::now() < end {
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
-    LEAVING.store(false, Ordering::Release);
-}
-/// Whether the frame that begins is that one, and lets all pictures go.
+/// Whether the frame that begins is the last one before Veylo leaves a television's screen: the
+/// pictures of its pages, up to 40 MB of a set that has little for anybody, go with it.
 pub fn leaves() -> bool {
-    LEAVING.swap(false, Ordering::AcqRel)
+    window::is_leaving()
 }
 
-#[no_mangle]
-fn android_main(app: AndroidApp) {
+/// On a thread of its own.
+fn main() {
     // Before anything else can fail: stdout/stderr (every `eprintln!`) and panics reach logcat.
     route_stdio_to_logcat();
-    let Some(dir) = app.internal_data_path() else {
+    let Some(dir) = window::files() else {
         log("Veylo can't start: Android gave it no private storage");
         return;
     };
@@ -110,19 +47,13 @@ fn android_main(app: AndroidApp) {
     // dir (/data/local/tmp) is not writable by apps and HOME is unset.
     veylo_player::io::set_cache_root(dir.join("cache"));
     let _ = FILES.set(dir);
-    *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
     log(concat!("Veylo ", env!("CARGO_PKG_VERSION"), " starting"));
-    crate::launch(eframe::NativeOptions {
-        android_app: Some(app),
-        ..Default::default()
-    });
+    window::draw_when_left(is_tv());
+    crate::launch();
 }
-fn current_app() -> Option<AndroidApp> {
-    APP.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-/// The activity has been handed over (JNI calls through `with_activity` can work).
+/// The activity has been handed over (what is asked of Java can work).
 pub(crate) fn activity_ready() -> bool {
-    APP.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    java::is_there()
 }
 pub fn files_dir() -> Result<PathBuf> {
     FILES.get().cloned().context("Activity storage unavailable")
@@ -252,51 +183,19 @@ pub fn is_tv() -> bool {
     }
     let characteristics = property(c"ro.build.characteristics")
         .is_some_and(|v| v.split(',').any(|c| c.trim() == "tv"));
-    let asked = with_activity(|env, activity| {
-        let service = env
-            .get_static_field(
-                jni_str!("android/content/Context"),
-                jni_str!("UI_MODE_SERVICE"),
-                jni_sig!("Ljava/lang/String;"),
-            )?
-            .l()?;
-        let ui_mode = env
-            .call_method(
-                activity,
-                jni_str!("getSystemService"),
-                jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                &[(&service).into()],
-            )?
-            .l()?;
+    let asked = java::with(|java| {
         // Configuration.UI_MODE_TYPE_TELEVISION
-        let television = !ui_mode.is_null()
-            && env
-                .call_method(
-                    &ui_mode,
-                    jni_str!("getCurrentModeType"),
-                    jni_sig!("()I"),
-                    &[],
-                )?
-                .i()?
-                == 4;
-        let pm = env
-            .call_method(
-                activity,
-                jni_str!("getPackageManager"),
-                jni_sig!("()Landroid/content/pm/PackageManager;"),
-                &[],
-            )?
-            .l()?;
-        let leanback = env.new_string("android.software.leanback")?;
-        let has_leanback = env
-            .call_method(
-                &pm,
-                jni_str!("hasSystemFeature"),
-                jni_sig!("(Ljava/lang/String;)Z"),
-                &[(&leanback).into()],
-            )?
-            .z()?;
-        Ok(television || has_leanback)
+        let mode = java.call(java.service("uimode")?, c"getCurrentModeType", c"()I", &[])?;
+        let kinds = c"()Landroid/content/pm/PackageManager;";
+        let has = java.call(java.activity()?, c"getPackageManager", kinds, &[])?;
+        let leanback = java.text("android.software.leanback")?;
+        let has = java.call(
+            has.object().context("no packages")?,
+            c"hasSystemFeature",
+            c"(Ljava/lang/String;)Z",
+            &[leanback.into()],
+        )?;
+        Ok(mode.int() == 4 || has.truth())
     });
     match asked {
         Ok(tv) => *TV.get_or_init(|| tv || characteristics),
@@ -310,31 +209,54 @@ pub fn is_tv() -> bool {
 /// Copies the APK into an installer session: call it off the UI thread (`spawn_blocking`).
 /// A failure after the hand-off arrives later through [`update_error`].
 pub fn install_update(apk: &Path) -> Result<String> {
-    with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloUpdate")?;
-        let path = env.new_string(apk.to_string_lossy())?;
-        let status = env
-            .call_static_method(
-                &cls,
-                jni_str!("install"),
-                jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)Ljava/lang/String;"),
-                &[activity.into(), (&path).into()],
-            )?
-            .l()?;
-        if status.is_null() {
-            return Err(jni::errors::Error::NullPtr("installer status"));
-        }
-        let status = env.cast_local::<jni::objects::JString>(status)?;
-        status.try_to_string(env)
+    java::with(|java| {
+        let class = java.own_class(UPDATE)?;
+        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)Ljava/lang/String;";
+        let with = [
+            java.activity()?.into(),
+            java.text(&apk.to_string_lossy())?.into(),
+        ];
+        let status = java.call_static(class, c"install", kinds, &with)?;
+        java.read_value(status)
+            .context("no status of the installer")
     })
     .map_err(|_| veylo_base::error!(tr!("Couldn't start Android's installer")))
 }
+
+/// Whether Android puts an update in without asking anybody.
+pub fn updates_quietly() -> bool {
+    let kinds = c"(Landroid/app/Activity;)Z";
+    ask_class(UPDATE, c"canBeQuiet", kinds, &[], |said| said.truth()).unwrap_or(false)
+}
+/// Has the APK ready, so that it only takes a word once Veylo is left. (Slow, as [`install_update`].)
+pub fn prepare_update(apk: &Path) -> Result<()> {
+    java::with(|java| {
+        let class = java.own_class(UPDATE)?;
+        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)V";
+        let with = [
+            java.activity()?.into(),
+            java.text(&apk.to_string_lossy())?.into(),
+        ];
+        java.call_static(class, c"prepare", kinds, &with)?;
+        Ok(())
+    })
+    .map_err(|_| veylo_base::error!(tr!("Couldn't start Android's installer")))
+}
+/// A film was opened or closed.
+pub fn update_minds_film(is: bool) {
+    let _ = java::with(|java| {
+        let class = java.own_class(UPDATE)?;
+        java.call_static(class, c"hasFilm", c"(Z)V", &[is.into()])?;
+        Ok(())
+    });
+}
+const UPDATE: &str = "dev.veylo.nativeapp.VeyloUpdate";
 
 /// How the last update ended after it was handed to Android, once; None while nothing went wrong.
 /// The viewer said no (`Some(None)`), or the installer refused it, or its question could not be
 /// shown: why, in plain words, never a path or URL. Poll it while an update is in progress.
 pub fn update_error() -> Option<Option<String>> {
-    let said = take_static_string("dev.veylo.nativeapp.VeyloUpdate", jni_str!("takeError"))?;
+    let said = take_static_string(UPDATE, c"takeError")?;
     if said.is_empty() {
         return Some(None);
     }
@@ -351,7 +273,7 @@ pub fn update_error() -> Option<Option<String>> {
 /// (VeyloActivity keeps the latest). None when there is none. Never log it: an add-on link can
 /// carry a key. Cheap enough to poll a few times a second, e.g. on every resume.
 pub fn launch_link() -> Option<String> {
-    let link = take_static_string("dev.veylo.nativeapp.VeyloActivity", jni_str!("takeLink"))?;
+    let link = take_static_string("dev.veylo.nativeapp.VeyloActivity", c"takeLink")?;
     let (scheme, _) = link.split_once(':')?;
     (scheme.eq_ignore_ascii_case("stremio") || scheme.eq_ignore_ascii_case("veylo")).then_some(link)
 }
@@ -394,35 +316,21 @@ pub fn wake_on_links(ctx: &egui::Context) {
     if LINK_WAKE.set(ctx.clone()).is_err() {
         return;
     }
-    let registered = with_activity(|env, activity| {
-        let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloActivity")?;
-        // SAFETY: each is a static native method's function, `()V`: they take the JNIEnv and
+    let registered = java::with(|java| {
+        let class = java.own_class("dev.veylo.nativeapp.VeyloActivity")?;
+        // SAFETY: each is a static native method's function, `()V`: they take Java's table and
         // the class and return nothing.
-        let methods = unsafe {
-            [
-                jni::NativeMethod::from_raw_parts(
-                    jni_str!("linkArrived"),
-                    jni_str!("()V"),
-                    wake as *mut std::ffi::c_void,
-                ),
-                jni::NativeMethod::from_raw_parts(
-                    jni_str!("saveNow"),
-                    jni_str!("()V"),
-                    save_now as *mut std::ffi::c_void,
-                ),
-                jni::NativeMethod::from_raw_parts(
-                    jni_str!("insetsChanged"),
-                    jni_str!("()V"),
-                    insets_changed as *mut std::ffi::c_void,
-                ),
-                jni::NativeMethod::from_raw_parts(
-                    jni_str!("giveBack"),
-                    jni_str!("()V"),
-                    give_back as *mut std::ffi::c_void,
-                ),
-            ]
-        };
-        unsafe { env.register_native_methods(&class, &methods) }
+        unsafe {
+            java.register(
+                class,
+                &[
+                    (c"linkArrived", c"()V", wake as *const c_void),
+                    (c"saveNow", c"()V", save_now as *const c_void),
+                    (c"insetsChanged", c"()V", insets_changed as *const c_void),
+                    (c"giveBack", c"()V", give_back as *const c_void),
+                ],
+            )
+        }
     });
     if let Err(e) = registered {
         eprintln!("Links reaching the running app wait for the next frame: {e:#}");
@@ -436,30 +344,34 @@ extern "system" fn save_now(_env: *mut std::ffi::c_void, _class: *mut std::ffi::
 }
 
 /// Call `static String name()` on one of the app's classes, None when it returns null or fails.
-pub(crate) fn take_static_string(
-    class: &str,
-    name: &'static jni::strings::JNIStr,
-) -> Option<String> {
-    with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, class)?;
-        let obj = env
-            .call_static_method(&cls, name, jni_sig!("()Ljava/lang/String;"), &[])?
-            .l()?;
-        if obj.is_null() {
-            return Ok(None);
-        }
-        let text = env.cast_local::<jni::objects::JString>(obj)?;
-        Ok(Some(text.try_to_string(env)?))
+pub(crate) fn take_static_string(class: &str, name: &std::ffi::CStr) -> Option<String> {
+    java::with(|java| {
+        let class = java.own_class(class)?;
+        let said = java.call_static(class, name, c"()Ljava/lang/String;", &[])?;
+        Ok(java.read_value(said))
     })
     .ok()
     .flatten()
 }
+/// Calls a static method of one of the app's classes that takes the activity first, and `with` after it.
+fn ask_class<T>(
+    class: &str,
+    name: &std::ffi::CStr,
+    kinds: &std::ffi::CStr,
+    with: &[Value<'_>],
+    what: impl FnOnce(Value<'_>) -> T,
+) -> Result<T> {
+    java::with(|java| {
+        let class = java.own_class(class)?;
+        let mut all = vec![java.activity()?.into()];
+        all.extend_from_slice(with);
+        Ok(what(java.call_static(class, name, kinds, &all)?))
+    })
+}
+const ACCOUNT: &str = "dev.veylo.nativeapp.VeyloAccount";
 /// NativeActivity's content rect (left, top, right, bottom in pixels; zero until known).
 pub fn content_rect() -> (i32, i32, i32, i32) {
-    current_app().map_or((0, 0, 0, 0), |app| {
-        let r = app.content_rect();
-        (r.left, r.top, r.right, r.bottom)
-    })
+    window::content_rect().into()
 }
 /// Everything `insets::resolve` needs about the window. JNI failures (the decor view not
 /// attached yet, a missing method on an old release) leave that part empty.
@@ -469,74 +381,38 @@ pub fn probe(window: (i32, i32), content: (i32, i32, i32, i32)) -> crate::insets
         content,
         ..Default::default()
     };
-    let Some(app) = current_app() else {
-        return probe;
-    };
-    let vm_ptr = app.vm_as_ptr();
-    let activity = app.activity_as_ptr();
-    if vm_ptr.is_null() || activity.is_null() {
-        return probe;
-    }
-    // SAFETY: android-activity hands out the process's JavaVM, valid for its lifetime.
-    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr.cast()) };
-    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        probe.sdk = env
-            .get_static_field(
-                jni_str!("android/os/Build$VERSION"),
-                jni_str!("SDK_INT"),
-                jni_sig!("I"),
-            )?
-            .i()?;
-        // SAFETY: `activity` is NativeActivity's global reference to the Java activity,
-        // alive while the app runs. A local reference is made from it, so the wrapper
-        // owns only what it is given; `ManuallyDrop` keeps the global one untouched.
-        let global =
-            std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(env, activity.cast()) });
-        let activity = env.new_local_ref(&*global)?;
-        probe.bars = bar_dimensions(env, &activity);
-        let told = window_insets(env, &activity, probe.sdk).ok().flatten();
+    let _ = java::with(|java| {
+        let version = java.class(c"android/os/Build$VERSION")?;
+        probe.sdk = java.static_number(version, c"SDK_INT")?;
+        let activity = java.activity()?;
+        probe.bars = bar_dimensions(java, activity);
+        let told = window_insets(java, activity, probe.sdk).ok().flatten();
         (probe.reported, probe.keyboard) =
             told.map_or((None, None), |(bars, keys)| (Some(bars), keys));
         Ok(())
     });
     probe
 }
-use jni::{jni_sig, jni_str, objects::JObject, Env};
 /// The framework's own status and navigation bar heights, (0, 0) where unknown.
-fn bar_dimensions(env: &mut Env, activity: &JObject) -> (i32, i32) {
-    let mut size = |name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
-        let res = env
-            .call_method(
-                activity,
-                jni_str!("getResources"),
-                jni_sig!("()Landroid/content/res/Resources;"),
-                &[],
-            )?
-            .l()?;
-        let name = env.new_string(name.to_str())?;
-        let kind = env.new_string("dimen")?;
-        let pkg = env.new_string("android")?;
-        let id = env
-            .call_method(
-                &res,
-                jni_str!("getIdentifier"),
-                jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
-                &[(&name).into(), (&kind).into(), (&pkg).into()],
-            )?
-            .i()?;
+fn bar_dimensions(java: Java<'_>, activity: Object<'_>) -> (i32, i32) {
+    let size = |name: &str| -> Result<i32> {
+        let kinds = c"()Landroid/content/res/Resources;";
+        let all = java.call(activity, c"getResources", kinds, &[])?.object();
+        let all = all.context("no resources")?;
+        let words = [java.text(name)?, java.text("dimen")?, java.text("android")?];
+        let kinds = c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I";
+        let id = java
+            .call(all, c"getIdentifier", kinds, &words.map(Value::from))?
+            .int();
         if id == 0 {
             return Ok(0);
         }
-        env.call_method(
-            &res,
-            jni_str!("getDimensionPixelSize"),
-            jni_sig!("(I)I"),
-            &[id.into()],
-        )?
-        .i()
+        Ok(java
+            .call(all, c"getDimensionPixelSize", c"(I)I", &[id.into()])?
+            .int())
     };
-    let status = size(jni_str!("status_bar_height")).unwrap_or(0);
-    let nav = size(jni_str!("navigation_bar_height")).unwrap_or(0);
+    let status = size("status_bar_height").unwrap_or(0);
+    let nav = size("navigation_bar_height").unwrap_or(0);
     (status, nav)
 }
 /// The decor view's root insets for the system bars and the display cutout: relative to
@@ -544,99 +420,60 @@ fn bar_dimensions(env: &mut Env, activity: &JObject) -> (i32, i32) {
 /// on-screen keyboard covers, where that is told apart (Android 11 on). `None` while the view is
 /// not attached.
 fn window_insets(
-    env: &mut Env,
-    activity: &JObject,
+    java: Java<'_>,
+    activity: Object<'_>,
     sdk: i32,
-) -> jni::errors::Result<Option<(crate::insets::PxInsets, Option<i32>)>> {
-    let window = env
-        .call_method(
-            activity,
-            jni_str!("getWindow"),
-            jni_sig!("()Landroid/view/Window;"),
-            &[],
-        )?
-        .l()?;
-    if window.is_null() {
+) -> Result<Option<(crate::insets::PxInsets, Option<i32>)>> {
+    let kinds = c"()Landroid/view/Window;";
+    let Some(window) = java.call(activity, c"getWindow", kinds, &[])?.object() else {
         return Ok(None);
-    }
+    };
     // `peekDecorView` never builds the view hierarchy (this is not the UI thread).
-    let decor = env
-        .call_method(
-            &window,
-            jni_str!("peekDecorView"),
-            jni_sig!("()Landroid/view/View;"),
-            &[],
-        )?
-        .l()?;
-    if decor.is_null() {
+    let kinds = c"()Landroid/view/View;";
+    let Some(decor) = java.call(window, c"peekDecorView", kinds, &[])?.object() else {
         return Ok(None);
-    }
-    let insets = env
-        .call_method(
-            &decor,
-            jni_str!("getRootWindowInsets"),
-            jni_sig!("()Landroid/view/WindowInsets;"),
-            &[],
-        )?
-        .l()?;
-    if insets.is_null() {
+    };
+    let kinds = c"()Landroid/view/WindowInsets;";
+    let Some(insets) = java
+        .call(decor, c"getRootWindowInsets", kinds, &[])?
+        .object()
+    else {
         return Ok(None);
-    }
+    };
     if sdk >= 30 {
-        let ty = |env: &mut Env, name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
-            env.call_static_method(
-                jni_str!("android/view/WindowInsets$Type"),
-                name,
-                jni_sig!("()I"),
-                &[],
-            )?
-            .i()
+        let all = java.class(c"android/view/WindowInsets$Type")?;
+        let ty = |name| {
+            Ok::<i32, veylo_base::error::Error>(java.call_static(all, name, c"()I", &[])?.int())
         };
-        let bars = ty(env, jni_str!("systemBars"))? | ty(env, jni_str!("displayCutout"))?;
-        let keyboard = ty(env, jni_str!("ime"))?;
-        let mut of = |types: i32| -> jni::errors::Result<Option<crate::insets::PxInsets>> {
-            let box_ = env
-                .call_method(
-                    &insets,
-                    jni_str!("getInsets"),
-                    jni_sig!("(I)Landroid/graphics/Insets;"),
-                    &[types.into()],
-                )?
-                .l()?;
-            if box_.is_null() {
+        let bars = ty(c"systemBars")? | ty(c"displayCutout")?;
+        let keyboard = ty(c"ime")?;
+        let of = |types: i32| -> Result<Option<crate::insets::PxInsets>> {
+            let kinds = c"(I)Landroid/graphics/Insets;";
+            let Some(sides) = java
+                .call(insets, c"getInsets", kinds, &[types.into()])?
+                .object()
+            else {
                 return Ok(None);
-            }
-            let mut edge = |name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
-                env.get_field(&box_, name, jni_sig!("I"))?.i()
             };
             Ok(Some(crate::insets::PxInsets {
-                top: edge(jni_str!("top"))?,
-                bottom: edge(jni_str!("bottom"))?,
-                left: edge(jni_str!("left"))?,
-                right: edge(jni_str!("right"))?,
+                top: java.number(sides, c"top")?,
+                bottom: java.number(sides, c"bottom")?,
+                left: java.number(sides, c"left")?,
+                right: java.number(sides, c"right")?,
             }))
         };
         // (Nothing of a keyboard that is away.)
         let (bars, keyboard) = (of(bars)?, of(keyboard)?.map(|k| k.bottom));
         Ok(bars.map(|bars| (bars, keyboard)))
     } else {
-        let mut edge = |name: &'static jni::strings::JNIStr| -> jni::errors::Result<i32> {
-            env.call_method(&insets, name, jni_sig!("()I"), &[])?.i()
-        };
-        let (top, bottom) = (
-            edge(jni_str!("getSystemWindowInsetTop"))?,
-            // (The keyboard is in the other one while it is up.)
-            edge(jni_str!("getStableInsetBottom"))?,
-        );
-        let (left, right) = (
-            edge(jni_str!("getSystemWindowInsetLeft"))?,
-            edge(jni_str!("getSystemWindowInsetRight"))?,
-        );
+        let edge =
+            |name| Ok::<i32, veylo_base::error::Error>(java.call(insets, name, c"()I", &[])?.int());
         let bars = crate::insets::PxInsets {
-            top,
-            bottom,
-            left,
-            right,
+            top: edge(c"getSystemWindowInsetTop")?,
+            // (The keyboard is in the other one while it is up.)
+            bottom: edge(c"getStableInsetBottom")?,
+            left: edge(c"getSystemWindowInsetLeft")?,
+            right: edge(c"getSystemWindowInsetRight")?,
         };
         Ok(Some((bars, None)))
     }
@@ -649,304 +486,59 @@ pub fn open_url(url: &str) -> Result<()> {
         crate::account::browser_url_ok(url),
         tr!("Not a web address")
     );
-    with_activity(|env, activity| {
-        let text = env.new_string(url)?;
-        let uri = env
-            .call_static_method(
-                jni_str!("android/net/Uri"),
-                jni_str!("parse"),
-                jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
-                &[(&text).into()],
-            )?
-            .l()?;
-        let view = env
-            .get_static_field(
-                jni_str!("android/content/Intent"),
-                jni_str!("ACTION_VIEW"),
-                jni_sig!("Ljava/lang/String;"),
-            )?
-            .l()?;
-        let intent = env.new_object(
-            jni_str!("android/content/Intent"),
-            jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
-            &[(&view).into(), (&uri).into()],
+    java::with(|java| {
+        let kinds = c"(Ljava/lang/String;)Landroid/net/Uri;";
+        let with = [java.text(url)?.into()];
+        let uri = java.call_static(java.class(c"android/net/Uri")?, c"parse", kinds, &with)?;
+        let view = java.text("android.intent.action.VIEW")?;
+        let intent = java.make(
+            java.class(c"android/content/Intent")?,
+            c"(Ljava/lang/String;Landroid/net/Uri;)V",
+            &[view.into(), uri],
         )?;
-        let new_task = env
-            .get_static_field(
-                jni_str!("android/content/Intent"),
-                jni_str!("FLAG_ACTIVITY_NEW_TASK"),
-                jni_sig!("I"),
-            )?
-            .i()?;
-        env.call_method(
-            &intent,
-            jni_str!("addFlags"),
-            jni_sig!("(I)Landroid/content/Intent;"),
-            &[new_task.into()],
-        )?;
-        env.call_method(
-            activity,
-            jni_str!("startActivity"),
-            jni_sig!("(Landroid/content/Intent;)V"),
-            &[(&intent).into()],
-        )?;
+        // `Intent.FLAG_ACTIVITY_NEW_TASK`
+        let kinds = c"(I)Landroid/content/Intent;";
+        java.call(intent, c"addFlags", kinds, &[0x1000_0000.into()])?;
+        let kinds = c"(Landroid/content/Intent;)V";
+        java.call(java.activity()?, c"startActivity", kinds, &[intent.into()])?;
         Ok(())
     })
     .map_err(|_| veylo_base::error!(tr!("No browser could open the page")))
 }
 
-/// Run a JNI block with the NativeActivity's local reference, clearing any Java exception on error.
-pub(crate) fn with_activity<T>(
-    f: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> jni::errors::Result<T>,
-) -> Result<T> {
-    let app = current_app().context("Activity unavailable")?;
-    let vm_ptr = app.vm_as_ptr();
-    let activity = app.activity_as_ptr();
-    veylo_base::ensure!(
-        !vm_ptr.is_null() && !activity.is_null(),
-        "Activity unavailable"
-    );
-    // SAFETY: android-activity hands out the process's JavaVM, valid for its lifetime.
-    let vm = unsafe { jni::JavaVM::from_raw(vm_ptr.cast()) };
-    vm.attach_current_thread(|env| -> jni::errors::Result<T> {
-        let out = (|| -> jni::errors::Result<T> {
-            // SAFETY: as in `probe`: a local reference is made from NativeActivity's global one,
-            // which `ManuallyDrop` leaves untouched.
-            let global =
-                std::mem::ManuallyDrop::new(unsafe { JObject::from_raw(env, activity.cast()) });
-            let activity = env.new_local_ref(&*global)?;
-            f(env, &activity)
-        })();
-        if out.is_err() && env.exception_check() {
-            env.exception_clear();
-        }
-        out
-    })
-    .map_err(|_| veylo_base::error!("Android system call failed"))
-}
-
 /// Writes a file into Downloads, where the viewer finds it. Where it is there.
 pub fn save_to_downloads(name: &str, kind: &str, data: &[u8]) -> Result<String> {
-    let place = with_activity(|env, activity| {
-        let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloFiles")?;
-        let (name, kind) = (env.new_string(name)?, env.new_string(kind)?);
-        let data = env.byte_array_from_slice(data)?;
-        let place = env
-            .call_static_method(
-                &class,
-                jni_str!("saveToDownloads"),
-                jni_sig!(
-                    "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;"
-                ),
-                &[activity.into(), (&name).into(), (&kind).into(), (&data).into()],
-            )?
-            .l()?;
-        if place.is_null() {
-            return Ok(None);
-        }
-        let place = env.cast_local::<jni::objects::JString>(place)?;
-        Ok(Some(place.try_to_string(env)?))
+    let place = java::with(|java| {
+        let class = java.own_class("dev.veylo.nativeapp.VeyloFiles")?;
+        let kinds =
+            c"(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;";
+        let with = [
+            java.activity()?,
+            java.text(name)?,
+            java.text(kind)?,
+            java.bytes(data)?,
+        ];
+        let with = with.map(Value::from);
+        let place = java.call_static(class, c"saveToDownloads", kinds, &with)?;
+        Ok(java.read_value(place))
     })?;
     place.context(tr!("Couldn't write the file"))
 }
 /// Opens Android's file picker; false where there is none. What was picked comes as
 /// [`picked_file`].
 pub fn pick_file() -> bool {
-    with_activity(|env, activity| {
-        let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloFiles")?;
-        env.call_static_method(
-            &class,
-            jni_str!("pick"),
-            jni_sig!("(Landroid/app/Activity;)Z"),
-            &[activity.into()],
-        )?
-        .z()
+    let files = "dev.veylo.nativeapp.VeyloFiles";
+    ask_class(files, c"pick", c"(Landroid/app/Activity;)Z", &[], |said| {
+        said.truth()
     })
     .unwrap_or(false)
 }
 /// Veylo's copy of the file picked last, once.
 pub fn picked_file() -> Option<PathBuf> {
-    take_static_string("dev.veylo.nativeapp.VeyloFiles", jni_str!("takePicked")).map(Into::into)
+    take_static_string("dev.veylo.nativeapp.VeyloFiles", c"takePicked").map(Into::into)
 }
 
-/// Copy plain text to Android's system clipboard via `ClipboardManager`. Marked as sensitive:
-/// Recovery Keys and add-on links pass through here, and Android would show them in a preview.
-pub fn copy_text(label: &str, text: &str) -> Result<()> {
-    with_activity(|env, activity| {
-        let service = env
-            .get_static_field(
-                jni_str!("android/content/Context"),
-                jni_str!("CLIPBOARD_SERVICE"),
-                jni_sig!("Ljava/lang/String;"),
-            )?
-            .l()?;
-        let clipboard = env
-            .call_method(
-                activity,
-                jni_str!("getSystemService"),
-                jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                &[(&service).into()],
-            )?
-            .l()?;
-        if clipboard.is_null() {
-            return Err(jni::errors::Error::NullPtr("ClipboardManager unavailable"));
-        }
-        let jlabel = env.new_string(label)?;
-        let jtext = env.new_string(text)?;
-        let clip = env
-            .call_static_method(
-                jni_str!("android/content/ClipData"),
-                jni_str!("newPlainText"),
-                jni_sig!(
-                    "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"
-                ),
-                &[(&jlabel).into(), (&jtext).into()],
-            )?
-            .l()?;
-        let about = env
-            .call_method(
-                &clip,
-                jni_str!("getDescription"),
-                jni_sig!("()Landroid/content/ClipDescription;"),
-                &[],
-            )?
-            .l()?;
-        let marks = env.new_object(
-            jni_str!("android/os/PersistableBundle"),
-            jni_sig!("()V"),
-            &[],
-        )?;
-        // (`ClipDescription.EXTRA_IS_SENSITIVE`, by its value: the name is Android 13's.)
-        let sensitive = env.new_string("android.content.extra.IS_SENSITIVE")?;
-        env.call_method(
-            &marks,
-            jni_str!("putBoolean"),
-            jni_sig!("(Ljava/lang/String;Z)V"),
-            &[(&sensitive).into(), true.into()],
-        )?;
-        env.call_method(
-            &about,
-            jni_str!("setExtras"),
-            jni_sig!("(Landroid/os/PersistableBundle;)V"),
-            &[(&marks).into()],
-        )?;
-        env.call_method(
-            &clipboard,
-            jni_str!("setPrimaryClip"),
-            jni_sig!("(Landroid/content/ClipData;)V"),
-            &[(&clip).into()],
-        )?;
-        Ok(())
-    })
-}
-
-/// Read plain text from Android's system clipboard via `ClipboardManager`, if any.
-pub fn paste_text() -> Result<Option<String>> {
-    with_activity(|env, activity| {
-        let service = env
-            .get_static_field(
-                jni_str!("android/content/Context"),
-                jni_str!("CLIPBOARD_SERVICE"),
-                jni_sig!("Ljava/lang/String;"),
-            )?
-            .l()?;
-        let clipboard = env
-            .call_method(
-                activity,
-                jni_str!("getSystemService"),
-                jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                &[(&service).into()],
-            )?
-            .l()?;
-        if clipboard.is_null() {
-            return Ok(None);
-        }
-        let has = env
-            .call_method(&clipboard, jni_str!("hasPrimaryClip"), jni_sig!("()Z"), &[])?
-            .z()?;
-        if !has {
-            return Ok(None);
-        }
-        let clip = env
-            .call_method(
-                &clipboard,
-                jni_str!("getPrimaryClip"),
-                jni_sig!("()Landroid/content/ClipData;"),
-                &[],
-            )?
-            .l()?;
-        if clip.is_null() {
-            return Ok(None);
-        }
-        let count = env
-            .call_method(&clip, jni_str!("getItemCount"), jni_sig!("()I"), &[])?
-            .i()?;
-        if count <= 0 {
-            return Ok(None);
-        }
-        let item = env
-            .call_method(
-                &clip,
-                jni_str!("getItemAt"),
-                jni_sig!("(I)Landroid/content/ClipData$Item;"),
-                &[0i32.into()],
-            )?
-            .l()?;
-        if item.is_null() {
-            return Ok(None);
-        }
-        let chars = env
-            .call_method(
-                &item,
-                jni_str!("coerceToText"),
-                jni_sig!("(Landroid/content/Context;)Ljava/lang/CharSequence;"),
-                &[activity.into()],
-            )?
-            .l()?;
-        if chars.is_null() {
-            return Ok(None);
-        }
-        let text_obj = env
-            .call_method(
-                &chars,
-                jni_str!("toString"),
-                jni_sig!("()Ljava/lang/String;"),
-                &[],
-            )?
-            .l()?;
-        if text_obj.is_null() {
-            return Ok(None);
-        }
-        let jstr = env.cast_local::<jni::objects::JString>(text_obj)?;
-        Ok(Some(jstr.try_to_string(env)?))
-    })
-}
-/// Load an app class bundled in `classes.dex` using the Activity's class loader (system
-/// `FindClass` from native threads only searches boot classes).
-pub(crate) fn load_app_class<'local>(
-    env: &mut Env<'local>,
-    activity: &JObject<'_>,
-    name: &str,
-) -> jni::errors::Result<jni::objects::JClass<'local>> {
-    let loader = env
-        .call_method(
-            activity,
-            jni_str!("getClassLoader"),
-            jni_sig!("()Ljava/lang/ClassLoader;"),
-            &[],
-        )?
-        .l()?;
-    let jname = env.new_string(name)?;
-    let cls_obj = env
-        .call_method(
-            &loader,
-            jni_str!("loadClass"),
-            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-            &[(&jname).into()],
-        )?
-        .l()?;
-    env.cast_local::<jni::objects::JClass>(cls_obj)
-}
+pub use window::{copy as copy_text, paste as paste_text};
 
 pub fn insets_epoch() -> u64 {
     INSETS_EPOCH.load(Ordering::Relaxed)
@@ -960,6 +552,8 @@ pub mod film {
     use std::sync::Mutex;
     use std::time::Instant;
     use veylo_player::engine::EngineState;
+
+    const PLAYBACK: &str = "dev.veylo.nativeapp.VeyloPlayback";
 
     /// The films in a player, and those of them that play: of two sessions the older one ends
     /// after the newer has begun.
@@ -1116,12 +710,7 @@ pub mod film {
         }
     }
 
-    extern "system" fn wished(
-        _env: *mut std::ffi::c_void,
-        _class: *mut std::ffi::c_void,
-        what: jni::sys::jint,
-        at: jni::sys::jlong,
-    ) {
+    extern "system" fn wished(_table: *mut c_void, _class: *mut c_void, what: i32, at: i64) {
         let asked = match what {
             1 | 2 => {
                 println!(
@@ -1153,26 +742,15 @@ pub mod film {
 
     fn tell(state: u32) {
         static LINKED: AtomicBool = AtomicBool::new(false);
-        let told = with_activity(|env, activity| {
-            let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloPlayback")?;
+        let told = java::with(|java| {
+            let class = java.own_class(PLAYBACK)?;
             if !LINKED.swap(true, Ordering::AcqRel) {
-                // SAFETY: a static native method's function, `(IJ)V`: the JNIEnv, the class, an int
+                // SAFETY: a static native method's function, `(IJ)V`: Java's table, the class, an int
                 // and a long, and nothing back; it lives as long as the library.
-                unsafe {
-                    let wish = jni::NativeMethod::from_raw_parts(
-                        jni_str!("wish"),
-                        jni_str!("(IJ)V"),
-                        wished as *mut std::ffi::c_void,
-                    );
-                    env.register_native_methods(&class, &[wish])?;
-                }
+                unsafe { java.register(class, &[(c"wish", c"(IJ)V", wished as *const c_void)])? };
             }
-            env.call_static_method(
-                &class,
-                jni_str!("film"),
-                jni_sig!("(Landroid/app/Activity;I)V"),
-                &[activity.into(), (state as i32).into()],
-            )?;
+            let with = [java.activity()?.into(), (state as i32).into()];
+            java.call_static(class, c"film", c"(Landroid/app/Activity;I)V", &with)?;
             Ok(())
         });
         if let Err(e) = told {
@@ -1182,25 +760,20 @@ pub mod film {
 
     fn about(title: &str, now: About) {
         let (line, next) = BESIDE.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let told = with_activity(|env, activity| {
-            let class = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloPlayback")?;
-            let title = env.new_string(title)?;
-            let line = env.new_string(line)?;
-            env.call_static_method(
-                &class,
-                jni_str!("about"),
-                jni_sig!("(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;JJZFZ)V"),
-                &[
-                    activity.into(),
-                    (&title).into(),
-                    (&line).into(),
-                    ((now.at * 1000.) as i64).into(),
-                    ((now.length * 1000.) as i64).into(),
-                    now.plays.into(),
-                    (now.speed as f32).into(),
-                    next.into(),
-                ],
-            )?;
+        let told = java::with(|java| {
+            let class = java.own_class(PLAYBACK)?;
+            let with = [
+                java.activity()?.into(),
+                java.text(title)?.into(),
+                java.text(&line)?.into(),
+                ((now.at * 1000.) as i64).into(),
+                ((now.length * 1000.) as i64).into(),
+                now.plays.into(),
+                (now.speed as f32).into(),
+                next.into(),
+            ];
+            let kinds = c"(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;JJZFZ)V";
+            java.call_static(class, c"about", kinds, &with)?;
             Ok(())
         });
         if let Err(e) = told {
@@ -1213,49 +786,27 @@ pub mod film {
 /// edge-to-edge system bars on exit).
 pub fn set_immersive(on: bool) {
     INSETS_EPOCH.fetch_add(1, Ordering::Relaxed);
-    let _ = with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloAccount")?;
-        env.call_static_method(
-            &cls,
-            jni_str!("setImmersive"),
-            jni_sig!("(Landroid/app/Activity;Z)V"),
-            &[activity.into(), on.into()],
-        )?;
-        Ok(())
-    });
+    let kinds = c"(Landroid/app/Activity;Z)V";
+    let _ = ask_class(ACCOUNT, c"setImmersive", kinds, &[on.into()], |_| ());
 }
 
 /// Whether this Android device supports Picture-in-Picture (cached once per process).
 pub fn pip_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        with_activity(|env, activity| {
-            let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloAccount")?;
-            env.call_static_method(
-                &cls,
-                jni_str!("isPipSupported"),
-                jni_sig!("(Landroid/app/Activity;)Z"),
-                &[activity.into()],
-            )?
-            .z()
-        })
-        .unwrap_or(false)
+        let kinds = c"(Landroid/app/Activity;)Z";
+        ask_class(ACCOUNT, c"isPipSupported", kinds, &[], |said| said.truth()).unwrap_or(false)
     })
 }
 
 /// Says something in a line of the system's own, and waits until it was there to be read: Veylo is
 /// about to end, and before Android 11 the line would go with it.
 pub fn toast(text: &str) {
-    let said = with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloActivity")?;
-        let text = env.new_string(text)?;
-        env.call_static_method(
-            &cls,
-            jni_str!("toast"),
-            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
-            &[activity.into(), (&text).into()],
-        )?;
-        Ok(())
+    let said = java::with(|java| {
+        let class = java.own_class("dev.veylo.nativeapp.VeyloActivity")?;
+        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)V";
+        let with = [java.activity()?.into(), java.text(text)?.into()];
+        java.call_static(class, c"toast", kinds, &with).map(|_| ())
     });
     if said.is_ok() {
         std::thread::sleep(std::time::Duration::from_millis(3500));
@@ -1264,119 +815,60 @@ pub fn toast(text: &str) {
 
 /// Request Picture-in-Picture mode for the activity with the video's aspect ratio `num:den`.
 pub fn enter_pip(num: i32, den: i32) -> bool {
-    with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloAccount")?;
-        env.call_static_method(
-            &cls,
-            jni_str!("enterPip"),
-            jni_sig!("(Landroid/app/Activity;II)Z"),
-            &[activity.into(), num.into(), den.into()],
-        )?
-        .z()
-    })
-    .unwrap_or(false)
+    let kinds = c"(Landroid/app/Activity;II)Z";
+    let shape = [num.into(), den.into()];
+    ask_class(ACCOUNT, c"enterPip", kinds, &shape, |said| said.truth()).unwrap_or(false)
 }
 
 /// Keep Android 12+ auto-enter PiP parameters synced with playback state.
 pub fn update_pip(playing: bool, num: i32, den: i32) {
-    let _ = with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloAccount")?;
-        env.call_static_method(
-            &cls,
-            jni_str!("updatePip"),
-            jni_sig!("(Landroid/app/Activity;ZII)V"),
-            &[activity.into(), playing.into(), num.into(), den.into()],
-        )?;
-        Ok(())
-    });
+    let kinds = c"(Landroid/app/Activity;ZII)V";
+    let now = [playing.into(), num.into(), den.into()];
+    let _ = ask_class(ACCOUNT, c"updatePip", kinds, &now, |_| ());
 }
 
 /// Whether the activity is currently displayed inside a Picture-in-Picture window.
 pub fn is_in_pip() -> bool {
-    with_activity(|env, activity| {
-        env.call_method(
-            activity,
-            jni_str!("isInPictureInPictureMode"),
-            jni_sig!("()Z"),
-            &[],
-        )?
-        .z()
+    java::with(|java| {
+        let is_small = java.call(java.activity()?, c"isInPictureInPictureMode", c"()Z", &[])?;
+        Ok(is_small.truth())
     })
     .unwrap_or(false)
 }
 
 /// The network in use is paid by what comes over it: mobile data, or a Wi-Fi said to be so.
 pub fn is_metered() -> bool {
-    with_activity(|env, activity| {
-        let service = env.new_string("connectivity")?;
-        let manager = env
-            .call_method(
-                activity,
-                jni_str!("getSystemService"),
-                jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
-                &[(&service).into()],
-            )?
-            .l()?;
-        env.call_method(
-            &manager,
-            jni_str!("isActiveNetworkMetered"),
-            jni_sig!("()Z"),
-            &[],
-        )?
-        .z()
+    java::with(|java| {
+        let network = java.service("connectivity")?;
+        Ok(java
+            .call(network, c"isActiveNetworkMetered", c"()Z", &[])?
+            .truth())
     })
     .unwrap_or(false)
 }
-
 /// Send Veylo to the background, as Android's own Back does at the bottom of an app's
 /// history (the remote's Back on the television's Home).
 pub fn move_to_back() {
-    let _ = with_activity(|env, activity| {
-        env.call_method(
-            activity,
-            jni_str!("moveTaskToBack"),
-            jni_sig!("(Z)Z"),
-            &[true.into()],
-        )?
-        .z()
+    let _ = java::with(|java| {
+        java.call(java.activity()?, c"moveTaskToBack", c"(Z)Z", &[true.into()])
+            .map(|_| ())
     });
 }
 
 /// Start Android's native Google account sheet (`dev.veylo.nativeapp.VeyloAccount`, backed by
 /// platform CredentialManager on Android 14+). The answer is polled via `account_result()`.
 pub fn google_id_token(web_client: &str) -> Result<()> {
-    with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloAccount")?;
-        let jclient = env.new_string(web_client)?;
-        env.call_static_method(
-            &cls,
-            jni_str!("signInWithGoogle"),
-            jni_sig!("(Landroid/app/Activity;Ljava/lang/String;)V"),
-            &[activity.into(), (&jclient).into()],
-        )?;
-        Ok(())
+    java::with(|java| {
+        let class = java.own_class(ACCOUNT)?;
+        let kinds = c"(Landroid/app/Activity;Ljava/lang/String;)V";
+        let with = [java.activity()?.into(), java.text(web_client)?.into()];
+        java.call_static(class, c"signInWithGoogle", kinds, &with)
+            .map(|_| ())
     })
 }
 /// Take the pending result from `VeyloAccount` (`token:...`, `cancel:`, `fallback:...`, `error:...`).
 pub fn account_result() -> Option<String> {
-    with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, "dev.veylo.nativeapp.VeyloAccount")?;
-        let obj = env
-            .call_static_method(
-                &cls,
-                jni_str!("take"),
-                jni_sig!("()Ljava/lang/String;"),
-                &[],
-            )?
-            .l()?;
-        if obj.is_null() {
-            return Ok(None);
-        }
-        let jstr = env.cast_local::<jni::objects::JString>(obj)?;
-        Ok(Some(jstr.try_to_string(env)?))
-    })
-    .ok()
-    .flatten()
+    take_static_string(ACCOUNT, c"take")
 }
 /// The model that versions until 0.26 unpacked here, 60 to 70 MB: nothing reads it any more, and a
 /// set that is full cannot take an update.

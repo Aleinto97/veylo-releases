@@ -1,4 +1,4 @@
-//! Updates from the public releases repo, on Windows, macOS, Linux and Android.
+//! Updates from the public releases repo, on Windows, macOS, Linux, Android and LG's televisions.
 //!
 //! At launch and every few hours an installed copy asks GitHub for the latest release. A newer one
 //! with this platform's file, in a list of checksums that Veylo's own key signed (`signed.rs`), is
@@ -6,7 +6,9 @@
 //! ([`fetch`]); [`apply`] installs it, at once or when the film that began meanwhile is over: the
 //! desktop platforms hand the file to a small script (`updater/apply-*`) that waits for Veylo to
 //! quit, tries the new copy, swaps the install folders and brings the old one back when the new one
-//! does not start; Android hands the APK to the system installer (`crate::android::install_update`).
+//! does not start; Android hands the APK to the system installer (`crate::android::install_update`), and
+//! an LG television's script hands the package to the set's own. A television asks nobody ([`by_itself`]):
+//! what was found is fetched while no film is on, and goes in once Veylo is left.
 //!
 //! Files and folders are named as the Dioxus and Flutter clients named them, so a release installs
 //! over either of them. Only public release metadata is fetched: no account, key or setting is ever
@@ -14,7 +16,7 @@
 #[cfg(not(target_os = "android"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use veylo_base::error::{error, Context, Result};
 use veylo_base::task;
@@ -25,14 +27,18 @@ mod signed;
 /// The public repo: its releases are the builds (published by .github/workflows/release.yml).
 pub const REPO: &str = "Aleinto97/veylo-releases";
 
-/// This platform's release asset; `None` where releases aren't packaged (an x86_64 Android
-/// emulator build, an Intel Mac, Windows on ARM).
+/// The build for CI's Android emulator, which no release has: it updates from CI's stand-in for GitHub alone.
+const EMULATOR: bool = cfg!(all(target_os = "android", target_arch = "x86_64"));
+
+/// This platform's release asset; `None` where releases aren't packaged (an Intel Mac, Windows on ARM).
 pub const ASSET: Option<&str> = if cfg!(feature = "webos") {
     Some("veylo-webos.ipk")
 } else if cfg!(all(target_os = "android", target_arch = "arm")) {
     Some("veylo-android-armv7.apk")
 } else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
     Some("veylo-android-arm64.apk")
+} else if EMULATOR {
+    Some("veylo-android-x86_64-test.apk")
 } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
     Some("veylo-windows-x64.zip")
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -138,7 +144,7 @@ fn signed_checksum(
 /// The key that signs releases: Veylo's own, and for CI's stand-in for GitHub the one it names.
 fn release_key() -> String {
     feed()
-        .and_then(|_| std::env::var("VEYLO_UPDATE_KEY").ok())
+        .and_then(|_| stand_in("VEYLO_UPDATE_KEY"))
         .unwrap_or_else(|| signed::KEY.to_owned())
 }
 
@@ -204,12 +210,17 @@ const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 /// as an http(s) URL on this machine's loopback, so it can never send an update elsewhere.
 fn feed() -> Option<&'static str> {
     static FEED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    FEED.get_or_init(|| {
-        std::env::var("VEYLO_UPDATE_FEED")
-            .ok()
-            .and_then(|f| loopback_base(&f))
-    })
-    .as_deref()
+    FEED.get_or_init(|| stand_in("VEYLO_UPDATE_FEED").and_then(|f| loopback_base(&f)))
+        .as_deref()
+}
+/// What CI set: an environment variable, and in the emulator a property of the system (`debug.veylo_update_feed`).
+fn stand_in(name: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    if EMULATOR {
+        let name = format!("debug.{}", name.to_ascii_lowercase());
+        return crate::android::property(&std::ffi::CString::new(name).ok()?);
+    }
+    std::env::var(name).ok()
 }
 
 /// `raw` as a base URL without its trailing slash when it is plain http(s) on loopback.
@@ -313,7 +324,8 @@ fn client() -> Client {
 /// (tools/release.sh sets `VEYLO_RELEASE_BUILD`): a development build, or a debug-signed APK
 /// that can't take the release-signed update, never offers one.
 pub fn enabled() -> bool {
-    installed() && option_env!("VEYLO_RELEASE_BUILD").is_some()
+    let is_release = option_env!("VEYLO_RELEASE_BUILD").is_some();
+    installed() && (is_release || EMULATOR && feed().is_some())
 }
 
 /// `--update-now` (CI's end-to-end update check): the desktop install says what it applies.
@@ -753,7 +765,6 @@ pub async fn download_apk(release: &Release) -> Result<PathBuf> {
 /// An update whose file is here and right: [`apply`] installs it, now or when it suits.
 #[derive(Clone, Debug)]
 pub struct Ready {
-    #[cfg_attr(target_os = "android", allow(dead_code))]
     version: String,
     file: PathBuf,
     /// The script that puts it in the place of the folder `dest`.
@@ -834,6 +845,8 @@ const APPLY_WINDOWS: &str = include_str!("updater/apply-windows.ps1");
 const APPLY_MAC: &str = include_str!("updater/apply-macos.sh");
 #[cfg(target_os = "linux")]
 const APPLY_LINUX: &str = include_str!("updater/apply-linux.sh");
+#[cfg(target_os = "linux")]
+const APPLY_WEBOS: &str = include_str!("updater/apply-webos.sh");
 
 /// The Windows apply script with its allow-list filled in.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -882,7 +895,13 @@ fn install_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     return app_bundle();
     #[cfg(not(target_os = "macos"))]
-    bundle_dir_for(&std::env::current_exe().ok()?)
+    {
+        let program = std::env::current_exe().ok()?;
+        match cfg!(feature = "webos") {
+            true => program.parent().map(Path::to_owned),
+            false => bundle_dir_for(&program),
+        }
+    }
 }
 
 /// Whether files can be made in a folder.
@@ -901,10 +920,11 @@ pub async fn fetch(release: Release) -> Result<Ready> {
     let dest = install_dir().context(tr!(
         "Install Veylo with the install command first so it can update itself"
     ))?;
-    // (On Windows the entries of a folder can change where the folder itself cannot.)
+    // (On Windows the entries of a folder can change where the folder itself cannot. On an LG its own installer sees
+    // to it.)
     let around = dest.parent().is_some_and(can_write);
     veylo_base::ensure!(
-        around || cfg!(target_os = "windows") && can_write(&dest),
+        around || cfg!(target_os = "windows") && can_write(&dest) || cfg!(feature = "webos"),
         tr!("Veylo doesn't have permission to update its install folder")
     );
     let work = update_work_dir(&release.version)?;
@@ -914,7 +934,10 @@ pub async fn fetch(release: Release) -> Result<Ready> {
     #[cfg(target_os = "macos")]
     let (name, text) = ("apply.sh", APPLY_MAC);
     #[cfg(target_os = "linux")]
-    let (name, text) = ("apply.sh", APPLY_LINUX);
+    let (name, text) = match cfg!(feature = "webos") {
+        true => ("apply.sh", APPLY_WEBOS),
+        false => ("apply.sh", APPLY_LINUX),
+    };
     let script = work.join(name);
     let done = download(release.url.clone(), file.clone(), release.sha256.clone()).await;
     let done =
@@ -1087,7 +1110,6 @@ pub fn installed() -> bool {
     if ASSET.is_none() {
         return false;
     }
-    // (An LG television is told, and installs nothing by itself.)
     if cfg!(any(target_os = "android", feature = "webos")) {
         return true;
     }
@@ -1118,6 +1140,46 @@ fn macos_installed_bundle(app: &std::path::Path) -> bool {
     app.file_name().is_some_and(|n| n == "Veylo.app") && !in_build_output
 }
 
+/// Whether updates go in by themselves on this device, and nobody is asked: on televisions, which nobody wants to look
+/// after. (On one with an Android before 12, or where Veylo may not install anything yet, somebody is asked once.)
+pub fn by_itself() -> bool {
+    #[cfg(target_os = "android")]
+    return crate::is_tv() && crate::android::updates_quietly();
+    #[cfg(not(target_os = "android"))]
+    cfg!(feature = "webos")
+}
+/// The update that [`fetch`] brought goes in once Veylo is left.
+pub async fn leave_it(ready: &Ready) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        let file = ready.file.clone();
+        let prepared = task::spawn_blocking(move || crate::android::prepare_update(&file)).await;
+        prepared.map_err(|_| error!(tr!("The installer could not start")))??;
+    }
+    eprintln!("veylo: {} goes in once Veylo is left", ready.version);
+    WAITS.store(true, Ordering::Relaxed);
+    Ok(())
+}
+static WAITS: AtomicBool = AtomicBool::new(false);
+static HAS_FILM: AtomicBool = AtomicBool::new(false);
+/// Whether a film is open: whoever is away from one for a moment finds it as it was.
+pub fn has_film(is: bool) {
+    if HAS_FILM.swap(is, Ordering::Relaxed) != is {
+        #[cfg(target_os = "android")]
+        crate::android::update_minds_film(is);
+    }
+}
+/// Whether Veylo is to end, after nobody has seen it for so long: an update waits for that. (`VeyloUpdate.java` sees to
+/// it on Android.)
+#[cfg_attr(not(feature = "webos"), allow(dead_code))]
+pub fn ends_after(away: Duration) -> bool {
+    let most = match HAS_FILM.load(Ordering::Relaxed) {
+        true => Duration::from_secs(20 * 60),
+        false => Duration::from_secs(60),
+    };
+    WAITS.load(Ordering::Relaxed) && away > most
+}
+
 /// Where the update pill is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -1127,6 +1189,8 @@ pub enum Step {
     Working,
     /// All of it is here, and waits: a film was on when it came.
     Ready,
+    /// All of it is here, and goes in by itself once Veylo is left ([`by_itself`]).
+    WhenLeft,
     /// Android wants the viewer to allow Veylo to install apps; Update again afterwards.
     Permission,
     /// Something failed: the reason and Try again.
@@ -1143,6 +1207,7 @@ impl Step {
             "working" => Step::Working,
             "permission" => Step::Permission,
             "ready" => Step::Ready,
+            "waits" => Step::WhenLeft,
             "failed" => Step::Failed("Couldn't download the update".into()),
             _ => return None,
         })
@@ -1190,10 +1255,9 @@ pub fn pill_copy(
             (tr!("Veylo {version} is ready"), tr!("Install"))
         }
         Step::Ready => (tr!("Veylo {version} is ready"), tr!("Restart")),
-        // (An LG television takes a package from a computer alone.)
-        _ if cfg!(feature = "webos") => (
-            tr!("Veylo {version} is out: install it from your computer, as you did this one"),
-            "",
+        Step::WhenLeft => (
+            tr!("Veylo {version} will install itself when you close Veylo"),
+            tr!("Install now"),
         ),
         Step::Offer | Step::Later => (tr!("Veylo {version} is available"), tr!("Update")),
     }
@@ -1621,11 +1685,6 @@ mod tests {
         assert_eq!(android_outcome("installing"), Outcome::Installing);
         let v = "0.15.0";
         let offer = pill_copy(&Step::Offer, v, (0, None));
-        if cfg!(feature = "webos") {
-            // An LG installs nothing by itself: it is told, without a button.
-            assert!(offer.0.contains(v) && offer.1.is_empty(), "{offer:?}");
-            return;
-        }
         assert_eq!(offer, ("Veylo 0.15.0 is available".into(), "Update"));
         assert_eq!(
             pill_copy(&Step::Working, v, (0, None)).0,
@@ -1656,7 +1715,14 @@ mod tests {
             pill_copy(&Step::Ready, v, (100, Some(100))).0,
             "Veylo 0.15.0 is ready"
         );
-        for name in ["offer", "working", "ready", "permission", "failed"] {
+        assert_eq!(
+            pill_copy(&Step::WhenLeft, v, (100, Some(100))),
+            (
+                "Veylo 0.15.0 will install itself when you close Veylo".into(),
+                "Install now"
+            )
+        );
+        for name in ["offer", "working", "ready", "waits", "permission", "failed"] {
             assert!(Step::preview(name).is_some(), "{name}");
         }
         assert_eq!(Step::preview("other"), None);
@@ -1684,6 +1750,73 @@ mod tests {
     }
 
     /// Runs the Linux apply script for real on fake installs.
+    #[cfg(target_os = "linux")]
+    mod webos_script {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// What the script asks of a set whose installer ends with `state`, and whether a note was left that it did
+        /// not work.
+        fn asked(state: &str, restart: &str) -> (String, bool) {
+            let root = veylo_base::temp::folder().unwrap();
+            let work = root.path().join("updates/veylo-9.9.9-x");
+            std::fs::create_dir_all(&work).unwrap();
+            let package = work.join("veylo-webos.ipk");
+            std::fs::write(&package, "package").unwrap();
+            // The set's own: it answers for as long as somebody listens.
+            let (sends, heard) = (root.path().join("luna-send-pub"), root.path().join("heard"));
+            let body = format!(
+                "#!/bin/sh\necho \"$2 $3\" >>'{}'\necho '{{\"returnValue\":true,\"subscribed\":true}}'\necho '{{\"details\":{{\"state\":\"installing\"}}}}'\ncase $2 in *install) echo '{{\"details\":{{\"state\":\"{state}\"}}}}';; esac\nexec cat >/dev/null\n",
+                heard.display()
+            );
+            std::fs::write(&sends, body).unwrap();
+            std::fs::set_permissions(&sends, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = work.join("apply.sh");
+            let text = APPLY_WEBOS.replace("/usr/bin/luna-send-pub", &sends.to_string_lossy());
+            std::fs::write(&script, text).unwrap();
+            // (One that takes a moment to end.)
+            let mut old = std::process::Command::new("sleep")
+                .arg("1")
+                .spawn()
+                .unwrap();
+            let id = old.id().to_string();
+            let waits = std::thread::spawn(move || old.wait());
+            let done = std::process::Command::new("/bin/sh")
+                .arg(&script)
+                .arg(id)
+                .arg(&package)
+                .args(["/its/folder", "9.9.9", restart])
+                .env("APPID", "dev.veylo.tv")
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(done.success());
+            assert!(waits.join().unwrap().unwrap().success());
+            assert!(!work.exists(), "the staging folder is cleaned up");
+            let note = std::fs::read_to_string(root.path().join("updates/not-here"));
+            assert!(note.as_ref().is_ok_and(|note| note == "9.9.9\n") || note.is_err());
+            (std::fs::read_to_string(heard).unwrap(), note.is_ok())
+        }
+
+        #[test]
+        fn the_set_is_asked_once_veylo_has_ended() {
+            let (said, is_failed) = asked("installed", "0");
+            assert!(said.starts_with("luna://com.webos.appInstallService/dev/install {\"id\":"));
+            assert!(
+                said.contains("/veylo-webos.ipk\",\"subscribe\":true}\n"),
+                "{said}"
+            );
+            assert_eq!((said.lines().count(), is_failed), (1, false));
+            // Somebody pressed Install: Veylo comes back.
+            let (said, is_failed) = asked("installed", "1");
+            let launch = "luna://com.webos.applicationManager/launch {\"id\":\"dev.veylo.tv\"}";
+            assert_eq!((said.lines().nth(1), is_failed), (Some(launch), false));
+        }
+        #[test]
+        fn a_refused_package_is_told_to_the_copy_that_stays() {
+            assert!(asked("install failed", "0").1);
+        }
+    }
     #[cfg(target_os = "linux")]
     mod linux_script {
         use super::*;

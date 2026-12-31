@@ -7,6 +7,8 @@ pub mod com;
 pub mod dates;
 pub mod error;
 pub mod inflate;
+#[cfg(any(target_os = "android", test))]
+pub mod java;
 pub mod json;
 pub mod letters;
 pub mod library;

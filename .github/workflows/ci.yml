@@ -761,6 +761,10 @@ jobs:
           mkdir -p apk-out
           apksigner sign --ks "$ks" --ks-pass pass:android --key-pass pass:android --ks-key-alias ci-test \
             --out apk-out/veylo-ci-test.apk "dist/${{ matrix.asset }}"
+          # The same as a version to come: the television's emulator updates itself to it.
+          tools/native/apk.sh "$RUNNER_TEMP/next" x86_64-next
+          apksigner sign --ks "$ks" --ks-pass pass:android --key-pass pass:android --ks-key-alias ci-test \
+            --out apk-out/veylo-ci-next.apk "$RUNNER_TEMP/next/unsigned-veylo-android-x86_64-next.apk"
           apksigner verify --print-certs apk-out/veylo-ci-test.apk | sed -n 's/.*SHA-256 digest: //p' | head -1 > apk-out/signer.txt
           test -s apk-out/signer.txt
       # The tests of the Android decoder compile for Android alone: the emulator runs them.

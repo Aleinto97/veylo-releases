@@ -14,12 +14,13 @@
 //! [`display_epoch`] to bring the picture back after the Surface was replaced or to let the
 //! stream choose its output again when the display changed.
 
-use crate::android::{load_app_class, take_static_string, with_activity};
-use jni::{jni_sig, jni_str, objects::JObject, Env};
-use std::ffi::c_void;
+use crate::android::take_static_string;
+use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use veylo_base::error::{Context, Result};
+use veylo_base::java::{self, Value};
 use veylo_player::hwdec::direct_output::{self as policy, DisplaySurface, TakenWindow};
 
 const CLASS: &str = "dev.veylo.nativeapp.VeyloVideoLayer";
@@ -42,10 +43,7 @@ const DOLBY_VISION: u32 = 8;
 
 #[link(name = "android")]
 extern "C" {
-    fn ANativeWindow_fromSurface(
-        env: *mut jni::sys::JNIEnv,
-        surface: jni::sys::jobject,
-    ) -> *mut c_void;
+    fn ANativeWindow_fromSurface(table: *mut c_void, surface: *mut c_void) -> *mut c_void;
     fn ANativeWindow_acquire(window: *mut c_void);
     fn ANativeWindow_release(window: *mut c_void);
 }
@@ -151,27 +149,20 @@ fn wake_ui(ctx: Option<egui::Context>) {
 // Java
 // ---------------------------------------------------------------------------
 
-fn java(
-    f: impl FnOnce(&mut Env<'_>, &JObject<'_>, &jni::objects::JClass<'_>) -> jni::errors::Result<()>,
-) {
-    let _ = with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, CLASS)?;
-        f(env, activity, &cls)
-    });
+/// Asks something of the layer's class: the activity goes with it, and then `with`.
+fn ask_layer(name: &CStr, kinds: &CStr, with: &[Value<'_>]) -> Result<()> {
+    java::with(|java| {
+        let class = java.own_class(CLASS)?;
+        let mut all = vec![java.activity()?.into()];
+        all.extend_from_slice(with);
+        java.call_static(class, name, kinds, &all).map(|_| ())
+    })
 }
 
 /// Has Java show or hide the layer: which of the two, it asks on its own thread ([`native_wanted`]).
 /// Told from here, "hide" for the film that ended could come after "show" for the next one.
 fn java_update() {
-    java(|env, activity, cls| {
-        env.call_static_method(
-            cls,
-            jni_str!("update"),
-            jni_sig!("(Landroid/app/Activity;)V"),
-            &[activity.into()],
-        )?;
-        Ok(())
-    });
+    let _ = ask_layer(c"update", c"(Landroid/app/Activity;)V", &[]);
 }
 
 /// Registers the Java class's native callbacks and installs the display window provider, once.
@@ -186,43 +177,36 @@ fn linked() -> bool {
         return false;
     }
     *LINKED.get_or_init(|| {
-        let ok = with_activity(|env, activity| {
-            let cls = load_app_class(env, activity, CLASS)?;
-            // SAFETY: each pointer is an `extern "system"` function below whose arguments match
-            // the signature next to it (static natives: JNIEnv*, jclass, then the arguments).
-            let methods = unsafe {
-                [
-                    jni::NativeMethod::from_raw_parts(
-                        jni_str!("nativeSurface"),
-                        jni_str!("(Landroid/view/Surface;II)V"),
-                        native_surface as *mut c_void,
-                    ),
-                    jni::NativeMethod::from_raw_parts(
-                        jni_str!("nativeSurfaceGone"),
-                        jni_str!("()V"),
-                        native_surface_gone as *mut c_void,
-                    ),
-                    jni::NativeMethod::from_raw_parts(
-                        jni_str!("nativeDisplay"),
-                        jni_str!("(IFFII)V"),
-                        native_display as *mut c_void,
-                    ),
-                    jni::NativeMethod::from_raw_parts(
-                        jni_str!("nativeWanted"),
-                        jni_str!("()Z"),
-                        native_wanted as *mut c_void,
-                    ),
-                    jni::NativeMethod::from_raw_parts(
-                        jni_str!("nativeRefresh"),
-                        jni_str!("(J)V"),
-                        native_refresh as *mut c_void,
-                    ),
-                ]
-            };
-            // SAFETY: as above; the functions live as long as the library.
-            unsafe { env.register_native_methods(&cls, &methods) }?;
-            env.call_static_method(&cls, jni_str!("linked"), jni_sig!("()V"), &[])?;
-            Ok(())
+        let ok = java::with(|java| {
+            let class = java.own_class(CLASS)?;
+            // SAFETY: each is an `extern "system"` function below whose arguments match the kinds next
+            // to it (static natives: Java's table, the class, then the arguments), and lives as long as
+            // the library.
+            unsafe {
+                java.register(
+                    class,
+                    &[
+                        (
+                            c"nativeSurface",
+                            c"(Landroid/view/Surface;II)V",
+                            native_surface as *const c_void,
+                        ),
+                        (
+                            c"nativeSurfaceGone",
+                            c"()V",
+                            native_surface_gone as *const c_void,
+                        ),
+                        (
+                            c"nativeDisplay",
+                            c"(IFFII)V",
+                            native_display as *const c_void,
+                        ),
+                        (c"nativeWanted", c"()Z", native_wanted as *const c_void),
+                        (c"nativeRefresh", c"(J)V", native_refresh as *const c_void),
+                    ],
+                )?;
+            }
+            java.call_static(class, c"linked", c"()V", &[]).map(|_| ())
         })
         .is_ok();
         if ok {
@@ -237,15 +221,12 @@ fn linked() -> bool {
 /// The display's formats as the activity sees them now (asked directly: a stream may choose its
 /// output before the layer's own report arrives).
 fn ask_display() {
-    let packed = with_activity(|env, activity| {
-        let cls = load_app_class(env, activity, CLASS)?;
-        env.call_static_method(
-            &cls,
-            jni_str!("display"),
-            jni_sig!("(Landroid/app/Activity;)J"),
-            &[activity.into()],
-        )?
-        .j()
+    let packed = java::with(|java| {
+        let class = java.own_class(CLASS)?;
+        let with = [java.activity()?.into()];
+        Ok(java
+            .call_static(class, c"display", c"(Landroid/app/Activity;)J", &with)?
+            .long())
     })
     .unwrap_or(-1);
     if packed >= 0 {
@@ -327,7 +308,7 @@ fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32, panel: Option<(
 fn probe_dolby_vision_decoders() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        let list = take_static_string(CLASS, jni_str!("dolbyVisionDecoders")).unwrap_or_default();
+        let list = take_static_string(CLASS, c"dolbyVisionDecoders").unwrap_or_default();
         let decoders = crate::video_layer::parse_dv_decoders(&list);
         eprintln!(
             "veylo: {} Dolby Vision decoder(s){}",
@@ -345,7 +326,7 @@ fn probe_dolby_vision_decoders() {
 /// not be asked (there is no activity yet). The player chooses among the same ones from then on.
 pub fn decoders() -> Option<veylo_player::decoders::DecodeCaps> {
     use veylo_player::{decoders, hwdec::mediacodec};
-    let list = take_static_string(CLASS, jni_str!("videoDecoders"))?;
+    let list = take_static_string(CLASS, c"videoDecoders")?;
     let mut list = decoders::android_decoders(&list);
     if linked() && !state().display.known {
         ask_display();
@@ -393,18 +374,18 @@ pub fn screen() -> Option<crate::display::Screen> {
 
 /// `VeyloVideoLayer.nativeSurface`: the layer's Surface exists (or changed size).
 extern "system" fn native_surface(
-    env: *mut jni::sys::JNIEnv,
-    _class: jni::sys::jclass,
-    surface: jni::sys::jobject,
-    _width: jni::sys::jint,
-    _height: jni::sys::jint,
+    table: *mut c_void,
+    _class: *mut c_void,
+    surface: *mut c_void,
+    _width: i32,
+    _height: i32,
 ) {
-    if env.is_null() || surface.is_null() {
+    if table.is_null() || surface.is_null() {
         return;
     }
-    // SAFETY: a live JNIEnv and a local reference to an android.view.Surface, as JNI passes
+    // SAFETY: a live table and a local reference to an android.view.Surface, as JNI passes
     // them; the returned window carries one reference, which the state keeps or gives up here.
-    let window = unsafe { ANativeWindow_fromSurface(env, surface) } as usize;
+    let window = unsafe { ANativeWindow_fromSurface(table, surface) } as usize;
     if window == 0 {
         return;
     }
@@ -433,7 +414,7 @@ extern "system" fn native_surface(
 }
 
 /// `VeyloVideoLayer.nativeSurfaceGone`: the Surface is about to be destroyed.
-extern "system" fn native_surface_gone(_env: *mut jni::sys::JNIEnv, _class: jni::sys::jclass) {
+extern "system" fn native_surface_gone(_table: *mut c_void, _class: *mut c_void) {
     let (lock, cond) = &LAYER;
     let st = lock.lock().unwrap_or_else(|e| e.into_inner());
     let (mut st, old) = retire_window(st, cond);
@@ -484,23 +465,16 @@ fn retire_window<'a>(
 
 /// `VeyloVideoLayer.nativeWanted`: whether a film wants the layer up, or a decoder still renders
 /// into it, at this moment.
-extern "system" fn native_wanted(
-    _env: *mut jni::sys::JNIEnv,
-    _class: jni::sys::jclass,
-) -> jni::sys::jboolean {
+extern "system" fn native_wanted(_table: *mut c_void, _class: *mut c_void) -> u8 {
     let st = state();
-    st.holds > 0 || st.holder.is_some()
+    (st.holds > 0 || st.holder.is_some()).into()
 }
 
 /// One of the display's refreshes (`CLOCK_MONOTONIC` ns), told twice a second while the layer is up.
 static REFRESH_NS: AtomicI64 = AtomicI64::new(0);
 
 /// `VeyloVideoLayer.nativeRefresh`.
-extern "system" fn native_refresh(
-    _env: *mut jni::sys::JNIEnv,
-    _class: jni::sys::jclass,
-    at_ns: jni::sys::jlong,
-) {
+extern "system" fn native_refresh(_table: *mut c_void, _class: *mut c_void, at_ns: i64) {
     REFRESH_NS.store(at_ns, Ordering::Relaxed);
 }
 
@@ -525,13 +499,13 @@ pub fn expect_surface() {
 
 /// `VeyloVideoLayer.nativeDisplay`: what the display shows changed (or was first read).
 extern "system" fn native_display(
-    _env: *mut jni::sys::JNIEnv,
-    _class: jni::sys::jclass,
-    hdr_types: jni::sys::jint,
-    refresh_hz: jni::sys::jfloat,
-    peak_nits: jni::sys::jfloat,
-    width: jni::sys::jint,
-    height: jni::sys::jint,
+    _table: *mut c_void,
+    _class: *mut c_void,
+    hdr_types: i32,
+    refresh_hz: f32,
+    peak_nits: f32,
+    width: i32,
+    height: i32,
 ) {
     let panel = (width.max(0) as u32, height.max(0) as u32);
     display_reported(hdr_types.max(0) as u32, refresh_hz, peak_nits, Some(panel));
@@ -795,21 +769,8 @@ pub fn place(rect: Option<[i32; 4]>) {
         }
         st.placed = Some(rect);
     }
-    java(|env, activity, cls| {
-        env.call_static_method(
-            cls,
-            jni_str!("place"),
-            jni_sig!("(Landroid/app/Activity;IIII)V"),
-            &[
-                activity.into(),
-                rect[0].into(),
-                rect[1].into(),
-                rect[2].into(),
-                rect[3].into(),
-            ],
-        )?;
-        Ok(())
-    });
+    let kinds = c"(Landroid/app/Activity;IIII)V";
+    let _ = ask_layer(c"place", kinds, &rect.map(Value::from));
 }
 
 /// How many pictures of the film come in a second, for the display's choice of a refresh rate (0:
@@ -829,15 +790,8 @@ pub fn set_frame_rate(fps: f32, on_layer: bool) {
         }
         st.frame_rate = (fps, on_layer);
     }
-    java(|env, activity, cls| {
-        env.call_static_method(
-            cls,
-            jni_str!("frameRate"),
-            jni_sig!("(Landroid/app/Activity;FZ)V"),
-            &[activity.into(), fps.into(), on_layer.into()],
-        )?;
-        Ok(())
-    });
+    let kinds = c"(Landroid/app/Activity;FZ)V";
+    let _ = ask_layer(c"frameRate", kinds, &[fps.into(), on_layer.into()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -854,20 +808,11 @@ fn debug_play_allowed() -> bool {
     }
     static DEBUGGABLE: OnceLock<bool> = OnceLock::new();
     *DEBUGGABLE.get_or_init(|| {
-        with_activity(|env, activity| {
-            let info = env
-                .call_method(
-                    activity,
-                    jni_str!("getApplicationInfo"),
-                    jni_sig!("()Landroid/content/pm/ApplicationInfo;"),
-                    &[],
-                )?
-                .l()?;
-            let flags = env
-                .get_field(&info, jni_str!("flags"), jni_sig!("I"))?
-                .i()?;
-            // ApplicationInfo.FLAG_DEBUGGABLE
-            Ok(flags & 2 != 0)
+        java::with(|java| {
+            let kinds = c"()Landroid/content/pm/ApplicationInfo;";
+            let about = java.call(java.activity()?, c"getApplicationInfo", kinds, &[])?;
+            let about = about.object().context("nothing about the app")?;
+            Ok(java.number(about, c"flags")? & 2 != 0)
         })
         .unwrap_or(false)
     })
