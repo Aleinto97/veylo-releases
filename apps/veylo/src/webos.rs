@@ -831,6 +831,7 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
     let mut typing = false;
     let mut focused = true;
     let mut first = true;
+    let mut gone = None;
     // One frame after the other, until Veylo is closed.
     let mut run = || 'app: loop {
         let (size, logical) = window.size();
@@ -872,11 +873,17 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
             due.now();
         }
         if away() && !leaving {
+            let since = *gone.get_or_insert_with(Instant::now);
+            if crate::updater::ends_after(since.elapsed()) {
+                log_line("nobody comes back, and an update waits");
+                break;
+            }
             input.events.clear();
             // Whatever is due: nothing is drawn. (Coming back is an event.)
             std::thread::sleep(EVENTS_EVERY_AWAY);
             continue;
         }
+        gone = None;
         if !leaving && !due.take() {
             let left = due.left().unwrap_or(EVENTS_EVERY);
             bell.wait(left.min(EVENTS_EVERY));

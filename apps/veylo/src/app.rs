@@ -791,6 +791,10 @@ pub struct App {
     update_step: crate::updater::Step,
     /// The update that waits until no film is on.
     update_ready: Option<crate::updater::Ready>,
+    /// One that goes in by itself is there, and is fetched once no film is on; and nobody asked for the one that is
+    /// being fetched. (`updater::by_itself`)
+    update_comes: bool,
+    update_is_quiet: bool,
     /// The version that was put in place last time and did not start.
     update_failed: Option<String>,
     /// An add-on link Veylo was opened with, waiting for the viewer to confirm.
@@ -975,6 +979,8 @@ impl App {
             update: None,
             update_step: crate::updater::Step::Offer,
             update_ready: None,
+            update_comes: false,
+            update_is_quiet: false,
             update_failed: crate::updater::came_back(),
             addon_link: None,
             rank_id: 0,
@@ -1329,7 +1335,12 @@ impl App {
         self.account.snap.key_needed || self.account.snap.library_question
     }
     fn has_app_update(&self) -> bool {
+        // (One that goes in by itself is nobody's business.)
+        let is_quiet = self.update_is_quiet && self.update_step == crate::updater::Step::Working;
         self.update.is_some()
+            && !is_quiet
+            && !self.update_comes
+            && self.update_step != crate::updater::Step::WhenLeft
     }
     /// Android hands three things over through the activity: an add-on link that reaches the
     /// running app, a file that was picked, and an installer that refused an update after the
@@ -1359,9 +1370,15 @@ impl App {
             self.open_video(target, "Test clip".into());
         }
         use crate::updater::Step;
-        if self.update.is_some() && matches!(self.update_step, Step::Working | Step::Later) {
+        let step = &self.update_step;
+        if self.update.is_some() && matches!(step, Step::Working | Step::Later | Step::WhenLeft) {
             if let Some(end) = crate::android::update_error() {
                 self.update_step = end.map_or(Step::Offer, Step::Failed);
+                self.update_ready = None;
+                if self.update_is_quiet {
+                    // It does not go in without somebody after all.
+                    self.tell_update();
+                }
             }
         }
     }
@@ -1378,25 +1395,52 @@ impl App {
     }
     /// Update pressed (the pill, or Settings): download, verify and install the offered release.
     fn start_update(&mut self) {
-        let Some(release) = self.update.clone() else {
-            return;
-        };
-        if self.update_step == crate::updater::Step::Working || cfg!(feature = "webos") {
+        if self.update_step == crate::updater::Step::Working {
             return;
         }
         if let Some(ready) = self.update_ready.take() {
             return self.apply_update(ready);
         }
+        self.fetch_update(false);
+    }
+    /// `quietly`: it goes in once Veylo is left, and nobody is told.
+    fn fetch_update(&mut self, quietly: bool) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        (self.update_comes, self.update_is_quiet) = (false, quietly);
+        self.update_ready = None;
         self.update_step = crate::updater::Step::Working;
         self.jobs.run(async move {
-            let fetched = crate::updater::fetch(release).await;
+            let mut fetched = crate::updater::fetch(release).await;
+            if let (true, Ok(ready)) = (quietly, &fetched) {
+                if let Err(why) = crate::updater::leave_it(ready).await {
+                    fetched = Err(why);
+                }
+            }
             Msg::UpdateFetched(fetched.map_err(|e| backend::redact_diagnostic(&e.to_string())))
         });
+    }
+    /// An update that goes in by itself takes nothing of the line from a film.
+    fn mind_update(&mut self) {
+        use crate::updater::Step;
+        let has_film = self.player.is_some() || self.opening;
+        crate::updater::has_film(has_film);
+        if self.update_comes && !has_film {
+            match self.update_step {
+                Step::Offer | Step::Later | Step::Failed(_) => self.fetch_update(true),
+                _ => self.update_comes = false,
+            }
+        }
     }
     /// The update is here. It closes Veylo (or covers it with the installer's question), so one that
     /// comes during a film waits: until its button is pressed, or Veylo is closed.
     fn update_fetched(&mut self, fetched: Result<crate::updater::Ready, String>) {
         match fetched {
+            Ok(ready) if self.update_is_quiet => {
+                self.update_step = crate::updater::Step::WhenLeft;
+                self.update_ready = Some(ready);
+            }
             Ok(ready) if self.player.is_some() || self.opening => {
                 self.update_step = crate::updater::Step::Ready;
                 self.update_ready = Some(ready);
@@ -2780,6 +2824,7 @@ impl App {
                     self.staged.1 = Some(Arc::new(*meta));
                 }
                 Msg::Update(release) => {
+                    self.update_comes = crate::updater::by_itself();
                     if crate::updater::offer_found(&mut self.update, &mut self.update_step, release)
                     {
                         let version = self.update.as_ref().map(|r| &r.version);
@@ -2788,11 +2833,14 @@ impl App {
                             .take_if(|failed| Some(&*failed) == version)
                         {
                             Some(failed) => {
+                                self.update_comes = false;
                                 self.update_step = crate::updater::did_not_start(&failed);
                             }
+                            None if self.update_comes => {}
                             None => self.tell_update(),
                         }
                     }
+                    self.mind_update();
                 }
                 Msg::UpdateFetched(fetched) => self.update_fetched(fetched),
                 Msg::UpdateDone(result) => {
@@ -3440,6 +3488,7 @@ impl crate::shell::App for App {
         if let Some(action) = self.player.as_mut().and_then(|p| p.hidden(ctx)) {
             self.player_action(action);
         }
+        self.mind_update();
     }
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut crate::shell::Frame) {
         let ctx = &root.ctx().clone();
@@ -3589,7 +3638,7 @@ impl crate::shell::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 1.]
     }
-    #[cfg(not(any(eframe, feature = "webos")))]
+    #[cfg(not(any(eframe, target_os = "android", feature = "webos")))]
     fn lost(&mut self) {
         self.start_anew();
     }

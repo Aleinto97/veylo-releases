@@ -75,7 +75,7 @@ Open the APK on your device and allow installation when prompted.
 
 ### LG televisions (webOS 5 and newer)
 
-LG's store does not carry Veylo, so it is installed through the television's **Developer Mode**: turn that on with LG's app of the same name, then send [veylo-webos.ipk](https://github.com/Aleinto97/veylo-releases/releases/latest/download/veylo-webos.ipk) to the set with LG's `ares-install`. The television says when there is a newer Veylo; it is installed the same way.
+LG's store does not carry Veylo, so it is installed through the television's **Developer Mode**: turn that on with LG's app of the same name, then send [veylo-webos.ipk](https://github.com/Aleinto97/veylo-releases/releases/latest/download/veylo-webos.ipk) to the set with LG's `ares-install`. From then on it updates itself.
 
 ### Coming from an earlier Veylo
 
@@ -83,7 +83,7 @@ Veylo 0.15 is the native Rust app. It replaces the earlier Flutter app (0.14) an
 
 ### In-App Updates
 
-Veylo checks the latest GitHub release at launch and every few hours while it is open, and offers a one-click **Update** button on Linux, macOS, Windows, and Android. What it downloads must be on the release's signed list, or it is not installed. An update that arrives during a film waits for its end. On a computer the new version is tried before it takes the old one's place, and the old one comes back if the new one does not start. On Android, the first in-app update asks for "Install unknown apps" permission once.
+Veylo checks the latest GitHub release at launch and every few hours while it is open, and offers a one-click **Update** button on Linux, macOS, Windows, and Android. What it downloads must be on the release's signed list, or it is not installed. An update that arrives during a film waits for its end. A television has nothing to press: it fetches a new version while no film is on, and puts it in once you leave Veylo (on Android TV from Android 12 on; an older one asks). On a computer the new version is tried before it takes the old one's place, and the old one comes back if the new one does not start. On Android, televisions included, the first in-app update asks for "Install unknown apps" permission once.
 
 ---
 
@@ -164,7 +164,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request and every
 * **First signal in minutes:** formatting, a privacy gate (no local paths, private addresses or keys in tracked files), clippy with warnings denied and the unit tests of every crate, plus a font coverage test (every character the interface can draw exists in the bundled fonts).
 * **Every platform compiles and tests itself:** Windows and macOS run the app's clippy and tests natively; Android `arm64` and 32-bit `armv7` are checked with clippy, the player's and the core's tests also run in 32 bits; the LG build plays whole films against a stand-in for the television's pipeline.
 * **The package is the product:** each platform's package is built by `tools/release.sh`, installed with the real installer, and the *installed* copy is started; it must stay up, log no panic, play colour bars that a screenshot check recognises, and pass a scripted walk through every screen that fails on a black, frozen or endlessly repainting screen. The in-app update is run whole against a release served on the machine itself: a good one, one with a wrong signature, one that does not start.
-* **Android:** the APK is started on a phone emulator and an Android TV emulator through its launcher entries, and must install over the previous build with its data intact; the release APKs must be able to replace the published ones (same package, same signer, higher version code).
+* **Android:** the APK is started on a phone emulator and an Android TV emulator through its launcher entries, and must install over the previous build with its data intact; the release APKs must be able to replace the published ones (same package, same signer, higher version code). The television has to find a made-up release by itself, leave Veylo alone while it is open, and be the new version once it is left.
 
 ---
 

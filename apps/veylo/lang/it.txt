@@ -2532,8 +2532,10 @@ Veylo {version} is ready
 = Veylo {version} è pronto
 Restart
 = Riavvia
-Veylo {version} is out: install it from your computer, as you did this one
-= È uscito Veylo {version}: installalo dal computer, come questo
+Veylo {version} will install itself when you close Veylo
+= Veylo {version} si installerà da solo quando chiudi Veylo
+Install now
+= Installa ora
 Veylo {version} did not start on this device: the one before it is back
 = Veylo {version} non si è avviato su questo dispositivo: è tornato quello di prima
 Sign out everywhere else
