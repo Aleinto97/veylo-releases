@@ -57,7 +57,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_long, c_void, CStr, CString};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use veylo_base::{library::Library, log};
@@ -233,17 +233,7 @@ pub fn is_emulator() -> bool {
 
 #[cfg(target_os = "android")]
 fn system_property(name: &str) -> Option<String> {
-    let name = CString::new(name).ok()?;
-    let mut value = [0 as c_char; libc::PROP_VALUE_MAX as usize];
-    // SAFETY: `value` holds PROP_VALUE_MAX bytes, the most the call writes
-    // (including the NUL).
-    let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
-    if len <= 0 {
-        return None;
-    }
-    // SAFETY: the call NUL-terminated the value inside `value`.
-    let s = unsafe { CStr::from_ptr(value.as_ptr()) };
-    Some(s.to_string_lossy().into_owned())
+    veylo_base::unix::property(&CString::new(name).ok()?)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -499,8 +489,7 @@ type ConfigureFn = unsafe extern "C" fn(
 type GetBufferFn = unsafe extern "C" fn(*mut AMediaCodec, usize, *mut usize) -> *mut u8;
 type DequeueInputFn = unsafe extern "C" fn(*mut AMediaCodec, i64) -> isize;
 /// `offset` is `off_t`: 32-bit on armeabi-v7a.
-type QueueInputFn =
-    unsafe extern "C" fn(*mut AMediaCodec, usize, libc::off_t, usize, u64, u32) -> i32;
+type QueueInputFn = unsafe extern "C" fn(*mut AMediaCodec, usize, c_long, usize, u64, u32) -> i32;
 type DequeueOutputFn =
     unsafe extern "C" fn(*mut AMediaCodec, *mut AMediaCodecBufferInfo, i64) -> isize;
 type GetOutputFormatFn = unsafe extern "C" fn(*mut AMediaCodec) -> *mut AMediaFormat;
@@ -2625,9 +2614,7 @@ impl MediaCodecDecoder {
                     (data.len(), flags)
                 };
                 // SAFETY: returns the dequeued buffer with `len` valid bytes.
-                let status = unsafe {
-                    (api.queue_input)(codec, idx, 0 as libc::off_t, len, pts_us as u64, flags)
-                };
+                let status = unsafe { (api.queue_input)(codec, idx, 0, len, pts_us as u64, flags) };
                 if status != AMEDIA_OK {
                     self.faults.note_answer(status.into());
                     return Err(hwdec(format!(

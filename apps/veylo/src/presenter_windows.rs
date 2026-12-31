@@ -28,8 +28,6 @@ use veylo_player::render::d3d11::D3d11Renderer;
 use veylo_player::render::hdr_policy::{DisplayHdr, HdrDeclined, HdrOutput};
 use veylo_player::render::{dcomp_windows, effective_transfer, DrawInfo, VideoRenderSettings};
 use veylo_player::{FitMode, TransferFunction};
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 /// The layer is let go this long after a session closed without another one opening (its swap
 /// chain is two window-sized buffers, and the device goes with it once the decoder is gone too).
@@ -137,10 +135,7 @@ pub fn summary_words(layer: Option<Option<DisplayHdr>>) -> (String, String) {
 }
 
 fn client_size(hwnd: isize) -> Option<(u32, u32)> {
-    let mut rect = RECT::default();
-    // SAFETY: a user32 query of this process's own window.
-    unsafe { GetClientRect(HWND(hwnd as *mut c_void), &mut rect) }.ok()?;
-    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let [w, h] = veylo_player::render::d3d11::window_size(hwnd as *mut c_void)?;
     (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 

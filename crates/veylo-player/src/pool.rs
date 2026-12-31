@@ -226,12 +226,12 @@ pub fn stats() -> (usize, usize) {
 pub fn settle_the_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        const TRIM_THRESHOLD: libc::c_int = -1;
-        const MMAP_THRESHOLD: libc::c_int = -3;
-        const ARENA_MAX: libc::c_int = -8;
-        const LARGE: libc::c_int = 384 << 10;
+        const TRIM_THRESHOLD: std::ffi::c_int = -1;
+        const MMAP_THRESHOLD: std::ffi::c_int = -3;
+        const ARENA_MAX: std::ffi::c_int = -8;
+        const LARGE: std::ffi::c_int = 384 << 10;
         unsafe extern "C" {
-            fn mallopt(which: libc::c_int, value: libc::c_int) -> libc::c_int;
+            fn mallopt(which: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
         }
         // SAFETY: each only sets a bound, and takes no pointers.
         unsafe {
@@ -254,7 +254,7 @@ pub fn trim_process_memory() {
     {
         // SAFETY: glibc `malloc_trim(0)` is thread-safe and takes no pointers.
         unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> libc::c_int;
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
         }
         unsafe {
             let _ = malloc_trim(0);
@@ -268,19 +268,18 @@ pub fn trim_process_memory() {
 
 #[cfg(target_os = "android")]
 fn android_purge() {
+    use std::ffi::c_int;
     use std::sync::OnceLock;
     /// bionic `M_PURGE` (API 28+): release all cached/free pages.
-    const M_PURGE: libc::c_int = -101;
-    type Mallopt = unsafe extern "C" fn(libc::c_int, libc::c_int) -> libc::c_int;
+    const M_PURGE: c_int = -101;
+    type Mallopt = unsafe extern "C" fn(c_int, c_int) -> c_int;
     static MALLOPT: OnceLock<Option<Mallopt>> = OnceLock::new();
     let f = MALLOPT.get_or_init(|| {
-        // SAFETY: looking up a libc symbol by a NUL-terminated name.
-        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"mallopt".as_ptr()) };
-        if sym.is_null() {
-            None
-        } else {
-            // SAFETY: bionic's `int mallopt(int, int)`.
-            Some(unsafe { std::mem::transmute::<*mut libc::c_void, Mallopt>(sym) })
+        // SAFETY: the C library, which is there already, and bionic's
+        // `int mallopt(int, int)`.
+        unsafe {
+            let library = veylo_base::library::Library::open("libc.so").ok()?;
+            library.get("mallopt").ok()
         }
     });
     if let Some(mallopt) = f {

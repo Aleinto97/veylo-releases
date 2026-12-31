@@ -294,10 +294,10 @@ jobs:
           cargo test -p rustmedia-core --locked
       # On Windows a real one is opened: drawn in, read back, and told keys, letters, the mouse and new sizes. And each
       # system has typefaces of its own, found its own way.
-      - name: Window, controls and typefaces, clippy + tests
+      - name: What each system offers, window, controls and typefaces, clippy + tests
         run: |
-          cargo clippy -p veylo-window -p veylo-type -p veylo-ui --locked --all-targets -- -D warnings
-          cargo test -p veylo-window -p veylo-type -p veylo-ui --locked
+          cargo clippy -p veylo-base -p veylo-window -p veylo-type -p veylo-ui --locked --all-targets -- -D warnings
+          cargo test -p veylo-base -p veylo-window -p veylo-type -p veylo-ui --locked
       - name: App clippy (all targets)
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
       - name: App tests

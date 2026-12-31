@@ -755,8 +755,7 @@ fn create_private(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.mode(0o600).custom_flags(veylo_base::unix::NO_LINK);
     }
     opts.open(path)
 }

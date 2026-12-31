@@ -107,6 +107,8 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 
 ## Repository Layout
 
+Veylo is written from the ground up: window, controls, typefaces, player and every decoder, network, store. The one library taken from others is encryption (rustls, ring and Mozilla's root certificates).
+
 | Path | What |
 | --- | --- |
 | `apps/veylo/` | The app: the screens (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
@@ -114,7 +116,7 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 | `crates/window/` | Our own windows on every system: Wayland and X11, Windows, macOS, Android |
 | `crates/ui/` | Our own controls, layout and drawing, which the screens are made of |
 | `crates/type/` | Our own typefaces: reading them, setting text of every script in them, drawing their letters, emoji |
-| `crates/base/` | What every part needs and the standard library does not have, all our own: JSON, errors, patterns, old encodings, packing, addresses, many things at once |
+| `crates/base/` | What every part needs and the standard library does not have, all our own: JSON, errors, patterns, old encodings, packing, addresses, many things at once, and what we ask of each system |
 | `crates/core/` | Stremio add-on protocol, the store of library, history and sync, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |
 | `crates/lang/` | The macros that hold every line of the interface in English and Italian |

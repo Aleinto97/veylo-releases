@@ -1,46 +1,38 @@
 //! What other programs hand over, in a pipe and as a list of files.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+use veylo_base::unix::{wait, Look};
 
 /// Nobody pastes more than this.
 const MOST: usize = 16 << 20;
 
 /// The end to read from, and the one to write into.
 pub fn pipe() -> Option<(OwnedFd, OwnedFd)> {
-    let mut ends = [0; 2];
-    // SAFETY: room for two files, which are ours alone then.
-    unsafe {
-        let is_made = libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) == 0;
-        is_made.then(|| (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])))
-    }
+    let (from, to) = std::io::pipe().ok()?;
+    Some((from.into(), to.into()))
 }
 /// All that comes, if it comes in time.
 pub fn read(from: OwnedFd, time: Duration) -> Option<Vec<u8>> {
     let end = Instant::now() + time;
+    let mut from = std::fs::File::from(from);
     let mut all = Vec::new();
     let mut buffer = vec![0_u8; 64 << 10];
     loop {
         let left = end.saturating_duration_since(Instant::now());
-        let mut look = libc::pollfd {
-            fd: from.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one file to look at, and a buffer as long as it says.
-        let count = unsafe {
-            match libc::poll(&mut look, 1, left.as_millis() as i32) {
-                1.. => libc::read(from.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()),
-                0 => return None,
-                _ => -1,
-            }
+        let count = match wait(&mut [Look::at(from.as_raw_fd())], Some(left)) {
+            Ok(0) => return None,
+            Ok(_) => from.read(&mut buffer),
+            Err(why) => Err(why),
         };
         match count {
-            0 => return Some(all),
-            1.. => all.extend_from_slice(&buffer[..count.cast_unsigned()]),
-            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return None,
+            Ok(0) => return Some(all),
+            Ok(count) => all.extend_from_slice(&buffer[..count]),
+            Err(why) if why.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
         }
         if all.len() > MOST {
             return None;

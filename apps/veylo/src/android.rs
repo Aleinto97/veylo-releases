@@ -81,10 +81,10 @@ fn write_logcat(priority: i32, text: &str) {
     #[link(name = "log")]
     extern "C" {
         fn __android_log_write(
-            prio: libc::c_int,
-            tag: *const libc::c_char,
-            text: *const libc::c_char,
-        ) -> libc::c_int;
+            prio: std::ffi::c_int,
+            tag: *const std::ffi::c_char,
+            text: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
     }
     // logcat cuts an entry at about 4 KB: one entry per line, long lines in pieces.
     const PIECE: usize = 1000;
@@ -111,14 +111,9 @@ fn write_logcat(priority: i32, text: &str) {
 fn route_stdio_to_logcat() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        use std::os::fd::FromRawFd;
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: pipe(2) fills the two-element array.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        let Ok((reader, writer)) = std::io::pipe() else {
             return;
-        }
-        // SAFETY: fds[0] is the pipe's fresh read end; the File owns it from here on.
-        let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        };
         let spawned = std::thread::Builder::new()
             .name("veylo-stdio".into())
             .spawn(move || {
@@ -129,14 +124,11 @@ fn route_stdio_to_logcat() {
                     write_logcat(LOG_WARN, &crate::backend::redact_diagnostic(&text));
                 }
             });
-        // SAFETY: plain descriptor calls on descriptors this function owns (fds[1]) or that every
-        // process has (1, 2). Without a reader the write end is dropped, never left to fill up.
-        unsafe {
-            if spawned.is_ok() {
-                libc::dup2(fds[1], libc::STDOUT_FILENO);
-                libc::dup2(fds[1], libc::STDERR_FILENO);
-            }
-            libc::close(fds[1]);
+        // (Without a reader the write end is dropped, never left to fill up.)
+        if spawned.is_ok() {
+            let writer = writer.into();
+            veylo_base::unix::stand_in(&writer, 1);
+            veylo_base::unix::stand_in(&writer, 2);
         }
     });
 }
@@ -157,20 +149,7 @@ fn install_early_panic_hook(file: PathBuf) {
 }
 
 /// A system property ("ro.build.characteristics"), None when unset.
-pub(crate) fn property(name: &std::ffi::CStr) -> Option<String> {
-    let mut value = [0 as libc::c_char; 92]; // PROP_VALUE_MAX
-                                             // SAFETY: a NUL-terminated name and a PROP_VALUE_MAX buffer, as bionic requires.
-    let n = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr()) };
-    if n <= 0 {
-        return None;
-    }
-    // SAFETY: bionic NUL-terminates the value inside the buffer.
-    let text = unsafe { std::ffi::CStr::from_ptr(value.as_ptr()) }
-        .to_string_lossy()
-        .trim()
-        .to_owned();
-    (!text.is_empty()).then_some(text)
-}
+pub(crate) use veylo_base::unix::property;
 
 /// Whether this device is a television (D-pad layout). Any of Android's own signals counts: the
 /// UI mode is television, the device has the Leanback feature (Android TV, Google TV), or the

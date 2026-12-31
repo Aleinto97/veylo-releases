@@ -14,9 +14,6 @@ workspace = true
 egui = { package = "veylo-ui", path = "../ui" }
 veylo-base = { path = "../base" }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = "0.2"
-
 # Its own `main`: a Mac has windows on its main thread alone.
 [[test]]
 name = "window"

@@ -3,7 +3,7 @@
 //! decoded pictures without a CPU copy.
 
 use std::ffi::{c_uint, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use veylo_base::log;
 
 use super::ffi::*;
@@ -110,15 +110,7 @@ pub(super) fn export_surface(display: &Display, surface: VASurfaceID) -> Result<
 /// For each fd, the first one that names the same buffer: Mesa up to 24.0
 /// exports one per plane of the one buffer it has.
 fn same_buffers(fds: &[OwnedFd]) -> Vec<usize> {
-    let buffer = |fd: &OwnedFd| {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: a valid fd and a stat buffer to fill.
-        let ok = unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } == 0;
-        // SAFETY: fstat succeeded, so `st` is initialised.
-        ok.then(|| unsafe { st.assume_init() })
-            .map(|st| (st.st_dev, st.st_ino))
-    };
-    let buffers: Vec<_> = fds.iter().map(buffer).collect();
+    let buffers: Vec<_> = fds.iter().map(veylo_base::unix::identity).collect();
     let first = |i: usize| {
         buffers[..i]
             .iter()
@@ -195,6 +187,79 @@ pub(super) fn probe(format: PixelFormat, width: u32, height: u32) -> Result<DmaB
     result
 }
 
+/// A picture of the graphics as the tests see it: as bytes, to read and to write.
+#[cfg(test)]
+pub(crate) mod mapped {
+    use std::ffi::{c_int, c_ulong, c_void};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::ptr::null_mut;
+
+    use crate::DmaBufExport;
+
+    unsafe extern "C" {
+        fn mmap(
+            at: *mut c_void,
+            long: usize,
+            may: c_int,
+            how: c_int,
+            file: RawFd,
+            from: isize,
+        ) -> *mut c_void;
+        fn munmap(at: *mut c_void, long: usize) -> c_int;
+        fn ioctl(file: RawFd, what: c_ulong, ...) -> c_int;
+    }
+    /// `PROT_READ`, `PROT_WRITE`; `MAP_SHARED`
+    const READ: c_int = 1;
+    const WRITE: c_int = 2;
+    const SHARED: c_int = 1;
+
+    /// (Between a `DMA_BUF_IOCTL_SYNC` that says so and one that says that it is over.)
+    pub struct Mapping {
+        fd: RawFd,
+        ptr: *mut u8,
+        len: usize,
+    }
+    impl Mapping {
+        /// None for what cannot be reached so.
+        pub fn new(export: &DmaBufExport) -> Option<Self> {
+            let fd = export.fd.as_raw_fd();
+            let len = usize::try_from(veylo_base::unix::length(&export.fd)?).ok()?;
+            let map = |may| {
+                // SAFETY: a new place for as much as there is.
+                let ptr = unsafe { mmap(null_mut(), len, may, SHARED, fd, 0) };
+                (ptr as isize != -1).then_some(ptr.cast())
+            };
+            if len == 0 {
+                return None;
+            }
+            // (What a decoder gives may be there to be read alone.)
+            let ptr = map(READ | WRITE).or_else(|| map(READ))?;
+            let its = Self { fd, ptr, len };
+            its.sync(3);
+            Some(its)
+        }
+        fn sync(&self, how: u64) {
+            /// `_IOW('b', 0, struct dma_buf_sync)`
+            const DMA_BUF_IOCTL_SYNC: c_ulong = 0x4008_6200;
+            // SAFETY: the one number that it wants.
+            unsafe { ioctl(self.fd, DMA_BUF_IOCTL_SYNC, &how) };
+        }
+        pub fn bytes(&mut self) -> &mut [u8] {
+            // SAFETY: as many as are there, until this goes.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            /// `DMA_BUF_SYNC_END`
+            const OVER: u64 = 4;
+            self.sync(3 | OVER);
+            // SAFETY: what was given, once.
+            unsafe { munmap(self.ptr.cast(), self.len) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,14 +277,9 @@ mod tests {
     /// Two fds of one buffer are one; two buffers go out as two.
     #[test]
     fn a_surface_in_one_or_two_buffers() {
-        let memfd = || {
-            // SAFETY: a NUL-terminated name; the fd is owned at once.
-            let fd = unsafe { libc::memfd_create(c"veylo-test".as_ptr(), libc::MFD_CLOEXEC) };
-            assert!(fd >= 0);
-            // SAFETY: a new fd of our own.
-            unsafe { OwnedFd::from_raw_fd(fd) }
-        };
-        let (one, other) = (memfd(), memfd());
+        let folder = veylo_base::temp::folder().unwrap();
+        let file = |name| OwnedFd::from(std::fs::File::create(folder.path().join(name)).unwrap());
+        let (one, other) = (file("one"), file("other"));
         let twice = [one.try_clone().unwrap(), one.try_clone().unwrap()];
         assert_eq!(same_buffers(&twice), [0, 0]);
         assert_eq!(same_buffers(&[one, other]), [0, 1]);

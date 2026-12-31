@@ -2075,32 +2075,22 @@ fn month_short(m: u32) -> String {
 pub fn local_offset(at: i64) -> i64 {
     #[cfg(unix)]
     {
-        let at = at as libc::time_t;
-        // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let known = unsafe { !libc::localtime_r(&at, &mut tm).is_null() };
-        if known {
-            tm.tm_gmtoff as i64
-        } else {
-            0
-        }
+        veylo_base::unix::wall(at).map_or(0, |wall| wall.ahead)
     }
     #[cfg(windows)]
     {
-        use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        use crate::system::windows::{times, Time};
         let _ = at;
-        // SAFETY: plain system calls.
-        let (here, there) = unsafe { (GetLocalTime(), GetSystemTime()) };
-        let secs = |t: &windows::Win32::Foundation::SYSTEMTIME| {
-            i64::from(t.wHour) * 3600 + i64::from(t.wMinute) * 60 + i64::from(t.wSecond)
-        };
+        let [here, there] = times();
+        let secs =
+            |t: &Time| i64::from(t.hour) * 3600 + i64::from(t.minute) * 60 + i64::from(t.second);
         // A day apart at most, whichever way the date line goes; in quarters of an hour.
         let off = secs(&here) - secs(&there)
             + 86_400
-                * (i64::from(here.wDay != there.wDay)
-                    * if (here.wMonth, here.wDay) > (there.wMonth, there.wDay)
-                        && !(here.wMonth == 12 && there.wMonth == 1)
-                        || (here.wMonth == 1 && there.wMonth == 12)
+                * (i64::from(here.day != there.day)
+                    * if (here.month, here.day) > (there.month, there.day)
+                        && !(here.month == 12 && there.month == 1)
+                        || (here.month == 1 && there.month == 12)
                     {
                         1
                     } else {

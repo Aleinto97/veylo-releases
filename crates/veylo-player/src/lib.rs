@@ -27,6 +27,8 @@ mod robust;
 pub mod stills;
 pub mod subs;
 pub mod swdec;
+#[cfg(windows)]
+mod system_windows;
 pub use swdec::pictures;
 pub mod sync;
 pub mod time;

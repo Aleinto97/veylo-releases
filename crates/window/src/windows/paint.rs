@@ -8,14 +8,14 @@ use std::rc::Rc;
 
 use egui::epaint::{ClippedPrimitive, ImageData, ImageDelta, Mesh, Primitive, Vertex};
 use egui::{ColorImage, TextureFilter, TextureId, TextureOptions, TextureWrapMode, TexturesDelta};
-use veylo_base::com::{check, Failed};
-use veylo_base::log;
-
-use super::graphics::{
-    self as is, Blend, BlendOne, BufferLook, Bytes, Canvas, Context1, Cube, Mapped, Part, Raster,
+use veylo_base::com::{check, Failed, Object};
+use veylo_base::graphics::{
+    self as is, Blend, BlendOne, BufferLook, Bytes, Context1, Cube, Mapped, Part, Place, Raster,
     Sampler, Texture, TextureLook, Viewport,
 };
-use super::system::Rect;
+use veylo_base::log;
+
+use super::graphics::{Canvas, Graphics};
 use crate::paint::{cut, Paint};
 
 /// (The noise that hides the steps of a gradient is the same as OpenGL's.)
@@ -46,14 +46,14 @@ float4 fill(Corner corner) : SV_TARGET {
 /// A picture of the interface's.
 struct Picture {
     texture: Texture,
-    view: Texture,
-    sampler: Texture,
+    view: Object,
+    sampler: Object,
     size: [usize; 2],
     has_smaller: bool,
 }
 /// Room for the corners of a frame, or for the order in which they are drawn.
 struct Room {
-    buffer: Option<Texture>,
+    buffer: Option<Object>,
     bytes: usize,
     bind: u32,
 }
@@ -61,16 +61,16 @@ struct Room {
 /// Draws the interface into the window's picture.
 pub struct Painter {
     canvas: Rc<Canvas>,
-    vertex_shader: Texture,
-    pixel_shader: Texture,
-    layout: Texture,
-    blend: Texture,
-    raster: Texture,
-    constants: Texture,
+    vertex_shader: Object,
+    pixel_shader: Object,
+    layout: Object,
+    blend: Object,
+    raster: Object,
+    constants: Object,
     vertices: Room,
     indices: Room,
     pictures: HashMap<TextureId, Picture>,
-    samplers: HashMap<TextureOptions, Texture>,
+    samplers: HashMap<TextureOptions, Object>,
     parts: Option<Context1>,
     has_failed: bool,
 }
@@ -78,8 +78,12 @@ impl Painter {
     pub fn new(canvas: Rc<Canvas>) -> Result<Self, String> {
         let graphics = &canvas.graphics;
         let device = &graphics.device;
-        let vertex = graphics.compile(SHADERS, c"lay", c"vs_4_0")?;
-        let pixel = graphics.compile(SHADERS, c"fill", c"ps_4_0")?;
+        let shader = |name, kind| {
+            let code = is::compile(SHADERS, &[], name, kind, 0);
+            code.map_err(|why| format!("a shader: {why}"))
+        };
+        let vertex = shader(c"lay", c"vs_4_0")?;
+        let pixel = shader(c"fill", c"ps_4_0")?;
         let part = |name: &'static std::ffi::CStr, format, at: usize| Part {
             name: name.as_ptr(),
             index: 0,
@@ -138,16 +142,15 @@ impl Painter {
             let make = |said: &dyn Fn(*mut *mut c_void) -> i32| {
                 let mut made = null_mut();
                 let said = said(&mut made);
-                Texture::made(said, made).map_err(failed)
+                Object::made(said, made).map_err(failed)
             };
-            let (at, long) = (vertex.bytes(), vertex.long());
-            let vertex_shader = make(&|made| device.vertex_shader(at, long, null_mut(), made))?;
+            let (at, long) = (vertex.as_ptr().cast(), vertex.len());
             let layout = make(&|made| device.layout(parts.as_ptr(), 3, at, long, made))?;
-            let (at, long) = (pixel.bytes(), pixel.long());
-            let pixel_shader = make(&|made| device.pixel_shader(at, long, null_mut(), made))?;
+            let vertex_shader = device.new_vertex_shader(&vertex).map_err(failed)?;
+            let pixel_shader = device.new_pixel_shader(&pixel).map_err(failed)?;
             let blend = make(&|made| device.blend(&blend, made))?;
-            let raster = make(&|made| device.raster(&raster, made))?;
-            let constants = make(&|made| device.buffer(&constants, null(), made))?;
+            let raster = device.new_raster(&raster).map_err(failed)?;
+            let constants = device.new_buffer(&constants).map_err(failed)?;
             let room = |bind| Room {
                 buffer: None,
                 bytes: 0,
@@ -176,7 +179,7 @@ impl Painter {
             log::warn!("the interface: {what}: {why}");
         }
     }
-    fn begin(&self, view: &Texture, [wide, high]: [u32; 2], points: [f32; 2]) {
+    fn begin(&self, view: &Object, [wide, high]: [u32; 2], points: [f32; 2]) {
         let context = &self.canvas.graphics.context;
         let viewport = Viewport {
             x: 0.0,
@@ -188,7 +191,7 @@ impl Painter {
         };
         let each = size_of::<Vertex>() as u32;
         let constants = [points[0], points[1], 0.0, 0.0];
-        let raw = |room: &Room| room.buffer.as_ref().map_or(null_mut(), Texture::raw);
+        let raw = |room: &Room| room.buffer.as_ref().map_or(null_mut(), Object::raw);
         // SAFETY: everything was made by this device and is held here; the numbers are copied.
         unsafe {
             let from = constants.as_ptr().cast();
@@ -291,11 +294,10 @@ impl Painter {
                         layer: 0,
                     };
                     let first = if has_smaller { null() } else { &raw const with };
-                    let (mut texture, mut view) = (null_mut(), null_mut());
+                    let mut texture = null_mut();
                     let said = graphics.device.texture(&look, first, &mut texture);
                     let texture = Texture::made(said, texture)?;
-                    let said = graphics.device.view(texture.raw(), null(), &mut view);
-                    let view = Texture::made(said, view)?;
+                    let view = graphics.device.new_view(&texture, None)?;
                     if has_smaller {
                         let raw = texture.raw();
                         graphics.context.update(raw, 0, null(), from, line, 0);
@@ -320,16 +322,11 @@ impl Painter {
         }
         Ok(())
     }
-    fn sampler(&mut self, options: &TextureOptions) -> Result<Texture, Failed> {
+    fn sampler(&mut self, options: &TextureOptions) -> Result<Object, Failed> {
         if let Some(known) = self.samplers.get(options) {
             return Ok(known.clone());
         }
-        let mut made = null_mut();
-        // SAFETY: a structure that is read while it is there, and what is made is ours.
-        let sampler = unsafe {
-            let said = (self.canvas.graphics.device).sampler(&how(options), &mut made);
-            Texture::made(said, made)?
-        };
+        let sampler = self.canvas.graphics.device.new_sampler(&how(options))?;
         self.samplers.insert(*options, sampler.clone());
         Ok(sampler)
     }
@@ -340,7 +337,7 @@ impl Painter {
         let context = &self.canvas.graphics.context;
         let part = |clip| {
             let [left, top, right, bottom] = cut(size, scale, clip);
-            Rect {
+            Place {
                 left,
                 top,
                 right: right.max(left),
@@ -401,7 +398,7 @@ impl Painter {
             more: 0,
         };
         let mut points = Vec::with_capacity(wide as usize * high as usize * 4);
-        let mut made = null_mut();
+        let copy = graphics.device.new_texture(&look)?;
         let mut there = Mapped {
             there: null_mut(),
             line: 0,
@@ -409,11 +406,12 @@ impl Painter {
         };
         // SAFETY: as large as the window's picture; each line has as many points as it says, and is as long as told.
         unsafe {
-            let said = graphics.device.texture(&look, null(), &mut made);
-            let copy = Texture::made(said, made)?;
             graphics.context.copy(copy.raw(), picture.raw());
-            // (`D3D11_MAP_READ`)
-            check(graphics.context.map(copy.raw(), 0, 1, 0, &mut there))?;
+            check(
+                graphics
+                    .context
+                    .map(copy.raw(), 0, is::TO_READ, 0, &mut there),
+            )?;
             for y in 0..high as usize {
                 let line = there.there.cast::<u8>().add(y * there.line as usize);
                 points.extend_from_slice(std::slice::from_raw_parts(line, wide as usize * 4));
@@ -476,7 +474,7 @@ impl Room {
     /// The parts are together as long as `long`.
     unsafe fn fill<'a>(
         &mut self,
-        graphics: &is::Graphics,
+        graphics: &Graphics,
         long: usize,
         parts: impl Iterator<Item = &'a [u8]>,
     ) -> Result<(), Failed> {
@@ -495,12 +493,7 @@ impl Room {
                 more: 0,
                 each: 0,
             };
-            let mut made = null_mut();
-            // SAFETY: a structure that is read while it is there, and what is made is ours.
-            self.buffer = Some(unsafe {
-                let said = graphics.device.buffer(&look, null(), &mut made);
-                Texture::made(said, made)?
-            });
+            self.buffer = Some(graphics.device.new_buffer(&look)?);
             self.bytes = bytes;
         }
         let Some(buffer) = &self.buffer else {
@@ -512,10 +505,10 @@ impl Room {
             layer: 0,
         };
         // SAFETY: there is room for all of them, says the caller, and nobody else looks at it meanwhile. (What was in
-        // it is not kept, `D3D11_MAP_WRITE_DISCARD`: the graphics may still draw with that.)
+        // it is not kept: the graphics may still draw with that.)
         unsafe {
             let context = &graphics.context;
-            check(context.map(buffer.raw(), 0, 4, 0, &mut there))?;
+            check(context.map(buffer.raw(), 0, is::TO_WRITE_ANEW, 0, &mut there))?;
             let mut at = 0;
             for part in parts {
                 let to = there.there.cast::<u8>().add(at);

@@ -620,14 +620,7 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 /// failures are ignored).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn drop_page_cache(file: &File, offset: u64, len: usize) {
-    use std::os::fd::AsRawFd;
-    let (Ok(off), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
-        return;
-    };
-    // SAFETY: plain syscall on a file descriptor owned by `file`.
-    unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), off, len, libc::POSIX_FADV_DONTNEED);
-    }
+    veylo_base::unix::need_no_more(file, offset, len);
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]

@@ -24,52 +24,14 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::ffi::c_void;
-use std::mem::ManuallyDrop;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use veylo_base::{library::Library, log};
 
-use windows::core::{Interface, GUID, HRESULT, PWSTR};
-use windows::Win32::Foundation::{E_UNEXPECTED, RPC_E_CHANGED_MODE};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, ID3D11VideoDevice, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
-    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
-    D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0,
-    D3D11_TEXTURE2D_DESC, D3D11_VIDEO_DECODER_DESC,
+use veylo_base::com::{check, Failed, Guid};
+use veylo_base::graphics::{
+    DecoderLook, Factory, VideoDevice, FOR_DECODING, FOR_LOOKING, GONE, NV12, P010,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
-};
-use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, MF2DBuffer_LockFlags_Read, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFSampleExtension_Discontinuity, MFT_FRIENDLY_NAME_Attribute,
-    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_I420,
-    MFVideoFormat_IYUV, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
-    MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
-    MF_E_DXGI_DEVICE_NOT_INITIALIZED, MF_E_DXGI_NEW_VIDEO_DEVICE, MF_E_NOTACCEPTING,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_SAMPLEALLOCATOR_EMPTY, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL, MF_MT_MAX_LUMINANCE_LEVEL,
-    MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MIN_MASTERING_LUMINANCE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_SA_D3D11_BINDFLAGS,
-    MF_SA_D3D11_SHARED_WITHOUT_MUTEX, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT,
-    MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-};
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use veylo_base::log;
 
 use crate::bitstream::{
     self, av1::Av1Config, AnnexB, AuScan, ColorSignal, NalCodec, PreRollGate, StreamLight,
@@ -83,14 +45,12 @@ use crate::{
 
 use super::d3d11_windows::{self, D3d11Picture, DecodePath, DetachPool, SharedDevice};
 use super::direct_output::{video_output_pref, VideoOutputPref};
+use super::foundation::*;
 use super::texture_hold::{Hold, HoldBook, DISPLAY_WAIT, HOLD_BUDGET};
 use super::windows_rules::{self as rules, Sequence};
 use super::HwProbe;
+use crate::system_windows as system;
 
-/// `MF_VERSION` (`MF_SDK_VERSION << 16 | MF_API_VERSION`).
-const MF_VERSION: u32 = 0x0002_0070;
-/// `MFSTARTUP_LITE`: no socket library (we only use transforms).
-const MFSTARTUP_LITE: u32 = 1;
 /// Media Foundation time unit: 100 ns.
 const HNS_PER_SEC: f64 = 10_000_000.0;
 /// Back-to-back stream changes / type renegotiations tolerated in one pull.
@@ -108,13 +68,13 @@ const MAX_REFUSALS: u32 = 3;
 /// How often a graphics driver that went away is looked for.
 const DRIVER_WAIT: Duration = Duration::from_millis(500);
 /// The makers' own decoders, driven by events.
-const MAKERS_DECODERS: i32 =
-    MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
+const MAKERS_DECODERS: u32 =
+    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 /// The others: Microsoft's, which decode on the graphics chip too. (With
 /// `MFT_ENUM_FLAG_HARDWARE` the makers' would be among them, and first.)
-const OTHER_DECODERS: i32 = MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0;
+const OTHER_DECODERS: u32 = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 
-fn hwdec_err(what: &str, e: windows::core::Error) -> PlayerError {
+fn hwdec_err(what: &str, e: Failed) -> PlayerError {
     PlayerError::HwDec(format!("Media Foundation: {what} failed: {e}"))
 }
 
@@ -127,112 +87,57 @@ fn would_block() -> PlayerError {
 // Run-time loaded mfplat.dll
 // ---------------------------------------------------------------------------
 
-type MfStartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
-type MfCreateObjectFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
-type MfCreateMemoryBufferFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
-type MftEnumExFn = unsafe extern "system" fn(
-    GUID,
-    u32,
-    *const MFT_REGISTER_TYPE_INFO,
-    *const MFT_REGISTER_TYPE_INFO,
-    *mut *mut *mut c_void,
-    *mut u32,
-) -> HRESULT;
-type MfCreateDxgiDeviceManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
-
-/// The `mfplat.dll` entry points this backend uses, resolved once.
-struct MfApi {
-    create_media_type: MfCreateObjectFn,
-    create_sample: MfCreateObjectFn,
-    create_memory_buffer: MfCreateMemoryBufferFn,
-    enum_ex: MftEnumExFn,
-    /// Windows 8+; without it decoding stays in software.
-    create_dxgi_device_manager: Option<MfCreateDxgiDeviceManagerFn>,
-}
+/// Media Foundation, loaded and started once.
+struct MfApi(Platform);
 
 static MF_API: OnceLock<std::result::Result<MfApi, String>> = OnceLock::new();
 
 impl MfApi {
     /// The loaded API, or why Media Foundation is unavailable.
     fn get() -> Result<&'static MfApi> {
+        let load = || {
+            ensure_com();
+            Platform::open().map(MfApi)
+        };
         MF_API
-            .get_or_init(Self::load)
+            .get_or_init(load)
             .as_ref()
             .map_err(|e| PlayerError::HwDec(format!("Media Foundation unavailable: {e}")))
     }
 
-    fn load() -> std::result::Result<MfApi, String> {
-        ensure_com();
-        // SAFETY: loading a system DLL from System32 only; its DllMain is
-        // Microsoft's own.
-        let lib = unsafe { Library::open("mfplat.dll") }?;
-        // SAFETY: the symbol types match the documented mfplat.h prototypes.
-        unsafe {
-            let startup: MfStartupFn = lib.get("MFStartup")?;
-            let api = MfApi {
-                create_media_type: lib.get("MFCreateMediaType")?,
-                create_sample: lib.get("MFCreateSample")?,
-                create_memory_buffer: lib.get("MFCreateMemoryBuffer")?,
-                enum_ex: lib.get("MFTEnumEx")?,
-                create_dxgi_device_manager: lib.get("MFCreateDXGIDeviceManager").ok(),
-            };
-            // Never shut down: decoders may live on any thread until exit.
-            startup(MF_VERSION, MFSTARTUP_LITE)
-                .ok()
-                .map_err(|e| format!("MFStartup: {e}"))?;
-            Ok(api)
-        }
+    fn media_type(&self) -> Result<MediaType> {
+        let made = self.0.new_type();
+        made.map_err(|e| hwdec_err("MFCreateMediaType", e))
     }
 
-    fn media_type(&self) -> Result<IMFMediaType> {
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: out pointer receives an owned reference on success.
-        unsafe {
-            (self.create_media_type)(&mut raw)
-                .ok()
-                .map_err(|e| hwdec_err("MFCreateMediaType", e))?;
-            Ok(IMFMediaType::from_raw(raw))
-        }
+    fn sample(&self) -> Result<Sample> {
+        let made = self.0.new_sample();
+        made.map_err(|e| hwdec_err("MFCreateSample", e))
     }
 
-    fn sample(&self) -> Result<IMFSample> {
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: as above.
-        unsafe {
-            (self.create_sample)(&mut raw)
-                .ok()
-                .map_err(|e| hwdec_err("MFCreateSample", e))?;
-            Ok(IMFSample::from_raw(raw))
-        }
-    }
-
-    fn memory_buffer(&self, len: u32) -> Result<IMFMediaBuffer> {
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: as above.
-        unsafe {
-            (self.create_memory_buffer)(len.max(1), &mut raw)
-                .ok()
-                .map_err(|e| hwdec_err("MFCreateMemoryBuffer", e))?;
-            Ok(IMFMediaBuffer::from_raw(raw))
-        }
+    fn memory_buffer(&self, len: u32) -> Result<Buffer> {
+        let made = self.0.new_buffer(len);
+        made.map_err(|e| hwdec_err("MFCreateMemoryBuffer", e))
     }
 
     /// Video decoders taking `subtype`, best first: the vendors' hardware
     /// (asynchronous) MFTs, unless `VEYLO_MF_ASYNC=0`, then the synchronous
     /// ones.
-    fn decoders(&self, subtype: &GUID) -> Result<Decoders> {
+    fn decoders(&self, subtype: &Guid) -> Result<Decoders> {
+        let list = |how| {
+            let list = self.0.decoders(subtype, how);
+            list.map_err(|e| hwdec_err("MFTEnumEx", e))
+        };
         let asynchronous = if async_allowed() {
-            self.enumerate(subtype, MAKERS_DECODERS)
-                .unwrap_or_else(|e| {
-                    log::debug!("mf: no hardware decoder list: {e}");
-                    Vec::new()
-                })
+            list(MAKERS_DECODERS).unwrap_or_else(|e| {
+                log::debug!("mf: no hardware decoder list: {e}");
+                Vec::new()
+            })
         } else {
             Vec::new()
         };
-        let synchronous = self.enumerate(subtype, OTHER_DECODERS);
         // One list failing is fine while the other has decoders.
-        let synchronous = match synchronous {
+        let synchronous = match list(OTHER_DECODERS) {
             Ok(list) => list,
             Err(_) if !asynchronous.is_empty() => Vec::new(),
             Err(e) => return Err(e),
@@ -242,51 +147,15 @@ impl MfApi {
             synchronous,
         })
     }
-
-    /// `MFTEnumEx` for video decoders taking `subtype`.
-    fn enumerate(&self, subtype: &GUID, flags: i32) -> Result<Vec<IMFActivate>> {
-        let input = MFT_REGISTER_TYPE_INFO {
-            guidMajorType: MFMediaType_Video,
-            guidSubtype: *subtype,
-        };
-        let flags = flags as u32;
-        let mut array: *mut *mut c_void = std::ptr::null_mut();
-        let mut count = 0u32;
-        // SAFETY: MFTEnumEx fills a CoTaskMem array of `count` owned
-        // IMFActivate pointers, freed below after taking ownership.
-        unsafe {
-            (self.enum_ex)(
-                MFT_CATEGORY_VIDEO_DECODER,
-                flags,
-                &input,
-                std::ptr::null(),
-                &mut array,
-                &mut count,
-            )
-            .ok()
-            .map_err(|e| hwdec_err("MFTEnumEx", e))?;
-            let mut out = Vec::with_capacity(count as usize);
-            if !array.is_null() {
-                for i in 0..count as usize {
-                    let raw = *array.add(i);
-                    if !raw.is_null() {
-                        out.push(IMFActivate::from_raw(raw));
-                    }
-                }
-                CoTaskMemFree(Some(array as *const c_void));
-            }
-            Ok(out)
-        }
-    }
 }
 
 /// The decoder MFTs for one subtype, each list best first.
 #[derive(Default)]
 struct Decoders {
     /// The vendors' hardware MFTs (asynchronous).
-    asynchronous: Vec<IMFActivate>,
+    asynchronous: Vec<Maker>,
     /// Microsoft's (and other) synchronous MFTs, DXVA when D3D11-aware.
-    synchronous: Vec<IMFActivate>,
+    synchronous: Vec<Maker>,
 }
 
 impl Decoders {
@@ -294,7 +163,7 @@ impl Decoders {
         self.asynchronous.is_empty() && self.synchronous.is_empty()
     }
 
-    fn iter(&self) -> impl Iterator<Item = &IMFActivate> {
+    fn iter(&self) -> impl Iterator<Item = &Maker> {
         self.asynchronous.iter().chain(&self.synchronous)
     }
 }
@@ -317,8 +186,10 @@ fn ensure_com() {
         }
         // SAFETY: plain COM initialisation of the calling thread; never
         // uninitialised (the thread keeps using COM objects until it ends).
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
+        // (`COINIT_MULTITHREADED`)
+        let said = unsafe { system::CoInitializeEx(std::ptr::null_mut(), 0) };
+        const RPC_E_CHANGED_MODE: Failed = Failed(0x8001_0106_u32 as i32);
+        if matches!(check(said), Ok(()) | Err(RPC_E_CHANGED_MODE)) {
             ready.set(true);
         }
     });
@@ -328,7 +199,7 @@ fn ensure_com() {
 // Probe
 // ---------------------------------------------------------------------------
 
-const CODECS: [(&str, GUID); 4] = [
+const CODECS: [(&str, Guid); 4] = [
     ("h264", MFVideoFormat_H264),
     ("hevc", MFVideoFormat_HEVC),
     ("vp9", MFVideoFormat_VP90),
@@ -350,7 +221,7 @@ pub fn probe() -> Result<HwProbe> {
         }
         codecs.push(codec);
         for activate in decoders.iter() {
-            if let Some(name) = friendly_name(activate) {
+            if let Some(name) = activate.text(&MFT_FRIENDLY_NAME_Attribute) {
                 let entry = format!("{codec}: {name}");
                 if !profiles.contains(&entry) {
                     profiles.push(entry);
@@ -363,15 +234,17 @@ pub fn probe() -> Result<HwProbe> {
             "Media Foundation has no video decoder for H.264, HEVC, VP9 or AV1".into(),
         ));
     }
+    let (device, is_chip) =
+        primary_adapter().unwrap_or_else(|| ("default adapter".to_owned(), false));
     Ok(HwProbe {
         backend: "mediafoundation",
-        device: default_adapter_name().unwrap_or_else(|| "default adapter".into()),
+        device,
         vendor: "Microsoft Media Foundation".into(),
         profiles,
         codecs,
         // Decoder textures reach the screen without a copy on a GPU (see
         // `d3d11_windows`); a software adapter keeps the copy path.
-        zero_copy: primary_adapter_is_hardware(),
+        zero_copy: is_chip,
     })
 }
 
@@ -385,18 +258,15 @@ pub fn decodes() -> Result<DecodeCaps> {
     let chip = d3d11_windows::shared_device()
         .ok()
         .filter(|d| d.video && !d.software)
-        .and_then(|d| d.device.cast::<ID3D11VideoDevice>().ok());
+        .and_then(|d| VideoDevice::from(d.device.object()).ok());
     let limit = on_the_processor();
-    let codec = |subtype: GUID, eight: GUID, ten: Option<GUID>| -> CodecDecode {
+    let codec = |subtype: Guid, eight: Guid, ten: Option<Guid>| -> CodecDecode {
         let installed = !api.decoders(&subtype).unwrap_or_default().is_empty();
-        let takes = |profile: GUID, format| {
+        let takes = |profile: Guid, format| {
             let chip = chip.as_ref().filter(|_| installed)?;
             chip_takes(chip, &profile, format)
         };
-        let gpu = [
-            takes(eight, DXGI_FORMAT_NV12),
-            ten.and_then(|ten| takes(ten, DXGI_FORMAT_P010)),
-        ];
+        let gpu = [takes(eight, NV12), ten.and_then(|ten| takes(ten, P010))];
         rules::of_codec(installed, gpu, ten.is_some(), limit)
     };
     let av1 = D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0;
@@ -424,72 +294,32 @@ pub fn decodes() -> Result<DecodeCaps> {
 
 /// The largest pictures the graphics chip decodes with `profile` into
 /// `format`.
-fn chip_takes(chip: &ID3D11VideoDevice, profile: &GUID, format: DXGI_FORMAT) -> Option<MaxPicture> {
+fn chip_takes(chip: &VideoDevice, profile: &Guid, format: u32) -> Option<MaxPicture> {
+    let mut knows = 0;
     // SAFETY: plain queries of a live device.
-    let knows = unsafe { chip.CheckVideoDecoderFormat(profile, format) };
-    if !knows.is_ok_and(|yes| yes.as_bool()) {
+    check(unsafe { chip.decodes_into(profile, format, &mut knows) }).ok()?;
+    if knows == 0 {
         return None;
     }
     rules::largest(|width, height| {
-        let wanted = D3D11_VIDEO_DECODER_DESC {
-            Guid: *profile,
-            SampleWidth: width,
-            SampleHeight: height,
-            OutputFormat: format,
+        let wanted = DecoderLook {
+            profile: *profile,
+            wide: width,
+            high: height,
+            format,
         };
+        let mut many = 0;
         // SAFETY: as above.
-        unsafe { chip.GetVideoDecoderConfigCount(&wanted) }.is_ok_and(|n| n > 0)
+        unsafe { chip.ways(&wanted, &mut many) >= 0 && many > 0 }
     })
 }
 
-/// The primary adapter has a GPU behind it (not WARP / the Basic Render
-/// Driver).
-fn primary_adapter_is_hardware() -> bool {
-    // SAFETY: plain DXGI enumeration.
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return false;
-        };
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
-            return false;
-        };
-        adapter.GetDesc1().is_ok_and(|d| {
-            d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-                && !(d.VendorId == 0x1414 && d.DeviceId == 0x8c)
-        })
-    }
-}
-
-fn friendly_name(activate: &IMFActivate) -> Option<String> {
-    let mut value = PWSTR::null();
-    let mut len = 0u32;
-    // SAFETY: GetAllocatedString returns a CoTaskMem string we free.
-    unsafe {
-        activate
-            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut value, &mut len)
-            .ok()?;
-        if value.is_null() {
-            return None;
-        }
-        let name = value.to_string().ok();
-        CoTaskMemFree(Some(value.0 as *const c_void));
-        name
-    }
-}
-
-fn default_adapter_name() -> Option<String> {
-    // SAFETY: plain DXGI enumeration.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter: IDXGIAdapter1 = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        let end = desc
-            .Description
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(desc.Description.len());
-        Some(String::from_utf16_lossy(&desc.Description[..end]))
-    }
+/// The primary adapter: its name, and whether it has a GPU behind it (not
+/// WARP / the Basic Render Driver).
+fn primary_adapter() -> Option<(String, bool)> {
+    let adapter = Factory::open().ok()?.adapters().next()?;
+    let (name, is_software) = adapter.told().ok()?;
+    Some((name, !is_software))
 }
 
 // ---------------------------------------------------------------------------
@@ -565,9 +395,9 @@ fn refused_config(track: &VideoTrackInfo) -> Option<String> {
 /// error otherwise (`None` for an empty list).
 fn first_usable(
     api: &'static MfApi,
-    activates: &[IMFActivate],
+    activates: &[Maker],
     track: &VideoTrackInfo,
-    subtype: GUID,
+    subtype: Guid,
 ) -> std::result::Result<MfVideoDecoder, Option<PlayerError>> {
     let mut last_err = None;
     for activate in activates {
@@ -590,7 +420,7 @@ enum OutLayout {
 }
 
 impl OutLayout {
-    fn of(subtype: &GUID) -> Option<Self> {
+    fn of(subtype: &Guid) -> Option<Self> {
         match *subtype {
             s if s == MFVideoFormat_NV12 => Some(Self::Nv12),
             s if s == MFVideoFormat_P010 => Some(Self::P010),
@@ -629,10 +459,10 @@ struct OutputFormat {
 pub struct MfVideoDecoder {
     name: String,
     api: &'static MfApi,
-    transform: IMFTransform,
+    transform: Transform,
     /// The device the MFT decodes on (shared with the presenter) and the
     /// manager it reaches it through.
-    dxva: Option<(Arc<SharedDevice>, IMFDXGIDeviceManager)>,
+    dxva: Option<(Arc<SharedDevice>, Manager)>,
     hardware: bool,
     /// Pictures may leave as textures ([`VideoDecoder::decode_dmabuf`]).
     texture_out: bool,
@@ -650,16 +480,16 @@ pub struct MfVideoDecoder {
     pending_cpu: Vec<VideoFrame>,
     /// What made this decoder, to make it again after a device loss; it is
     /// shut down when the decoder is dropped.
-    origin: Option<(IMFActivate, Box<VideoTrackInfo>, GUID)>,
+    origin: Option<(Maker, Box<VideoTrackInfo>, Guid)>,
     /// An asynchronous (hardware) MFT: its event queue.
-    events: Option<IMFMediaEventGenerator>,
+    events: Option<Events>,
     /// `METransformNeedInput` events not answered yet.
     need_input: u32,
     /// `METransformDrainComplete` arrived.
     drained: bool,
     /// The synchronous decoders that take over when an asynchronous one
     /// fails (empty for a synchronous decoder, or once used).
-    sync_fallback: Vec<IMFActivate>,
+    sync_fallback: Vec<Maker>,
     /// A call failed because the Direct3D device is gone.
     device_gone: bool,
     /// Rebuilds since the last decoded picture.
@@ -700,7 +530,7 @@ pub struct MfVideoDecoder {
     /// Output buffer handed to a software MFT (it does not allocate its
     /// own), reused for every picture of one output size: a fresh 4K
     /// buffer per frame was 12-25 MB of allocation and page faults.
-    out_buffer: Option<(u32, IMFMediaBuffer)>,
+    out_buffer: Option<(u32, Buffer)>,
     out: Option<OutputFormat>,
     seek_floor: Option<f64>,
     frame_duration: f64,
@@ -721,204 +551,185 @@ unsafe impl Send for MfVideoDecoder {}
 impl MfVideoDecoder {
     fn new(
         api: &'static MfApi,
-        activate: &IMFActivate,
+        activate: &Maker,
         track: &VideoTrackInfo,
-        subtype: GUID,
+        subtype: Guid,
     ) -> Result<Self> {
-        // SAFETY: COM calls on live interfaces; every out value is owned.
-        unsafe {
-            let transform: IMFTransform = activate.ActivateObject().map_err(|e| {
-                let _ = activate.ShutdownObject();
-                hwdec_err("IMFActivate::ActivateObject", e)
-            })?;
-            let attributes = transform.GetAttributes().ok();
-            let name = friendly_name(activate).unwrap_or_else(|| "Media Foundation".into());
-            // An asynchronous MFT (a vendor's hardware decoder) is unlocked
-            // before anything else and then driven by its events.
-            let mut events = None;
-            if let Some(attrs) = &attributes {
-                if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
-                    let refused = |what: &str, e: windows::core::Error| {
-                        let _ = activate.ShutdownObject();
-                        PlayerError::HwDec(format!(
-                            "{name}: asynchronous decoder: {what} ({:#010x})",
-                            e.code().0 as u32
-                        ))
-                    };
-                    attrs
-                        .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
-                        .map_err(|e| refused("MF_TRANSFORM_ASYNC_UNLOCK", e))?;
-                    events = Some(
-                        transform
-                            .cast::<IMFMediaEventGenerator>()
-                            .map_err(|e| refused("no event generator", e))?,
-                    );
-                }
+        let transform = activate.transform().map_err(|e| {
+            activate.let_go();
+            hwdec_err("IMFActivate::ActivateObject", e)
+        })?;
+        let attributes = transform.all_notes();
+        let name = activate
+            .text(&MFT_FRIENDLY_NAME_Attribute)
+            .unwrap_or_else(|| "Media Foundation".into());
+        // An asynchronous MFT (a vendor's hardware decoder) is unlocked
+        // before anything else and then driven by its events.
+        let mut events = None;
+        if let Some(attrs) = &attributes {
+            if attrs.number(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
+                let refused = |what: &str, e: Failed| {
+                    activate.let_go();
+                    PlayerError::HwDec(format!("{name}: asynchronous decoder: {what} ({e})"))
+                };
+                attrs
+                    .set_number(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .map_err(|e| refused("MF_TRANSFORM_ASYNC_UNLOCK", e))?;
+                let its = Events::from(transform.object());
+                events = Some(its.map_err(|e| refused("no event generator", e))?);
             }
-
-            let mut dxva = None;
-            let mut declined = String::new();
-            let d3d_aware = attributes
-                .as_ref()
-                .is_some_and(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0);
-            let dxva_allowed = std::env::var("VEYLO_MF_DXVA").map_or(true, |v| v != "0");
-            let forced = video_output_pref() == VideoOutputPref::Direct;
-            if !dxva_allowed {
-                declined = "VEYLO_MF_DXVA=0".into();
-            } else if !d3d_aware {
-                declined = "no hardware decoder (the decoder is not Direct3D 11 aware)".into();
-            } else {
-                match api.dxva_manager() {
-                    // A software adapter decodes on the CPU either way:
-                    // the MFT's own memory output is the shortest path
-                    // (unless asked for, to exercise the texture path).
-                    Ok((device, _)) if device.software && !forced => {
-                        declined = format!("software adapter ({})", device.adapter_name);
-                    }
-                    Ok((device, _)) if !device.video => {
-                        declined =
-                            format!("adapter without video decoding ({})", device.adapter_name);
-                    }
-                    Ok(pair) => {
-                        match transform
-                            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, pair.1.as_raw() as usize)
-                        {
-                            Ok(()) => dxva = Some(pair),
-                            Err(e) => {
-                                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-                                declined = format!(
-                                    "the decoder refused the Direct3D 11 device ({:#010x})",
-                                    e.code().0 as u32
-                                );
-                            }
-                        }
-                    }
-                    Err(why) => declined = format!("no hardware decoder ({why})"),
-                }
-            }
-            // A vendor's MFT is only worth it on the shared device: without
-            // it a synchronous decoder does the same, with fewer moving parts.
-            if events.is_some() && dxva.is_none() {
-                let _ = activate.ShutdownObject();
-                return Err(PlayerError::HwDec(format!(
-                    "{name}: asynchronous decoder without the shared device ({declined})"
-                )));
-            }
-            // Decoder textures the presenter can sample, and enough spare
-            // ones for the pictures the display side holds.
-            let mut budget = 2;
-            if dxva.is_some() {
-                // One more than are kept: the next picture comes out of the
-                // decoder before it is copied and given back.
-                let wanted = HOLD_BUDGET as u32 + 1;
-                let binds = (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-                let stream = transform.GetOutputStreamAttributes(0).ok();
-                for attrs in [stream.as_ref(), attributes.as_ref()].into_iter().flatten() {
-                    let _ = attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, binds);
-                    // Drivers for Intel's chips up to the 10th generation
-                    // may crash in making views of textures without this.
-                    let _ = attrs.SetUINT32(&MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 1);
-                    let asked = attrs
-                        .SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, wanted)
-                        .is_ok();
-                    let _ = attrs.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, wanted);
-                    if asked {
-                        budget = HOLD_BUDGET;
-                    }
-                }
-            }
-
-            let want_10bit = wants_10bit(track);
-            let mut decoder = MfVideoDecoder {
-                name: String::new(),
-                api,
-                transform,
-                hardware: dxva.is_some(),
-                texture_out: dxva.is_some(),
-                dxva,
-                declined,
-                hold: HoldBook::new(budget),
-                detach_pool: Arc::default(),
-                force_copy: std::env::var("VEYLO_D3D11_COPY").is_ok_and(|v| v == "1"),
-                pending_cpu: Vec::new(),
-                origin: Some((activate.clone(), Box::new(track.clone()), subtype)),
-                events,
-                need_input: 0,
-                drained: false,
-                sync_fallback: Vec::new(),
-                device_gone: false,
-                rebuilds: 0,
-                without_driver: false,
-                await_keyframe: false,
-                restarted: false,
-                refused: None,
-                // (VP9 and AV1 have eight, whatever the stream.)
-                references: 8,
-                pool_known: false,
-                asked_textures: budget,
-                pictures: 0,
-                test_loss_after: std::env::var("VEYLO_TEST_DEVICE_LOSS")
-                    .ok()
-                    .and_then(|v| v.trim().parse().ok()),
-                codec: track.codec.clone(),
-                track_w: track.width,
-                track_h: track.height,
-                track_signal: ColorSignal::of_track(track),
-                dolby_vision_p5: track.dolby_vision_ipt(),
-                want_10bit,
-                nal_length_size: track.nal_length_size,
-                light: StreamLight::default(),
-                headers: Vec::new(),
-                send_headers: true,
-                out_buffer: None,
-                discontinuity: true,
-                out: None,
-                seek_floor: None,
-                frame_duration: if track.fps.is_finite() && track.fps > 1.0 {
-                    1.0 / track.fps
-                } else {
-                    1.0 / 24.0
-                },
-                last_pts: 0.0,
-                pre_roll: match track.codec {
-                    VideoCodec::H264 => Some(PreRollGate::new(NalCodec::H264)),
-                    VideoCodec::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
-                    _ => None,
-                },
-                keyframe_seen: false,
-                skipped_decodes: 0,
-            };
-            decoder.parse_config(track);
-
-            if let Err(e) = decoder.set_input_type(track, subtype) {
-                // The GPU refuses this stream (profile, size): software.
-                if !decoder.leave_the_gpu() {
-                    return Err(e);
-                }
-                decoder.set_input_type(track, subtype)?;
-            }
-            // Many decoders offer output types only after the first
-            // sequence header: a stream change negotiates them then.
-            let _ = decoder.negotiate_output();
-            let _ = decoder
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            let _ = decoder
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            decoder.name = format!(
-                "mediafoundation-{} ({}{})",
-                codec_name(&decoder.codec),
-                name,
-                match (decoder.hardware, decoder.events.is_some()) {
-                    (true, true) => ", hardware MFT",
-                    (true, false) => ", DXVA",
-                    _ => "",
-                }
-            );
-            decoder.publish_path();
-            Ok(decoder)
         }
+
+        let mut dxva = None;
+        let mut declined = String::new();
+        let d3d_aware = attributes
+            .as_ref()
+            .is_some_and(|a| a.number(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0);
+        let dxva_allowed = std::env::var("VEYLO_MF_DXVA").map_or(true, |v| v != "0");
+        let forced = video_output_pref() == VideoOutputPref::Direct;
+        if !dxva_allowed {
+            declined = "VEYLO_MF_DXVA=0".into();
+        } else if !d3d_aware {
+            declined = "no hardware decoder (the decoder is not Direct3D 11 aware)".into();
+        } else {
+            match api.dxva_manager() {
+                // A software adapter decodes on the CPU either way:
+                // the MFT's own memory output is the shortest path
+                // (unless asked for, to exercise the texture path).
+                Ok((device, _)) if device.software && !forced => {
+                    declined = format!("software adapter ({})", device.adapter_name);
+                }
+                Ok((device, _)) if !device.video => {
+                    declined = format!("adapter without video decoding ({})", device.adapter_name);
+                }
+                Ok(pair) => match transform.go_to(Some(&pair.1)) {
+                    Ok(()) => dxva = Some(pair),
+                    Err(e) => {
+                        let _ = transform.go_to(None);
+                        declined = format!("the decoder refused the Direct3D 11 device ({e})");
+                    }
+                },
+                Err(why) => declined = format!("no hardware decoder ({why})"),
+            }
+        }
+        // A vendor's MFT is only worth it on the shared device: without
+        // it a synchronous decoder does the same, with fewer moving parts.
+        if events.is_some() && dxva.is_none() {
+            activate.let_go();
+            return Err(PlayerError::HwDec(format!(
+                "{name}: asynchronous decoder without the shared device ({declined})"
+            )));
+        }
+        // Decoder textures the presenter can sample, and enough spare
+        // ones for the pictures the display side holds.
+        let mut budget = 2;
+        if dxva.is_some() {
+            // One more than are kept: the next picture comes out of the
+            // decoder before it is copied and given back.
+            let wanted = HOLD_BUDGET as u32 + 1;
+            let binds = FOR_DECODING | FOR_LOOKING;
+            let stream = transform.notes_of_output();
+            for attrs in [stream.as_ref(), attributes.as_ref()].into_iter().flatten() {
+                let _ = attrs.set_number(&MF_SA_D3D11_BINDFLAGS, binds);
+                // Drivers for Intel's chips up to the 10th generation
+                // may crash in making views of textures without this.
+                let _ = attrs.set_number(&MF_SA_D3D11_SHARED_WITHOUT_MUTEX, 1);
+                let asked = attrs
+                    .set_number(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, wanted)
+                    .is_ok();
+                let _ = attrs.set_number(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, wanted);
+                if asked {
+                    budget = HOLD_BUDGET;
+                }
+            }
+        }
+
+        let want_10bit = wants_10bit(track);
+        let mut decoder = MfVideoDecoder {
+            name: String::new(),
+            api,
+            transform,
+            hardware: dxva.is_some(),
+            texture_out: dxva.is_some(),
+            dxva,
+            declined,
+            hold: HoldBook::new(budget),
+            detach_pool: Arc::default(),
+            force_copy: std::env::var("VEYLO_D3D11_COPY").is_ok_and(|v| v == "1"),
+            pending_cpu: Vec::new(),
+            origin: Some((activate.clone(), Box::new(track.clone()), subtype)),
+            events,
+            need_input: 0,
+            drained: false,
+            sync_fallback: Vec::new(),
+            device_gone: false,
+            rebuilds: 0,
+            without_driver: false,
+            await_keyframe: false,
+            restarted: false,
+            refused: None,
+            // (VP9 and AV1 have eight, whatever the stream.)
+            references: 8,
+            pool_known: false,
+            asked_textures: budget,
+            pictures: 0,
+            test_loss_after: std::env::var("VEYLO_TEST_DEVICE_LOSS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            codec: track.codec.clone(),
+            track_w: track.width,
+            track_h: track.height,
+            track_signal: ColorSignal::of_track(track),
+            dolby_vision_p5: track.dolby_vision_ipt(),
+            want_10bit,
+            nal_length_size: track.nal_length_size,
+            light: StreamLight::default(),
+            headers: Vec::new(),
+            send_headers: true,
+            out_buffer: None,
+            discontinuity: true,
+            out: None,
+            seek_floor: None,
+            frame_duration: if track.fps.is_finite() && track.fps > 1.0 {
+                1.0 / track.fps
+            } else {
+                1.0 / 24.0
+            },
+            last_pts: 0.0,
+            pre_roll: match track.codec {
+                VideoCodec::H264 => Some(PreRollGate::new(NalCodec::H264)),
+                VideoCodec::Hevc => Some(PreRollGate::new(NalCodec::Hevc)),
+                _ => None,
+            },
+            keyframe_seen: false,
+            skipped_decodes: 0,
+        };
+        decoder.parse_config(track);
+
+        if let Err(e) = decoder.set_input_type(track, subtype) {
+            // The GPU refuses this stream (profile, size): software.
+            if !decoder.leave_the_gpu() {
+                return Err(e);
+            }
+            decoder.set_input_type(track, subtype)?;
+        }
+        // Many decoders offer output types only after the first
+        // sequence header: a stream change negotiates them then.
+        let _ = decoder.negotiate_output();
+        let _ = decoder.transform.tell(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING);
+        let _ = decoder.transform.tell(MFT_MESSAGE_NOTIFY_START_OF_STREAM);
+        decoder.name = format!(
+            "mediafoundation-{} ({}{})",
+            codec_name(&decoder.codec),
+            name,
+            match (decoder.hardware, decoder.events.is_some()) {
+                (true, true) => ", hardware MFT",
+                (true, false) => ", DXVA",
+                _ => "",
+            }
+        );
+        decoder.publish_path();
+        Ok(decoder)
     }
 
     /// Tells the stats how this decoder hands its pictures out.
@@ -940,11 +751,7 @@ impl MfVideoDecoder {
         if !self.hardware || self.events.is_some() {
             return false;
         }
-        // SAFETY: COM call on the live transform; 0 takes the device away.
-        let _ = unsafe {
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0)
-        };
+        let _ = self.transform.go_to(None);
         self.dxva = None;
         self.hardware = false;
         self.texture_out = false;
@@ -1017,7 +824,7 @@ impl MfVideoDecoder {
         }
     }
 
-    fn set_input_type(&self, track: &VideoTrackInfo, subtype: GUID) -> Result<()> {
+    fn set_input_type(&self, track: &VideoTrackInfo, subtype: Guid) -> Result<()> {
         let sequence_header = match track.codec {
             VideoCodec::Av1 => Av1Config::parse(&track.extra_data)
                 .map(|c| c.config_obus)
@@ -1026,30 +833,28 @@ impl MfVideoDecoder {
         };
         let attempt = |with_header: bool| -> Result<()> {
             let mt = self.api.media_type()?;
-            // SAFETY: attribute setters on a fresh media type.
-            unsafe {
-                let set =
-                    |r: windows::core::Result<()>| r.map_err(|e| hwdec_err("IMFMediaType::Set", e));
-                set(mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video))?;
-                set(mt.SetGUID(&MF_MT_SUBTYPE, &subtype))?;
-                if track.width > 0 && track.height > 0 {
-                    set(mt.SetUINT64(
-                        &MF_MT_FRAME_SIZE,
-                        (u64::from(track.width) << 32) | u64::from(track.height),
-                    ))?;
-                }
-                if track.fps.is_finite() && track.fps > 0.0 {
-                    let num = (track.fps * 1000.0).round().clamp(1.0, u32::MAX as f64) as u64;
-                    set(mt.SetUINT64(&MF_MT_FRAME_RATE, (num << 32) | 1000))?;
-                }
-                set(mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))?;
-                if with_header && !sequence_header.is_empty() {
-                    set(mt.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &sequence_header))?;
-                }
-                self.transform
-                    .SetInputType(0, &mt, 0)
-                    .map_err(|e| hwdec_err("IMFTransform::SetInputType", e))
+            let set = |r: std::result::Result<(), Failed>| {
+                r.map_err(|e| hwdec_err("IMFMediaType::Set", e))
+            };
+            set(mt.set_id(&MF_MT_MAJOR_TYPE, &MFMediaType_Video))?;
+            set(mt.set_id(&MF_MT_SUBTYPE, &subtype))?;
+            if track.width > 0 && track.height > 0 {
+                set(mt.set_long(
+                    &MF_MT_FRAME_SIZE,
+                    (u64::from(track.width) << 32) | u64::from(track.height),
+                ))?;
             }
+            if track.fps.is_finite() && track.fps > 0.0 {
+                let num = (track.fps * 1000.0).round().clamp(1.0, u32::MAX as f64) as u64;
+                set(mt.set_long(&MF_MT_FRAME_RATE, (num << 32) | 1000))?;
+            }
+            set(mt.set_number(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive))?;
+            if with_header && !sequence_header.is_empty() {
+                set(mt.set_bytes(&MF_MT_MPEG_SEQUENCE_HEADER, &sequence_header))?;
+            }
+            self.transform
+                .takes(&mt)
+                .map_err(|e| hwdec_err("IMFTransform::SetInputType", e))
         };
         match attempt(true) {
             Err(_) if !sequence_header.is_empty() => attempt(false),
@@ -1060,103 +865,89 @@ impl MfVideoDecoder {
     /// Picks the output type: P010 for 10-bit / HDR streams, else NV12,
     /// then whatever 4:2:0 layout the MFT offers.
     fn negotiate_output(&mut self) -> Result<()> {
-        // SAFETY: COM calls on the live transform.
-        unsafe {
-            let mut offered: Vec<(OutLayout, IMFMediaType)> = Vec::new();
-            for index in 0..64 {
-                let Ok(mt) = self.transform.GetOutputAvailableType(0, index) else {
-                    break;
-                };
-                if let Ok(sub) = mt.GetGUID(&MF_MT_SUBTYPE) {
-                    if let Some(layout) = OutLayout::of(&sub) {
-                        offered.push((layout, mt));
-                    }
-                }
-            }
-            if offered.is_empty() {
-                return Err(PlayerError::HwDec(
-                    "the decoder offers no NV12 / P010 / I420 output".into(),
-                ));
-            }
-            let order: &[OutLayout] = if self.want_10bit {
-                &[OutLayout::P010, OutLayout::Nv12, OutLayout::I420]
-            } else {
-                &[OutLayout::Nv12, OutLayout::I420, OutLayout::P010]
-            };
-            let mut chosen = None;
-            for want in order {
-                if let Some((layout, mt)) = offered.iter().find(|(l, _)| l == want) {
-                    if self.transform.SetOutputType(0, mt, 0).is_ok() {
-                        chosen = Some(*layout);
-                        break;
-                    }
-                }
-            }
-            let layout = chosen.ok_or_else(|| {
-                PlayerError::HwDec("the decoder refused every output type".into())
-            })?;
-            let mt = self
-                .transform
-                .GetOutputCurrentType(0)
-                .map_err(|e| hwdec_err("IMFTransform::GetOutputCurrentType", e))?;
-            let info = self
-                .transform
-                .GetOutputStreamInfo(0)
-                .map_err(|e| hwdec_err("IMFTransform::GetOutputStreamInfo", e))?;
-            let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-            let (coded_w, coded_h) = ((size >> 32) as u32, size as u32);
-            if coded_w == 0 || coded_h == 0 {
-                return Err(PlayerError::HwDec(
-                    "output type without a frame size".into(),
-                ));
-            }
-            let stride = mt
-                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                .ok()
-                .map(|s| (s as i32).unsigned_abs())
-                .filter(|&s| s > 0);
-            let aperture = self.aperture(&mt, coded_w, coded_h);
-            let provides = info.dwFlags
-                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
-                    as u32
-                != 0;
-            let fallback_size = coded_w
-                .saturating_mul(coded_h)
-                .saturating_mul(3)
-                .saturating_mul(layout.bytes_per_sample() as u32)
-                / 2;
-            // A new output type comes with a new pool of textures.
-            self.hold.new_pool();
-            self.pool_known = false;
-            if self.texture_out && !provides {
-                self.decline_textures("the decoder's output is not a texture");
-            }
-            self.out = Some(OutputFormat {
-                layout,
-                coded_w,
-                coded_h,
-                stride,
-                aperture,
-                signal: output_signal(&mt),
-                provides_samples: provides,
-                sample_size: if info.cbSize > 0 {
-                    info.cbSize
-                } else {
-                    fallback_size
-                },
-            });
-            Ok(())
+        let known = |mt: MediaType| {
+            let layout = OutLayout::of(&mt.id(&MF_MT_SUBTYPE).ok()?)?;
+            Some((layout, mt))
+        };
+        let offered: Vec<_> = self.transform.offers().filter_map(known).collect();
+        if offered.is_empty() {
+            return Err(PlayerError::HwDec(
+                "the decoder offers no NV12 / P010 / I420 output".into(),
+            ));
         }
+        let order: &[OutLayout] = if self.want_10bit {
+            &[OutLayout::P010, OutLayout::Nv12, OutLayout::I420]
+        } else {
+            &[OutLayout::Nv12, OutLayout::I420, OutLayout::P010]
+        };
+        let mut chosen = None;
+        for want in order {
+            if let Some((layout, mt)) = offered.iter().find(|(l, _)| l == want) {
+                if self.transform.gives(mt).is_ok() {
+                    chosen = Some(*layout);
+                    break;
+                }
+            }
+        }
+        let layout = chosen
+            .ok_or_else(|| PlayerError::HwDec("the decoder refused every output type".into()))?;
+        let mt = self
+            .transform
+            .gives_now()
+            .map_err(|e| hwdec_err("IMFTransform::GetOutputCurrentType", e))?;
+        let info = self
+            .transform
+            .info()
+            .map_err(|e| hwdec_err("IMFTransform::GetOutputStreamInfo", e))?;
+        let size = mt.long(&MF_MT_FRAME_SIZE).unwrap_or(0);
+        let (coded_w, coded_h) = ((size >> 32) as u32, size as u32);
+        if coded_w == 0 || coded_h == 0 {
+            return Err(PlayerError::HwDec(
+                "output type without a frame size".into(),
+            ));
+        }
+        let stride = mt
+            .number(&MF_MT_DEFAULT_STRIDE)
+            .ok()
+            .map(|s| (s as i32).unsigned_abs())
+            .filter(|&s| s > 0);
+        let aperture = self.aperture(&mt, coded_w, coded_h);
+        let provides = info.how
+            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+            != 0;
+        let fallback_size = coded_w
+            .saturating_mul(coded_h)
+            .saturating_mul(3)
+            .saturating_mul(layout.bytes_per_sample() as u32)
+            / 2;
+        // A new output type comes with a new pool of textures.
+        self.hold.new_pool();
+        self.pool_known = false;
+        if self.texture_out && !provides {
+            self.decline_textures("the decoder's output is not a texture");
+        }
+        self.out = Some(OutputFormat {
+            layout,
+            coded_w,
+            coded_h,
+            stride,
+            aperture,
+            signal: output_signal(&mt),
+            provides_samples: provides,
+            sample_size: if info.long > 0 {
+                info.long
+            } else {
+                fallback_size
+            },
+        });
+        Ok(())
     }
 
     /// Visible rectangle: the minimum display aperture, else the track
     /// size when it is the coded size minus alignment padding.
-    fn aperture(&self, mt: &IMFMediaType, coded_w: u32, coded_h: u32) -> (u32, u32, u32, u32) {
-        let mut blob = [0u8; 16];
-        let mut len = 0u32;
-        // SAFETY: GetBlob writes at most 16 bytes (an MFVideoArea).
-        let got = unsafe { mt.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, Some(&mut len)) };
-        if got.is_ok() && len as usize >= blob.len() {
+    fn aperture(&self, mt: &MediaType, coded_w: u32, coded_h: u32) -> (u32, u32, u32, u32) {
+        // (An `MFVideoArea`.)
+        if let Some(blob) = mt.bytes::<16>(&MF_MT_MINIMUM_DISPLAY_APERTURE) {
             let x = i16::from_le_bytes([blob[2], blob[3]]).max(0) as u32;
             let y = i16::from_le_bytes([blob[6], blob[7]]).max(0) as u32;
             let w = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]).max(0) as u32;
@@ -1211,7 +1002,7 @@ impl MfVideoDecoder {
     /// The reusable output buffer for a software MFT, `size` bytes. A
     /// fresh sample wraps it every time, so no sample time or flag of an
     /// earlier picture can leak into the next.
-    fn output_sample(&mut self, size: u32) -> Result<IMFSample> {
+    fn output_sample(&mut self, size: u32) -> Result<Sample> {
         let buffer = match &self.out_buffer {
             Some((len, buffer)) if *len == size => buffer.clone(),
             _ => {
@@ -1220,23 +1011,20 @@ impl MfVideoDecoder {
                 buffer
             }
         };
-        // SAFETY: COM calls on a buffer only this decoder references
-        // between pictures, and a fresh sample.
-        unsafe {
-            buffer
-                .SetCurrentLength(0)
-                .map_err(|e| hwdec_err("IMFMediaBuffer::SetCurrentLength", e))?;
-            let sample = self.api.sample()?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| hwdec_err("IMFSample::AddBuffer", e))?;
-            Ok(sample)
-        }
+        // SAFETY: a plain call on a buffer that only this decoder references
+        // between pictures.
+        check(unsafe { buffer.set_length(0) })
+            .map_err(|e| hwdec_err("IMFMediaBuffer::SetCurrentLength", e))?;
+        let sample = self.api.sample()?;
+        sample
+            .hold(&buffer)
+            .map_err(|e| hwdec_err("IMFSample::AddBuffer", e))?;
+        Ok(sample)
     }
 
     /// One input sample: `prefix` then `body`, copied straight into the
     /// locked MF buffer.
-    fn make_sample(&self, prefix: &[u8], body: &AnnexB<'_>, packet: &Packet) -> Result<IMFSample> {
+    fn make_sample(&self, prefix: &[u8], body: &AnnexB<'_>, packet: &Packet) -> Result<Sample> {
         let total = prefix.len() + body.len();
         let len =
             u32::try_from(total).map_err(|_| PlayerError::HwDec("packet too large".into()))?;
@@ -1245,32 +1033,30 @@ impl MfVideoDecoder {
         // Unlock.
         unsafe {
             let mut ptr = std::ptr::null_mut();
-            buffer
-                .Lock(&mut ptr, None, None)
+            let null = std::ptr::null_mut;
+            check(buffer.lock(&mut ptr, null(), null()))
                 .map_err(|e| hwdec_err("IMFMediaBuffer::Lock", e))?;
             let dst = std::slice::from_raw_parts_mut(ptr, total);
             dst[..prefix.len()].copy_from_slice(prefix);
             body.write(&mut dst[prefix.len()..]);
-            let _ = buffer.Unlock();
-            buffer
-                .SetCurrentLength(len)
+            buffer.unlock();
+            check(buffer.set_length(len))
                 .map_err(|e| hwdec_err("IMFMediaBuffer::SetCurrentLength", e))?;
             let sample = self.api.sample()?;
             sample
-                .AddBuffer(&buffer)
+                .hold(&buffer)
                 .map_err(|e| hwdec_err("IMFSample::AddBuffer", e))?;
             if packet.pts_secs.is_finite() {
-                let _ = sample.SetSampleTime((packet.pts_secs * HNS_PER_SEC).round() as i64);
+                sample.set_time((packet.pts_secs * HNS_PER_SEC).round() as i64);
             }
             if packet.duration_secs.is_finite() && packet.duration_secs > 0.0 {
-                let _ =
-                    sample.SetSampleDuration((packet.duration_secs * HNS_PER_SEC).round() as i64);
+                sample.set_length((packet.duration_secs * HNS_PER_SEC).round() as i64);
             }
             if packet.is_keyframe {
-                let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
+                let _ = sample.set_number(&MFSampleExtension_CleanPoint, 1);
             }
             if self.discontinuity {
-                let _ = sample.SetUINT32(&MFSampleExtension_Discontinuity, 1);
+                let _ = sample.set_number(&MFSampleExtension_Discontinuity, 1);
             }
             Ok(sample)
         }
@@ -1299,20 +1085,8 @@ impl MfVideoDecoder {
             Some(out) if !out.provides_samples => Some(self.output_sample(out.sample_size)?),
             _ => None,
         };
-        let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-            dwStreamID: 0,
-            pSample: ManuallyDrop::new(provided),
-            dwStatus: 0,
-            pEvents: ManuallyDrop::new(None),
-        }];
-        let mut status = 0u32;
-        // SAFETY: one output buffer for stream 0; the sample and event
-        // collection references are taken back (and released) below.
-        let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
-        let sample = unsafe { ManuallyDrop::take(&mut buffers[0].pSample) };
-        drop(unsafe { ManuallyDrop::take(&mut buffers[0].pEvents) });
-        match result {
-            Ok(()) => {
+        match self.transform.next(provided) {
+            Ok(sample) => {
                 *renegotiations = 0;
                 let Some(sample) = sample else {
                     return Ok(Step::Out(0));
@@ -1329,8 +1103,8 @@ impl MfVideoDecoder {
                 }
                 Ok(Step::Out(produced))
             }
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Step::NeedInput),
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+            Err(e) if e == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Step::NeedInput),
+            Err(e) if e == MF_E_TRANSFORM_STREAM_CHANGE => {
                 *renegotiations += 1;
                 if *renegotiations > MAX_RENEGOTIATIONS {
                     return Err(hwdec_err("output renegotiation", e));
@@ -1351,8 +1125,8 @@ impl MfVideoDecoder {
                 Ok(Step::Again)
             }
             // What was announced before a flush is not there any more.
-            Err(e) if e.code() == E_UNEXPECTED && self.events.is_some() => Ok(Step::NeedInput),
-            Err(e) if e.code() == MF_E_TRANSFORM_TYPE_NOT_SET => {
+            Err(e) if e == E_UNEXPECTED && self.events.is_some() => Ok(Step::NeedInput),
+            Err(e) if e == MF_E_TRANSFORM_TYPE_NOT_SET => {
                 *renegotiations += 1;
                 // No output type on offer yet: it comes with the first
                 // sequence header, so feed more input first.
@@ -1361,7 +1135,7 @@ impl MfVideoDecoder {
                 }
                 Ok(Step::Again)
             }
-            Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => {
+            Err(e) if e == MF_E_SAMPLEALLOCATOR_EMPTY => {
                 // Every texture of the pool is out: the pictures held
                 // come back as they are shown. From now on none keeps
                 // the decoder's own texture.
@@ -1378,7 +1152,7 @@ impl MfVideoDecoder {
                 ))
             }
             Err(e) => {
-                self.note_device_error(&e);
+                self.note_device_error(e);
                 Err(hwdec_err("IMFTransform::ProcessOutput", e))
             }
         }
@@ -1394,35 +1168,26 @@ impl MfVideoDecoder {
 
     /// The next event of an asynchronous MFT, waiting up to `wait`; `None`
     /// when none came.
-    fn next_event(&mut self, wait: Duration) -> Result<Option<i32>> {
+    fn next_event(&mut self, wait: Duration) -> Result<Option<u32>> {
         let Some(events) = self.events.clone() else {
             return Ok(None);
         };
         let deadline = Instant::now() + wait;
         loop {
-            // SAFETY: COM call on the live event generator.
-            match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                Ok(event) => {
-                    // SAFETY: COM calls on the event just taken.
-                    let (kind, status) = unsafe { (event.GetType(), event.GetStatus()) };
-                    let kind = kind.map_err(|e| hwdec_err("IMFMediaEvent::GetType", e))? as i32;
-                    if let Ok(status) = status {
-                        if status.is_err() {
-                            let e = windows::core::Error::from(status);
-                            self.note_device_error(&e);
-                            return Err(hwdec_err("decoder event", e));
-                        }
-                    }
-                    return Ok(Some(kind));
+            match events.take() {
+                Ok(Ok(kind)) => return Ok(Some(kind)),
+                Ok(Err(e)) => {
+                    self.note_device_error(e);
+                    return Err(hwdec_err("decoder event", e));
                 }
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                Err(e) if e == MF_E_NO_EVENTS_AVAILABLE => {
                     if Instant::now() >= deadline {
                         return Ok(None);
                     }
                     std::thread::sleep(Duration::from_micros(500));
                 }
                 Err(e) => {
-                    self.note_device_error(&e);
+                    self.note_device_error(e);
                     return Err(hwdec_err("IMFMediaEventGenerator::GetEvent", e));
                 }
             }
@@ -1431,12 +1196,12 @@ impl MfVideoDecoder {
 
     /// Answers one event: counts input requests, takes announced pictures
     /// into `sink`, notes a finished drain.
-    fn on_event(&mut self, kind: i32, sink: &mut Sink<'_>) -> Result<()> {
-        if kind == METransformNeedInput.0 {
+    fn on_event(&mut self, kind: u32, sink: &mut Sink<'_>) -> Result<()> {
+        if kind == METransformNeedInput {
             self.need_input += 1;
-        } else if kind == METransformHaveOutput.0 {
+        } else if kind == METransformHaveOutput {
             self.take_announced(sink)?;
-        } else if kind == METransformDrainComplete.0 {
+        } else if kind == METransformDrainComplete {
             self.drained = true;
         }
         Ok(())
@@ -1471,27 +1236,26 @@ impl MfVideoDecoder {
 
     /// One sample into an asynchronous MFT, when it asks for one; the
     /// pictures it announces meanwhile into `sink`.
-    fn feed_async(&mut self, sample: &IMFSample, sink: &mut Sink<'_>) -> Result<()> {
+    fn feed_async(&mut self, sample: &Sample, sink: &mut Sink<'_>) -> Result<()> {
         self.take_events(sink)?;
         let mut refusals = 0;
         loop {
             if self.need_input == 0 {
                 self.await_input(sink)?;
             }
-            // SAFETY: COM call on the live transform.
-            match unsafe { self.transform.ProcessInput(0, sample, 0) } {
+            match self.transform.feed(sample) {
                 Ok(()) => {
                     self.need_input = self.need_input.saturating_sub(1);
                     break;
                 }
                 // Asked for less than counted (input requests from before a
                 // flush): wait for the next request.
-                Err(e) if e.code() == MF_E_NOTACCEPTING && refusals + 1 < MAX_REFUSALS => {
+                Err(e) if e == MF_E_NOTACCEPTING && refusals + 1 < MAX_REFUSALS => {
                     refusals += 1;
                     self.need_input = 0;
                 }
                 Err(e) => {
-                    self.note_device_error(&e);
+                    self.note_device_error(e);
                     return Err(hwdec_err("IMFTransform::ProcessInput", e));
                 }
             }
@@ -1522,8 +1286,8 @@ impl MfVideoDecoder {
     /// `sink`, until `METransformDrainComplete`.
     fn drain_async(&mut self, sink: &mut Sink<'_>) -> Result<()> {
         self.drained = false;
-        // SAFETY: COM call on the live transform.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+        self.transform
+            .tell(MFT_MESSAGE_COMMAND_DRAIN)
             .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
         let deadline = Instant::now() + ASYNC_DRAIN_WAIT;
         while !self.drained {
@@ -1581,14 +1345,12 @@ impl MfVideoDecoder {
     }
 
     /// Notes an error that means the Direct3D device is gone.
-    fn note_device_error(&mut self, e: &windows::core::Error) {
-        let code = e.code();
-        let gone = code == MF_E_DXGI_DEVICE_NOT_INITIALIZED
-            || code == MF_E_DXGI_NEW_VIDEO_DEVICE
-            || code == DXGI_ERROR_DEVICE_REMOVED
-            || code == DXGI_ERROR_DEVICE_RESET
-            || code == DXGI_ERROR_DEVICE_HUNG
-            || code == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+    fn note_device_error(&mut self, why: Failed) {
+        let gone = GONE.contains(&why)
+            || matches!(
+                why,
+                MF_E_DXGI_DEVICE_NOT_INITIALIZED | MF_E_DXGI_NEW_VIDEO_DEVICE
+            );
         if gone || self.dxva.as_ref().is_some_and(|(d, _)| d.is_lost()) {
             self.device_gone = true;
         }
@@ -1596,7 +1358,7 @@ impl MfVideoDecoder {
 
     /// One output sample into `sink`, as a texture or copied; `false` for
     /// a picture before the seek floor.
-    fn take_picture(&mut self, sample: IMFSample, sink: &mut Sink<'_>) -> Result<bool> {
+    fn take_picture(&mut self, sample: Sample, sink: &mut Sink<'_>) -> Result<bool> {
         match sink {
             Sink::Cpu(frames) => Ok(match self.frame_from(&sample)? {
                 Some(frame) => {
@@ -1624,12 +1386,12 @@ impl MfVideoDecoder {
 
     /// One output sample as a picture on the shared device: the decoder's
     /// own texture while the pool can spare it, else a GPU copy.
-    fn texture_from(&mut self, sample: IMFSample) -> Result<Textured> {
+    fn texture_from(&mut self, sample: Sample) -> Result<Textured> {
         let out = self
             .out
             .ok_or_else(|| PlayerError::HwDec("output picture before an output type".into()))?;
-        // SAFETY: COM calls on the output sample.
-        let pts = unsafe { sample.GetSampleTime() }
+        let pts = sample
+            .at()
             .map(|t| t as f64 / HNS_PER_SEC)
             .unwrap_or(self.last_pts + self.frame_duration);
         self.last_pts = pts;
@@ -1642,23 +1404,7 @@ impl MfVideoDecoder {
             return Ok(Textured::NotATexture(sample, "no Direct3D 11 device"));
         };
         let device = device.clone();
-        // SAFETY: COM calls on the output sample; out values are owned.
-        let located = unsafe {
-            match sample.GetBufferCount() {
-                Ok(1) => sample.GetBufferByIndex(0).ok(),
-                _ => None,
-            }
-            .and_then(|buffer| buffer.cast::<IMFDXGIBuffer>().ok())
-            .and_then(|dxgi| {
-                let mut raw = std::ptr::null_mut();
-                dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-                if raw.is_null() {
-                    return None;
-                }
-                let texture = ID3D11Texture2D::from_raw(raw);
-                Some((texture, dxgi.GetSubresourceIndex().ok()?))
-            })
-        };
+        let located = sample.only().and_then(|buffer| buffer.on_chip());
         let Some((texture, index)) = located else {
             return Ok(Textured::NotATexture(
                 sample,
@@ -1716,7 +1462,7 @@ impl MfVideoDecoder {
                 match made {
                     Ok(picture) => (picture, None),
                     Err(e) => {
-                        self.note_device_error(&e);
+                        self.note_device_error(e);
                         return Err(hwdec_err("texture allocation for a decoded picture", e));
                     }
                 }
@@ -1756,12 +1502,12 @@ impl MfVideoDecoder {
 
     /// Copies one output sample into a cropped NV12 / P010 frame; `None`
     /// for a picture before the seek floor.
-    fn frame_from(&mut self, sample: &IMFSample) -> Result<Option<VideoFrame>> {
+    fn frame_from(&mut self, sample: &Sample) -> Result<Option<VideoFrame>> {
         let out = self
             .out
             .ok_or_else(|| PlayerError::HwDec("output picture before an output type".into()))?;
-        // SAFETY: COM calls on the output sample.
-        let pts = unsafe { sample.GetSampleTime() }
+        let pts = sample
+            .at()
             .map(|t| t as f64 / HNS_PER_SEC)
             .unwrap_or(self.last_pts + self.frame_duration);
         self.last_pts = pts;
@@ -1770,13 +1516,8 @@ impl MfVideoDecoder {
                 return Ok(None);
             }
         }
-        let buffer = unsafe {
-            match sample.GetBufferCount() {
-                Ok(1) => sample.GetBufferByIndex(0),
-                _ => sample.ConvertToContiguousBuffer(),
-            }
-        }
-        .map_err(|e| hwdec_err("IMFSample buffer", e))?;
+        let buffer = sample.whole();
+        let buffer = buffer.map_err(|e| hwdec_err("IMFSample buffer", e))?;
         let locked = LockedPicture::lock(&buffer, &out)?;
         let color = self.picture_color(&out);
         let (ax, ay, w, h) = out.aperture;
@@ -1929,15 +1670,14 @@ impl MfVideoDecoder {
         }
         let mut attempts = 0;
         loop {
-            // SAFETY: COM call on the live transform.
-            match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+            match self.transform.feed(&sample) {
                 Ok(()) => break,
-                Err(e) if e.code() == MF_E_NOTACCEPTING && attempts < 3 => {
+                Err(e) if e == MF_E_NOTACCEPTING && attempts < 3 => {
                     attempts += 1;
                     self.pull(sink)?;
                 }
                 Err(e) => {
-                    self.note_device_error(&e);
+                    self.note_device_error(e);
                     return Err(hwdec_err("IMFTransform::ProcessInput", e));
                 }
             }
@@ -1955,8 +1695,8 @@ impl MfVideoDecoder {
             self.discontinuity = true;
             return Ok(());
         }
-        // SAFETY: COM call on the live transform.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+        self.transform
+            .tell(MFT_MESSAGE_COMMAND_DRAIN)
             .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
         while self.pull(sink)? >= MAX_OUTPUTS_PER_PULL {}
         self.discontinuity = true;
@@ -1989,9 +1729,7 @@ impl MfVideoDecoder {
             return Err(would_block());
         }
         log::warn!("mf: {cause}; rebuilding the decoder on a new device");
-        // SAFETY: lets go of the transform the activation object made, so
-        // the next activation makes a new one.
-        let _ = unsafe { activate.ShutdownObject() };
+        activate.let_go();
         let mut fresh = match Self::new(self.api, &activate, &track, subtype) {
             Ok(fresh) => fresh,
             Err(e) => {
@@ -2035,29 +1773,12 @@ impl MfApi {
     /// The Direct3D 11 device shared with the presenter (video-capable
     /// and multithread-protected where the adapter allows) and a DXGI
     /// device manager around it, for DXVA decoding.
-    fn dxva_manager(
-        &self,
-    ) -> std::result::Result<(Arc<SharedDevice>, IMFDXGIDeviceManager), String> {
-        let create = self
-            .create_dxgi_device_manager
-            .ok_or("MFCreateDXGIDeviceManager is not available")?;
+    fn dxva_manager(&self) -> std::result::Result<(Arc<SharedDevice>, Manager), String> {
         let device = d3d11_windows::shared_device()?;
-        // SAFETY: plain COM calls; out values owned.
-        unsafe {
-            let mut token = 0u32;
-            let mut raw = std::ptr::null_mut();
-            create(&mut token, &mut raw)
-                .ok()
-                .map_err(|e| format!("MFCreateDXGIDeviceManager: {e}"))?;
-            if raw.is_null() {
-                return Err("MFCreateDXGIDeviceManager returned nothing".into());
-            }
-            let manager = IMFDXGIDeviceManager::from_raw(raw);
-            manager
-                .ResetDevice(&device.device, token)
-                .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice: {e}"))?;
-            Ok((device, manager))
-        }
+        let manager = self.0.new_manager(&device.device);
+        let manager = manager.ok_or("MFCreateDXGIDeviceManager is not available")?;
+        let manager = manager.map_err(|e| format!("IMFDXGIDeviceManager: {e}"))?;
+        Ok((device, manager))
     }
 }
 
@@ -2085,7 +1806,7 @@ enum Textured {
     Frame(Box<ZeroCopyFrame>),
     BeforeFloor,
     /// The sample (to be copied instead) and why it is no texture.
-    NotATexture(IMFSample, &'static str),
+    NotATexture(Sample, &'static str),
 }
 
 /// A locked output buffer: the luma plane starts at offset 0 of
@@ -2099,50 +1820,31 @@ struct LockedPicture {
 }
 
 enum LockKind {
-    TwoD2(IMF2DBuffer2),
-    TwoD(IMF2DBuffer),
-    Linear(IMFMediaBuffer),
+    TwoD2(LinesToRead),
+    TwoD(Lines),
+    Linear(Buffer),
 }
 
 impl LockedPicture {
-    fn lock(buffer: &IMFMediaBuffer, out: &OutputFormat) -> Result<Self> {
+    fn lock(buffer: &Buffer, out: &OutputFormat) -> Result<Self> {
         let bpp = out.layout.bytes_per_sample();
         // Rows of the luma plane in the buffer: the D3D11 texture's height
         // for DXVA output, else the coded height.
         let texture_rows = buffer
-            .cast::<IMFDXGIBuffer>()
-            .ok()
-            .and_then(|dxgi| {
-                let mut raw = std::ptr::null_mut();
-                // SAFETY: GetResource returns an owned texture reference.
-                unsafe {
-                    dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-                    let texture = ID3D11Texture2D::from_raw(raw);
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    texture.GetDesc(&mut desc);
-                    Some(desc.Height as usize)
-                }
-            })
+            .on_chip()
+            .map(|(texture, _)| d3d11_windows::texture_info(&texture).height as usize)
             .filter(|&h| h >= out.coded_h as usize);
         let luma_rows = texture_rows.unwrap_or(out.coded_h as usize);
         // SAFETY: the buffer stays locked until `Drop`; `len` bounds every
         // read of the returned slice.
         unsafe {
-            if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+            if let Ok(b2) = LinesToRead::from(buffer.object()) {
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 let mut start = std::ptr::null_mut();
                 let mut total = 0u32;
-                if b2
-                    .Lock2DSize(
-                        MF2DBuffer_LockFlags_Read,
-                        &mut scan0,
-                        &mut pitch,
-                        &mut start,
-                        &mut total,
-                    )
-                    .is_ok()
-                {
+                let how = MF2DBuffer_LockFlags_Read;
+                if b2.lock(how, &mut scan0, &mut pitch, &mut start, &mut total) >= 0 {
                     let picture = Self {
                         kind: LockKind::TwoD2(b2),
                         ptr: scan0,
@@ -2153,10 +1855,10 @@ impl LockedPicture {
                     return picture.checked(bpp, out);
                 }
             }
-            if let Ok(b) = buffer.cast::<IMF2DBuffer>() {
+            if let Ok(b) = Lines::from(buffer.object()) {
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
-                if b.Lock2D(&mut scan0, &mut pitch).is_ok() {
+                if b.lock(&mut scan0, &mut pitch) >= 0 {
                     let pitch = pitch.max(0) as usize;
                     // A 4:2:0 picture in a 2D buffer spans 1.5 luma planes.
                     let len = pitch * (luma_rows + luma_rows.div_ceil(2));
@@ -2172,8 +1874,7 @@ impl LockedPicture {
             }
             let mut ptr = std::ptr::null_mut();
             let mut current = 0u32;
-            buffer
-                .Lock(&mut ptr, None, Some(&mut current))
+            check(buffer.lock(&mut ptr, std::ptr::null_mut(), &mut current))
                 .map_err(|e| hwdec_err("IMFMediaBuffer::Lock", e))?;
             let pitch = out
                 .stride
@@ -2214,10 +1915,10 @@ impl Drop for LockedPicture {
     fn drop(&mut self) {
         // SAFETY: unlocks the lock taken in `lock`.
         unsafe {
-            let _ = match &self.kind {
-                LockKind::TwoD2(b) => b.Unlock2D(),
-                LockKind::TwoD(b) => b.Unlock2D(),
-                LockKind::Linear(b) => b.Unlock(),
+            match &self.kind {
+                LockKind::TwoD2(b) => b.unlock(),
+                LockKind::TwoD(b) => b.unlock(),
+                LockKind::Linear(b) => b.unlock(),
             };
         }
     }
@@ -2225,53 +1926,49 @@ impl Drop for LockedPicture {
 
 /// Colour the output type reports (the decoder reads the VUI / sequence
 /// header); unknown values stay unsignalled.
-fn output_signal(mt: &IMFMediaType) -> ColorSignal {
-    // SAFETY: attribute getters on a live media type.
-    unsafe {
-        let u32_of = |key: &GUID| mt.GetUINT32(key).ok();
-        let color_space = match u32_of(&MF_MT_YUV_MATRIX) {
-            Some(1) => Some(ColorSpace::Bt709),
-            Some(2) => Some(ColorSpace::Bt601),
-            Some(4) | Some(5) => Some(ColorSpace::Bt2020),
-            _ => None,
-        };
-        let transfer = match u32_of(&MF_MT_TRANSFER_FUNCTION) {
-            Some(15) => Some(TransferFunction::Pq),
-            Some(16) => Some(TransferFunction::Hlg),
-            Some(0) | None => None,
-            Some(_) => Some(TransferFunction::Sdr),
-        };
-        let color_range = match u32_of(&MF_MT_VIDEO_NOMINAL_RANGE) {
-            Some(1) => Some(ColorRange::Full),
-            Some(2) => Some(ColorRange::Limited),
-            _ => None,
-        };
-        // Decoders report 1:1 when nothing is signalled: only a real
-        // anamorphic ratio overrides the container.
-        let sar = mt
-            .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
-            .ok()
-            .map(|v| ((v >> 32) as u32, v as u32))
-            .filter(|&(n, d)| n > 0 && d > 0 && n != d);
-        let nonzero = |v: Option<u32>| v.filter(|&v| v > 0);
-        let hdr_metadata = HdrMetadata {
-            max_cll: nonzero(u32_of(&MF_MT_MAX_LUMINANCE_LEVEL)),
-            max_fall: nonzero(u32_of(&MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL)),
-            mastering_max_luminance: nonzero(u32_of(&MF_MT_MAX_MASTERING_LUMINANCE))
-                .map(|v| v as f32),
-            // Units of 0.0001 cd/m².
-            mastering_min_luminance: nonzero(u32_of(&MF_MT_MIN_MASTERING_LUMINANCE))
-                .map(|v| v as f32 / 10_000.0),
-            ..Default::default()
-        };
-        ColorSignal {
-            color_space,
-            transfer,
-            color_range,
-            sar,
-            hdr_metadata,
-            ..Default::default()
-        }
+fn output_signal(mt: &MediaType) -> ColorSignal {
+    let u32_of = |key: &Guid| mt.number(key).ok();
+    let color_space = match u32_of(&MF_MT_YUV_MATRIX) {
+        Some(1) => Some(ColorSpace::Bt709),
+        Some(2) => Some(ColorSpace::Bt601),
+        Some(4) | Some(5) => Some(ColorSpace::Bt2020),
+        _ => None,
+    };
+    let transfer = match u32_of(&MF_MT_TRANSFER_FUNCTION) {
+        Some(15) => Some(TransferFunction::Pq),
+        Some(16) => Some(TransferFunction::Hlg),
+        Some(0) | None => None,
+        Some(_) => Some(TransferFunction::Sdr),
+    };
+    let color_range = match u32_of(&MF_MT_VIDEO_NOMINAL_RANGE) {
+        Some(1) => Some(ColorRange::Full),
+        Some(2) => Some(ColorRange::Limited),
+        _ => None,
+    };
+    // Decoders report 1:1 when nothing is signalled: only a real
+    // anamorphic ratio overrides the container.
+    let sar = mt
+        .long(&MF_MT_PIXEL_ASPECT_RATIO)
+        .ok()
+        .map(|v| ((v >> 32) as u32, v as u32))
+        .filter(|&(n, d)| n > 0 && d > 0 && n != d);
+    let nonzero = |v: Option<u32>| v.filter(|&v| v > 0);
+    let hdr_metadata = HdrMetadata {
+        max_cll: nonzero(u32_of(&MF_MT_MAX_LUMINANCE_LEVEL)),
+        max_fall: nonzero(u32_of(&MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL)),
+        mastering_max_luminance: nonzero(u32_of(&MF_MT_MAX_MASTERING_LUMINANCE)).map(|v| v as f32),
+        // Units of 0.0001 cd/m².
+        mastering_min_luminance: nonzero(u32_of(&MF_MT_MIN_MASTERING_LUMINANCE))
+            .map(|v| v as f32 / 10_000.0),
+        ..Default::default()
+    };
+    ColorSignal {
+        color_space,
+        transfer,
+        color_range,
+        sar,
+        hdr_metadata,
+        ..Default::default()
     }
 }
 
@@ -2317,14 +2014,9 @@ impl Drop for MfVideoDecoder {
             return;
         };
         ensure_com();
-        // SAFETY: COM calls on the live transform and its activation object;
-        // decoder textures still held keep their own references.
-        unsafe {
-            let _ = self
-                .transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-            let _ = activate.ShutdownObject();
-        }
+        // (Decoder textures still held keep their own references.)
+        let _ = self.transform.tell(MFT_MESSAGE_NOTIFY_END_STREAMING);
+        activate.let_go();
     }
 }
 
@@ -2370,8 +2062,8 @@ impl VideoDecoder for MfVideoDecoder {
             // another decoder.
             return Ok(());
         }
-        // SAFETY: COM call on the live transform.
-        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }
+        self.transform
+            .tell(MFT_MESSAGE_COMMAND_FLUSH)
             .map_err(|e| hwdec_err("MFT_MESSAGE_COMMAND_FLUSH", e))?;
         // Asynchronous MFTs: the pictures announced before the flush are gone,
         // and asking for one is an error. Input requests stay counted, and a
@@ -2379,7 +2071,7 @@ impl VideoDecoder for MfVideoDecoder {
         // report (a lost device stays noted and rebuilds the decoder then).
         loop {
             match self.next_event(Duration::ZERO) {
-                Ok(Some(kind)) if kind == METransformNeedInput.0 => self.need_input += 1,
+                Ok(Some(kind)) if kind == METransformNeedInput => self.need_input += 1,
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => {
@@ -2388,11 +2080,7 @@ impl VideoDecoder for MfVideoDecoder {
                 }
             }
         }
-        // SAFETY: as above.
-        let _ = unsafe {
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-        };
+        let _ = self.transform.tell(MFT_MESSAGE_NOTIFY_START_OF_STREAM);
         self.drained = false;
         self.restarted = false;
         self.discontinuity = true;

@@ -37,9 +37,7 @@ use crate::android::film as system;
 
 #[cfg(windows)]
 mod system {
-    use windows::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
-    };
+    use crate::system::windows::stay_awake;
 
     pub type Open = ();
 
@@ -48,18 +46,15 @@ mod system {
 
     impl Hold {
         pub fn new() -> Self {
-            // SAFETY: a plain system call.
-            unsafe {
-                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)
-            };
+            stay_awake(true);
             Self(std::marker::PhantomData)
         }
     }
 
     impl Drop for Hold {
+        /// (Not `Send`, so on the same thread.)
         fn drop(&mut self) {
-            // SAFETY: as above; not `Send`, so on the same thread.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+            stay_awake(false);
         }
     }
 }

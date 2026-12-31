@@ -5,6 +5,7 @@
 #   - every workflow is valid YAML and every third-party action is pinned to a full commit SHA
 #   - the licence set: each name in licenses/INDEX.txt exists (licenses/ or the repo root) and is
 #     not empty, and the bundled font/icon licences match the copies next to the fonts
+#   - every crate of others is one that tools/licenses/crates.txt knows, with why it has to be
 #   - no closure that has the lock of the interface's context asks it again (tools/ci/one_lock.py)
 #   - the Picks asset fetcher's own tests
 # VEYLO_CI_UNTRACKED=1 also scans files not yet added to git (local use).
@@ -85,6 +86,21 @@ if [ -f licenses/INDEX.txt ]; then
 else
     bad "licenses/INDEX.txt is missing"
 fi
+
+step "Crates of others"
+python3 - <<'PY' || status=1
+import re, sys
+lock = open("Cargo.lock", encoding="utf-8").read().split("[[package]]")[1:]
+there = {re.search(r'name = "(.*)"', p)[1] for p in lock if "source = " in p}
+lines = open("tools/licenses/crates.txt", encoding="utf-8").read().splitlines()
+known = {line.split(":")[0] for line in lines if line and not line.startswith("#")}
+for name in sorted(there - known):
+    print(f"::error file=tools/licenses/crates.txt::{name} is somebody else's and is not in the list: write it ourselves, or say why not")
+for name in sorted(known - there):
+    print(f"::error file=tools/licenses/crates.txt::{name} is in the list and not in Cargo.lock any more")
+print(f"{len(there)} crates of others, all of them known" if there == known else "the list is not right")
+sys.exit(there != known)
+PY
 
 step "The interface's context is not asked inside itself"
 python3 tools/ci/one_lock.py || status=1

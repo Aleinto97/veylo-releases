@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.45.0"
+version = "0.46.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -42,16 +42,8 @@ veylo-lang = { path = "../../crates/lang" }
 veylo-gist = { path = "../../crates/gist" }
 # Accounts: the link a phone hands a computer is sealed (AES-256-GCM); the computer shows it as a QR code.
 ring = "0.17"
-libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.
 veylo-picture-check = { path = "../../crates/picture-check" }
 
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
-
 [dev-dependencies]
 # A clock the tests can turn: what waits for a silent server.
-
-[build-dependencies]
-# The executable's icon resource (windows/veylo.rc) on Windows builds.
-embed-resource = "3"

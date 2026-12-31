@@ -297,8 +297,10 @@ fn quit_for_update(version: &str) -> ! {
     }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    // SAFETY: _exit ends the process at once; nothing runs after it.
-    unsafe { libc::_exit(0) }
+    #[cfg(unix)]
+    veylo_base::unix::leave(0);
+    #[cfg(windows)]
+    crate::system::windows::leave(0)
 }
 
 /// Release files live on GitHub and its asset CDNs only: every redirect hop must stay on those

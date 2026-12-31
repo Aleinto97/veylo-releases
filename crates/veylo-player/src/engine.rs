@@ -121,7 +121,7 @@ const VIDEO_INPUT_RETRY: Duration = Duration::from_millis(2);
 /// Android `THREAD_PRIORITY_URGENT_DISPLAY`: the nice value the worker runs
 /// at, so presentation deadlines win over background work.
 #[cfg(target_os = "android")]
-const ENGINE_THREAD_NICE: libc::c_int = -8;
+const ENGINE_THREAD_NICE: i32 = -8;
 /// Shortest sleep while waiting for the audio buffer to drain to its
 /// refill point.
 const MIN_AUDIO_REFILL_WAIT: Duration = Duration::from_millis(4);
@@ -2586,13 +2586,8 @@ fn decode_guard_for(
 /// Run the calling (worker) thread at [`ENGINE_THREAD_NICE`].
 #[cfg(target_os = "android")]
 fn raise_engine_priority() {
-    // SAFETY: plain syscall; `0` is the calling thread on Linux.
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, ENGINE_THREAD_NICE) };
-    if rc != 0 {
-        log::debug!(
-            "engine thread priority unchanged ({})",
-            std::io::Error::last_os_error()
-        );
+    if let Err(why) = veylo_base::unix::step(ENGINE_THREAD_NICE) {
+        log::debug!("engine thread priority unchanged ({why})");
     }
 }
 

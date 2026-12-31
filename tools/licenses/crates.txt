@@ -1,0 +1,33 @@
+# Every crate of others in Cargo.lock, and why it is there. Veylo is written by us down to the systems it runs on; only
+# encryption is not: a mistake there gives away logins and keys, and nobody notices. A new name here is a decision, not a
+# convenience (AGENTS.md, rule 7). tools/ci/static-checks.sh compares this list with Cargo.lock.
+#
+# In the app:
+rustls: TLS, for every line to the network (crates/http)
+rustls-webpki: whether a server is who it says it is
+rustls-pki-types: what the two hand each other
+webpki-roots: Mozilla's list of whom to believe (data, no code)
+ring: the ciphers under them; also what seals an account's data, and signs and checks releases
+untrusted: ring and rustls-webpki read bytes of others through it
+subtle: rustls compares secrets with it in the same time whatever they are
+zeroize: rustls-pki-types wipes keys with it
+once_cell: rustls keeps one thing once with it
+getrandom: ring asks the system for chance through it
+libc: getrandom's (Linux, Android, Mac). What we ask of the system we declare ourselves (crates/base/src/unix.rs)
+cfg-if: ring's and getrandom's: which lines are for which system
+# To build ring, and nowhere in the app:
+cc: calls the C compiler for ring's assembly
+find-msvc-tools: finds it on Windows
+shlex: reads the flags it is given
+# For systems that Veylo is not made for: named in Cargo.lock, compiled nowhere.
+wasi: getrandom's, for WebAssembly
+windows-sys: ring's, for Windows on ARM
+windows-targets: windows-sys's
+windows_aarch64_gnullvm: windows-sys's
+windows_aarch64_msvc: windows-sys's
+windows_i686_gnu: windows-sys's
+windows_i686_gnullvm: windows-sys's
+windows_i686_msvc: windows-sys's
+windows_x86_64_gnu: windows-sys's
+windows_x86_64_gnullvm: windows-sys's
+windows_x86_64_msvc: windows-sys's

@@ -155,7 +155,8 @@ macro_rules! objects {
                 $(#[$about])*
                 /// # Safety
                 /// What goes to it is what its papers say.
-                #[allow(clippy::too_many_arguments)]
+                // (All that is put in the unsafe part is a place in the table, and names of what was given.)
+                #[allow(clippy::too_many_arguments, clippy::macro_metavars_in_unsafe)]
                 pub unsafe fn $function(&self, $($arg: $of),*) $(-> $out)? {
                     // SAFETY: at this place of the table stands a function with this signature; and the caller's.
                     unsafe {

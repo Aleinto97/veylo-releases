@@ -19,55 +19,24 @@
 //! the picture converted on the processor, and the interface shows it.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+
+use veylo_base::com::{check, Failed};
+use veylo_base::graphics::{self, Chain, Desk, Leaf};
 use veylo_base::log;
 
-use windows::core::{Interface, GUID, HRESULT};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
-use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
-use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetClassLongPtrW, GCLP_HBRBACKGROUND};
+use crate::system_windows as system;
 
 /// `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`: the window already has a
 /// target of that kind (here: the interface's topmost one).
-const ALREADY_COMPOSED: HRESULT = HRESULT(0x8898_0800_u32 as i32);
-
-type CreateDeviceFn =
-    unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
-
-/// `DCompositionCreateDevice2` (Windows 8.1) and `DCompositionCreateDevice`.
-struct Entry {
-    create2: Option<CreateDeviceFn>,
-    create: Option<CreateDeviceFn>,
-}
-
-static ENTRY: OnceLock<Option<Entry>> = OnceLock::new();
-
-fn entry() -> Option<&'static Entry> {
-    ENTRY
-        .get_or_init(|| {
-            // SAFETY: a Microsoft system DLL from System32 only, kept loaded
-            // for the process lifetime; the prototypes are the documented ones.
-            unsafe {
-                let lib = veylo_base::library::Library::open("dcomp.dll").ok()?;
-                let e = Entry {
-                    create2: lib.get("DCompositionCreateDevice2").ok(),
-                    create: lib.get("DCompositionCreateDevice").ok(),
-                };
-                (e.create2.is_some() || e.create.is_some()).then_some(e)
-            }
-        })
-        .as_ref()
-}
+const ALREADY_COMPOSED: Failed = Failed(0x8898_0800_u32 as i32);
 
 struct Tree {
     hwnd: isize,
-    device: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    video: IDCompositionVisual,
+    device: Desk,
+    _target: graphics::Tree,
+    video: Leaf,
     /// The picture's swap chain is the `video` visual's content.
     video_attached: bool,
 }
@@ -89,55 +58,35 @@ fn refuse(why: String) {
     *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
 }
 
-fn device() -> std::result::Result<IDCompositionDevice, String> {
-    let entry = entry().ok_or("dcomp.dll is not available")?;
-    // SAFETY: the documented prototypes; a null rendering device makes a
-    // device that hosts swap chains.
-    unsafe {
-        let mut last = HRESULT(0);
-        for f in [entry.create2, entry.create].into_iter().flatten() {
-            let mut raw = std::ptr::null_mut();
-            last = f(std::ptr::null_mut(), &IDCompositionDevice::IID, &mut raw);
-            if last.is_ok() && !raw.is_null() {
-                return Ok(IDCompositionDevice::from_raw(raw));
-            }
-        }
-        Err(format!("no composition device ({last:?})"))
-    }
-}
-
 fn build(hwnd: isize) -> std::result::Result<Tree, String> {
-    let device = device()?;
-    let window = HWND(hwnd as *mut c_void);
+    let device = Desk::open()?;
+    let window = hwnd as *mut c_void;
     // SAFETY: DirectComposition calls with owned results; `hwnd` is the
     // caller's live window.
     unsafe {
         // A window has one topmost target: when it is taken, it is the
         // interface's. When it is free the interface presents some other way,
         // and a picture underneath would be hidden by it.
-        match device.CreateTargetForHwnd(window, true) {
-            Err(e) if e.code() == ALREADY_COMPOSED => {}
+        match device.hang(window, true) {
+            Err(ALREADY_COMPOSED) => {}
             Ok(_) => return Err("the interface is on no layer".into()),
             Err(e) => return Err(format!("CreateTargetForHwnd(topmost): {e}")),
         }
         let target = device
-            .CreateTargetForHwnd(window, false)
+            .hang(window, false)
             .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
         let video = device
-            .CreateVisual()
+            .new_leaf()
             .map_err(|e| format!("CreateVisual: {e}"))?;
-        target
-            .SetRoot(&video)
-            .map_err(|e| format!("SetRoot: {e}"))?;
-        device.Commit().map_err(|e| format!("Commit: {e}"))?;
+        check(target.root(video.raw())).map_err(|e| format!("SetRoot: {e}"))?;
+        check(device.commit()).map_err(|e| format!("Commit: {e}"))?;
         // What shows beside a swap chain that is smaller than the window
         // for a moment (a resize in progress) is the window's own surface:
         // keep it black instead of the class default.
-        SetClassLongPtrW(
-            window,
-            GCLP_HBRBACKGROUND,
-            GetStockObject(BLACK_BRUSH).0 as isize,
-        );
+        const GCLP_HBRBACKGROUND: i32 = -10;
+        const BLACK_BRUSH: i32 = 4;
+        let black = system::GetStockObject(BLACK_BRUSH) as isize;
+        system::SetClassLongPtrW(window, GCLP_HBRBACKGROUND, black);
         Ok(Tree {
             hwnd,
             device,
@@ -159,9 +108,7 @@ pub unsafe fn adopt(hwnd: *mut c_void) -> bool {
     let key = hwnd as isize;
     let mut trees = trees();
     // SAFETY: `IsWindow` accepts any value.
-    trees.retain(|t| {
-        t.hwnd != key && unsafe { IsWindow(Some(HWND(t.hwnd as *mut c_void))) }.as_bool()
-    });
+    trees.retain(|t| t.hwnd != key && unsafe { system::IsWindow(t.hwnd as *mut c_void) } != 0);
     match build(key) {
         Ok(tree) => {
             trees.push(tree);
@@ -195,7 +142,7 @@ pub fn refusal() -> Option<String> {
 /// takes it away again).
 pub(crate) fn set_video(
     hwnd: isize,
-    swap_chain: Option<&IDXGISwapChain1>,
+    swap_chain: Option<&Chain>,
 ) -> std::result::Result<(), String> {
     let mut trees = trees();
     let tree = trees
@@ -204,12 +151,9 @@ pub(crate) fn set_video(
         .ok_or("the window has no picture layer")?;
     // SAFETY: live composition objects; the swap chain is the caller's.
     unsafe {
-        match swap_chain {
-            Some(sc) => tree.video.SetContent(sc),
-            None => tree.video.SetContent(None::<&windows::core::IUnknown>),
-        }
-        .map_err(|e| format!("SetContent: {e}"))?;
-        tree.device.Commit().map_err(|e| format!("Commit: {e}"))?;
+        let its = swap_chain.map_or(null_mut(), Chain::raw);
+        check(tree.video.shows(its)).map_err(|e| format!("SetContent: {e}"))?;
+        check(tree.device.commit()).map_err(|e| format!("Commit: {e}"))?;
     }
     tree.video_attached = swap_chain.is_some();
     Ok(())

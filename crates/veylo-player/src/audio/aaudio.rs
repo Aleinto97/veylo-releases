@@ -31,7 +31,7 @@
 //! timestamps like any other: the first agreeing ones after the reopen move
 //! the clock once.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -101,7 +101,7 @@ type StreamResultFn = unsafe extern "C" fn(*mut RawStream) -> i32;
 type StreamI64Fn = unsafe extern "C" fn(*mut RawStream) -> i64;
 type SetBufferSizeFn = unsafe extern "C" fn(*mut RawStream, i32) -> i32;
 type WriteFn = unsafe extern "C" fn(*mut RawStream, *const c_void, i32, i64) -> i32;
-type TimestampFn = unsafe extern "C" fn(*mut RawStream, libc::clockid_t, *mut i64, *mut i64) -> i32;
+type TimestampFn = unsafe extern "C" fn(*mut RawStream, c_int, *mut i64, *mut i64) -> i32;
 type WaitStateFn = unsafe extern "C" fn(*mut RawStream, i32, *mut i32, i64) -> i32;
 type ResultTextFn = unsafe extern "C" fn(i32) -> *const c_char;
 
@@ -224,20 +224,8 @@ fn api() -> Result<&'static Api> {
 /// Android's API level (`ro.build.version.sdk`), 0 when unknown.
 #[cfg(target_os = "android")]
 pub(super) fn sdk_level() -> i32 {
-    let mut value = [0 as c_char; libc::PROP_VALUE_MAX as usize];
-    // SAFETY: `value` holds PROP_VALUE_MAX bytes, the most the call writes.
-    let len = unsafe {
-        libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr())
-    };
-    if len <= 0 {
-        return 0;
-    }
-    // SAFETY: NUL-terminated inside `value`.
-    unsafe { CStr::from_ptr(value.as_ptr()) }
-        .to_str()
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+    let level = veylo_base::unix::property(c"ro.build.version.sdk");
+    level.and_then(|level| level.parse().ok()).unwrap_or(0)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -245,18 +233,7 @@ pub(super) fn sdk_level() -> i32 {
     0
 }
 
-// `time_t` / `c_long` are 32-bit on armeabi-v7a: the conversions only
-// widen there.
-#[allow(clippy::useless_conversion)]
-fn monotonic_ns() -> i64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: valid out pointer; CLOCK_MONOTONIC always exists.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    i64::from(ts.tv_sec) * 1_000_000_000 + i64::from(ts.tv_nsec)
-}
+use veylo_base::unix::steady as monotonic_ns;
 
 /// The buffer size to ask a stream holding `current` frames for: about
 /// [`BUFFER_MS`] and at least two write chunks, but never less than the
@@ -508,7 +485,7 @@ impl Stream {
         // SAFETY: live stream, valid out pointers.
         let (r, written, read) = unsafe {
             (
-                (api.get_timestamp)(self.ptr, libc::CLOCK_MONOTONIC, &mut frame, &mut time),
+                (api.get_timestamp)(self.ptr, veylo_base::unix::STEADY, &mut frame, &mut time),
                 (api.get_frames_written)(self.ptr),
                 (api.get_frames_read)(self.ptr),
             )
@@ -705,9 +682,7 @@ impl Drop for AAudioStream {
 /// Move the calling (writer) thread to the audio priority class so a busy
 /// decoder cannot starve it into underruns. Failure (no permission) is fine.
 fn raise_writer_priority() {
-    // SAFETY: plain syscall; `who` 0 is the calling thread on Linux/Android.
-    let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, WRITER_NICE) };
-    if r != 0 {
+    if veylo_base::unix::step(WRITER_NICE).is_err() {
         log::debug!("aaudio: cannot raise the writer thread priority");
     }
 }

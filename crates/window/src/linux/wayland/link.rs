@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use veylo_base::library::Library;
+use veylo_base::unix::{wait, Look};
 
 use super::protocol::{wl_registry, Interface, Kind, Message};
 
@@ -372,28 +373,18 @@ impl Link {
             let is_all_sent = (api.flush)(display) >= 0;
             let is_gone = !is_all_sent
                 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock;
-            let mut looks: Vec<libc::pollfd> = std::iter::once((api.file)(display))
-                .chain(files.iter().copied())
-                .map(|fd| libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                })
-                .collect();
+            let files = std::iter::once((api.file)(display)).chain(files.iter().copied());
+            let mut looks: Vec<_> = files.map(Look::at).collect();
             if !is_all_sent {
-                looks[0].events |= libc::POLLOUT;
+                looks[0].wants |= Look::WRITE;
             }
             // (What is in the row already is looked at first.)
             let time = match self.row.borrow().is_empty() && !is_gone {
-                true => time.map_or(-1, |time| {
-                    // (A little too late is better than again and again.)
-                    let up = time.as_micros().div_ceil(1000);
-                    c_int::try_from(up).unwrap_or(c_int::MAX)
-                }),
-                false => 0,
+                true => time,
+                false => Some(Duration::ZERO),
             };
-            let many = libc::poll(looks.as_mut_ptr(), looks.len() as _, time);
-            let is_here = many > 0 && looks[0].revents & !libc::POLLOUT != 0;
+            let many = wait(&mut looks, time).unwrap_or(0);
+            let is_here = many > 0 && looks[0].came & !Look::WRITE != 0;
             let is_read = match is_here {
                 true => (api.read)(display),
                 false => {

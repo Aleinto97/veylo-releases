@@ -7,11 +7,13 @@
 //! as long as the file it hands out is open.
 
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use veylo_base::unix;
 
 pub type Open = ();
 
@@ -42,10 +44,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Asks for the screen to stay on, of whoever minds that here.
 fn ask() -> Option<Granted> {
-    let session = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| {
-        // SAFETY: a plain system call.
-        format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() })
-    });
+    let session = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .unwrap_or_else(|_| format!("unix:path=/run/user/{}/bus", unix::user()));
     let system = std::env::var("DBUS_SYSTEM_BUS_ADDRESS");
     let system = system.unwrap_or_else(|_| "unix:path=/run/dbus/system_bus_socket".into());
     screen_saver(&session).or_else(|| login_service(&system))
@@ -86,8 +86,7 @@ fn greet(address: &str, files: bool) -> Option<UnixStream> {
     let bus = address.split(';').find_map(connect)?;
     bus.set_read_timeout(Some(PATIENCE)).ok()?;
     bus.set_write_timeout(Some(PATIENCE)).ok()?;
-    // SAFETY: a plain system call.
-    let uid = unsafe { libc::getuid() }.to_string();
+    let uid = unix::user().to_string();
     let id: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
     let say = |words: String, yes: &[u8]| {
         (&bus).write_all(words.as_bytes()).ok()?;
@@ -174,33 +173,9 @@ fn read_head(have: &[u8]) -> Option<(usize, Option<(u32, bool)>)> {
 /// More of what the bus says, and the file that came with it.
 fn receive(bus: &UnixStream, have: &mut Vec<u8>) -> Option<Option<OwnedFd>> {
     let mut data = [0u8; 4096];
-    let mut control = [0u64; 8];
-    let mut part = libc::iovec {
-        iov_base: data.as_mut_ptr().cast(),
-        iov_len: data.len(),
-    };
-    // SAFETY: a zeroed header is a valid one; it points at the buffers above, which outlive the
-    // call. The control messages are walked with the system's own macros, and each file taken once.
-    unsafe {
-        let mut message: libc::msghdr = std::mem::zeroed();
-        message.msg_iov = &mut part;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = std::mem::size_of_val(&control) as _;
-        let n = libc::recvmsg(bus.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC);
-        let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
-        have.extend_from_slice(&data[..n]);
-        let mut file = None;
-        let mut c = libc::CMSG_FIRSTHDR(&message);
-        while !c.is_null() {
-            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let fd = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>());
-                file = Some(OwnedFd::from_raw_fd(fd));
-            }
-            c = libc::CMSG_NXTHDR(&message, c);
-        }
-        Some(file)
-    }
+    let (n, file) = unix::handing::take(bus, &mut data).ok()?;
+    have.extend_from_slice(data.get(..n).filter(|data| !data.is_empty())?);
+    Some(file)
 }
 
 /// The first way in of `unix:path=...` or `unix:abstract=...` that works.
@@ -357,26 +332,8 @@ mod tests {
         (format!("unix:path={},guid=1", path.display()), served, dir)
     }
     fn send_with(to: &UnixStream, data: &[u8], file: &std::fs::File) {
-        let mut control = [0u64; 4];
-        let mut part = libc::iovec {
-            iov_base: data.as_ptr().cast_mut().cast(),
-            iov_len: data.len(),
-        };
-        // SAFETY: as in `receive`, the other way round.
-        let sent = unsafe {
-            let mut message: libc::msghdr = std::mem::zeroed();
-            message.msg_iov = &mut part;
-            message.msg_iovlen = 1;
-            message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = libc::CMSG_SPACE(4) as _;
-            let c = libc::CMSG_FIRSTHDR(&message);
-            (*c).cmsg_level = libc::SOL_SOCKET;
-            (*c).cmsg_type = libc::SCM_RIGHTS;
-            (*c).cmsg_len = libc::CMSG_LEN(4) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(c).cast(), file.as_raw_fd());
-            libc::sendmsg(to.as_raw_fd(), &message, 0)
-        };
-        assert_eq!(sent, data.len() as isize);
+        let file = file.try_clone().unwrap().into();
+        assert_eq!(unix::handing::give(to, data, &file).unwrap(), data.len());
     }
     fn says(calls: &[u8], word: &str) -> bool {
         calls.windows(word.len()).any(|w| w == word.as_bytes())

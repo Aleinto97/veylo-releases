@@ -1739,8 +1739,8 @@ fn probe_dmabuf_export() {
             assert!(export.planes[1].offset >= export.planes[0].pitch * 720);
             assert!(export.fd.as_raw_fd() >= 0);
             // The fd is a real dma-buf: it reports a size via lseek.
-            let size = unsafe { libc::lseek(export.fd.as_raw_fd(), 0, libc::SEEK_END) };
-            assert!(size as u64 >= 1280 * 720 * 3 / 2, "dma-buf size {size}");
+            let size = veylo_base::unix::length(&export.fd).unwrap();
+            assert!(size >= 1280 * 720 * 3 / 2, "dma-buf size {size}");
         }
         Err(e) => skip(&format!("vaExportSurfaceHandle: {e}")),
     }
@@ -2647,39 +2647,11 @@ fn vp9_growing_between_key_frames_is_refused() {
     assert_eq!(dec.decode(&packets[0]).expect("key frame").len(), 1);
 }
 
-const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
-const DMA_BUF_SYNC_READ: u64 = 1;
-const DMA_BUF_SYNC_END: u64 = 4;
-
 /// Visible bytes of a zero-copy frame in FFmpeg's rawvideo layout, read
 /// through a CPU mapping of the dma-buf; `None` if it cannot be mapped.
 fn dmabuf_bytes(f: &ZeroCopyFrame) -> Option<Vec<u8>> {
-    use std::os::fd::AsRawFd;
-    let fd = f.dmabuf.fd.as_raw_fd();
-    let size = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
-    if size <= 0 {
-        return None;
-    }
-    let size = size as usize;
-    let ptr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            size,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if ptr == libc::MAP_FAILED {
-        return None;
-    }
-    let mut sync = DMA_BUF_SYNC_READ;
-    unsafe {
-        libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut sync);
-    }
-    // SAFETY: `size` bytes are mapped read-only until munmap below.
-    let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) };
+    let mut map = super::dmabuf::mapped::Mapping::new(&f.dmabuf)?;
+    let data = &*map.bytes();
     let bps = if f.format == PixelFormat::P010 { 2 } else { 1 };
     let (w, h) = (f.display_width as usize, f.display_height as usize);
     let planes = [
@@ -2696,11 +2668,6 @@ fn dmabuf_bytes(f: &ZeroCopyFrame) -> Option<Vec<u8>> {
                 None => ok = false,
             }
         }
-    }
-    let mut sync = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END;
-    unsafe {
-        libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &mut sync);
-        libc::munmap(ptr, size);
     }
     ok.then_some(out)
 }
