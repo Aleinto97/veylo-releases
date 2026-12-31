@@ -13,11 +13,11 @@
 # place whichever tab is open), and from Home: Picks 249, Library 300, Settings 353, Search 1207;
 # the first Library poster at (126,366); Back at (72,42); the search field at (580,124). The app agent is told about them
 # (interfaces); if the layout moves, update them here.
-# Env: WALK_DISPLAY (default 99), WALK_SETTLE (seconds after each action, default 3).
+# Env: WALK_DISPLAY (default 87: `xvfb-run` takes 99, and one that is on its way out would be taken for ours), WALK_SETTLE (seconds after each action, default 3).
 set -euo pipefail
 exe=$(readlink -f "$1") out=$2 seed=$3 clip=$(readlink -f "$4")
 here=$(cd "$(dirname "$0")" && pwd)
-display=${WALK_DISPLAY:-99} settle=${WALK_SETTLE:-3}
+display=${WALK_DISPLAY:-87} settle=${WALK_SETTLE:-3}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 data=$(mktemp -d)
