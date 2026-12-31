@@ -2380,6 +2380,9 @@ impl Offscreen {
     }
     /// The picture as a window shows it, four bytes a point, red first.
     pub fn render(&mut self, frame: &VideoFrame, fit: FitMode) -> Result<Vec<u8>> {
+        // (All tests have one device, and what is set for a picture is set for all: one after the other.)
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let (width, height) = self.size;
         self.shown = Some(frame.clone());
         self.core.render_frame(frame, width, height, fit)?;
