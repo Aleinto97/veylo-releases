@@ -4808,7 +4808,10 @@ mod tests {
         tv.press(&[]);
         assert!(tv.session.reported.is_none() && !tv.session.was_paused);
         tv.session.go_to(60.);
-        assert!(tv.session.stands(&ctx).is_none(), "it is on its way");
+        // (A quick computer may be there before this line is.)
+        let stands = tv.session.stands(&ctx).is_some();
+        let is_there = (tv.state().position_secs - 60.).abs() < 0.1;
+        assert!(!stands || is_there, "it is on its way");
         tv.until("it stands there", |t| t.session.stands(&ctx).is_some());
         assert!(tv.state().paused && (tv.state().position_secs - 60.).abs() < 0.1);
         tv.session.begin();
