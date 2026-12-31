@@ -35,17 +35,17 @@ Hardware decoding is enabled by default. The player requests VA-API on Linux, Me
 
 ## Rendering
 
-The interface and the picture are drawn by the GPU on every platform. The window is Veylo's own (`crates/window`) everywhere but on macOS, where it is eframe's, with one of two renderers (`src/gpu.rs`):
+The interface and the picture are drawn by the GPU on every platform. The window is Veylo's own (`crates/window`):
 
 | Platform | Default | Picture path |
 | --- | --- | --- |
 | Windows | Direct3D 11 | a layer of its own under the interface: the decoder's textures drawn in place, HDR10 when the display is in HDR; planes that a decoder on the processor made are uploaded |
 | Linux, Wayland and X11 | OpenGL (EGL) | VA-API pictures imported in place (DMA-BUF, no copy) |
-| macOS | wgpu on Metal | a system video layer under the interface shows VideoToolbox's pixel buffers, HDR where the screen has headroom; what it cannot take is drawn on Metal from the same memory. OpenGL as the fallback |
+| macOS | Metal | a system video layer under the interface shows VideoToolbox's pixel buffers, HDR where the screen has headroom; what it cannot take is drawn by Metal from the same memory |
 | Android, Android TV | OpenGL ES (EGL) | the display's own video layer under the interface, or MediaCodec pictures imported in place (hardware buffers, no copy) |
 | LG televisions | OpenGL ES (SDL2) | the television's media pipeline decodes and shows the film under the interface |
 
-On macOS the other renderer opens in the same process if the default one cannot start; `VEYLO_RENDERER=wgpu|gl|auto` forces one there, and wgpu's own `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` work as documented by wgpu. On a Windows computer without graphics the processor draws (WARP). Only when the GPU refuses the video pipeline are pictures converted on the CPU (at most 1920 pixels wide); the app says so on stderr. `VEYLO_PROFILE=1` prints the adapter in use and how many times the interface was redrawn (an idle window is not redrawn). `VEYLO_OWN_FRAME=1` shows Veylo's own title bar on a Wayland desktop that would draw one (GNOME's does not).
+On a Windows computer without graphics the processor draws (WARP). Only when the GPU refuses the video pipeline are pictures converted on the CPU (at most 1920 pixels wide); the app says so on stderr. `VEYLO_PROFILE=1` prints the adapter in use and how many times the interface was redrawn (an idle window is not redrawn). `VEYLO_OWN_FRAME=1` shows Veylo's own title bar on a Wayland desktop that would draw one (GNOME's does not).
 
 `VEYLO_PICTURE_TEST=<out.png>` with the colour-bar clip has the renderer read back its own frame, measures the six bars and exits 0 when the colours are right; CI runs it on every desktop platform (`tools/ci/picture-test.sh`).
 
