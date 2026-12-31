@@ -707,7 +707,7 @@ mod tests {
         let ctx = egui::Context::default();
         assert_eq!(stream_hints(true, &ctx).screen, None, "nobody told yet");
         let mut input = egui::RawInput::default();
-        let window = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        let window = &mut input.viewport;
         window.monitor_size = Some(egui::vec2(1280., 720.));
         window.native_pixels_per_point = Some(1.5);
         let mut frame = ctx.run_ui(input, |ui| {

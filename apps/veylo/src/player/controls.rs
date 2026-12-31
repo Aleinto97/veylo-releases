@@ -553,7 +553,7 @@ pub(super) fn ring(p: &egui::Painter, r: egui::Rect, radius: f32, t: f32) {
 /// the pointer can press, so the corners and the centre of the picture stay in
 /// reach of each other. Tab order and the keys themselves are untouched.
 pub(super) fn focus_span(ui: &egui::Ui, id: egui::Id, span: egui::Rect) {
-    ui.ctx().check_for_id_clash(id, span, "");
+    ui.ctx().set_focus_box(id, span);
 }
 
 /// The soft shadow under a round thumb.

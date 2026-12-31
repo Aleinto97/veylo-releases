@@ -842,7 +842,7 @@ mod poster_tests {
         frame(0.1);
         let out = frame(2.);
         assert!(ctx.memory(|m| m.has_focus(field)));
-        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        let delay = out.repaint_delay;
         assert!(delay > std::time::Duration::from_secs(60), "{delay:?}");
     }
     fn media(v: veylo_base::json::Value) -> Media {

@@ -23,8 +23,8 @@ webos = ["veylo-player/webos"]
 webos-dev = ["webos"]
 
 [dependencies]
-# Emoji glyphs (the add-ons' language flags, ★, 💾) are no longer among egui's default fonts.
-egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
+# What the screens are made of (they call it egui, as what was in its place before).
+egui = { package = "veylo-ui", path = "../../crates/ui" }
 veylo-player = { path = "../../crates/veylo-player", default-features = false }
 rustmedia-core = { path = "../../crates/core" }
 # The same one-byte source check the Android app uses before Play (debrid clips, header scoping).
@@ -32,10 +32,9 @@ rustmedia-media-proxy = { path = "../../crates/media-proxy" }
 veylo-base = { path = "../../crates/base" }
 # Our own windows and what draws the interface in them (`shell.rs`).
 veylo-window = { path = "../../crates/window" }
-# Characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
-# in provider titles and searches) come from the system's own fonts, found on demand through its font
-# fallback (fontconfig, Android's fonts.xml, DirectWrite, Core Text).
-egui_system_font_provider = "0.38.1"
+# Characters the bundled typefaces lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
+# in provider titles and searches) come from the system's own, found when they are needed.
+veylo-type = { path = "../../crates/type" }
 veylo-http = { path = "../../crates/http" }
 # `tr!`: the interface's text in English and Italian, checked while the app is compiled.
 veylo-lang = { path = "../../crates/lang" }

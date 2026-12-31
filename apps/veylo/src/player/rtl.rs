@@ -2,7 +2,7 @@
 //! of letters from one font and turns it round, but sets the runs in the order they come, and
 //! breaks a line only after that, its end first. So each word is handed over by itself, in the
 //! order the words stand on the screen, in lines that are broken already.
-use egui::text::{LayoutJob, TextFormat};
+use egui::text::{LayoutJob, LayoutSection, TextFormat};
 use veylo_base::letters::bidi;
 
 /// A letter that is read from the right.
@@ -76,8 +76,7 @@ pub(super) fn in_order(job: LayoutJob, wide: impl Fn(&str, &TextFormat) -> f32) 
         return job;
     }
     let style_at = |at: usize| {
-        let holds =
-            |s: &egui::text::LayoutSection| s.byte_range.start.0 <= at && at < s.byte_range.end.0;
+        let holds = |s: &egui::text::LayoutSection| s.byte_range.contains(&at);
         job.sections.iter().position(holds).unwrap_or(0)
     };
     let letters: Vec<(char, usize)> = (job.text.char_indices())
@@ -90,7 +89,6 @@ pub(super) fn in_order(job: LayoutJob, wide: impl Fn(&str, &TextFormat) -> f32) 
             ..LayoutJob::default()
         },
         styles: &job,
-        odd: false,
     };
     for (n, line) in letters.split(|(c, _)| *c == '\n').enumerate() {
         if n > 0 {
@@ -125,22 +123,24 @@ pub(super) fn in_order(job: LayoutJob, wide: impl Fn(&str, &TextFormat) -> f32) 
     }
     out.job
 }
-/// A job made of pieces that egui shapes one by one.
+/// A job made of pieces that are set one by one.
 struct Pieces<'a> {
     job: LayoutJob,
     styles: &'a LayoutJob,
-    odd: bool,
 }
 impl Pieces<'_> {
     fn add(&mut self, piece: &[(char, usize)]) {
         for part in piece.chunk_by(|a, b| a.1 == b.1) {
             let text: String = part.iter().map(|(c, _)| *c).collect();
             let style = self.styles.sections.get(part[0].1);
-            let mut format = style.map(|s| s.format.clone()).unwrap_or_default();
-            // Two of the same style would become one again: they differ in what is not seen.
-            format.expand_bg = if self.odd { 0. } else { 1. };
-            self.odd = !self.odd;
-            self.job.append(&text, 0., format);
+            let start = self.job.text.len();
+            self.job.text += &text;
+            // (By itself, even after one of the same style.)
+            self.job.sections.push(LayoutSection {
+                leading_space: 0.,
+                byte_range: start..self.job.text.len(),
+                format: style.map(|s| s.format.clone()).unwrap_or_default(),
+            });
         }
     }
 }

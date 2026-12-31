@@ -366,9 +366,7 @@ mod tests {
                 }
                 tvnav::close_frame(ui.ctx());
             });
-            out.viewport_output[&egui::ViewportId::ROOT]
-                .repaint_delay
-                .is_zero()
+            out.repaint_delay.is_zero()
         };
         let focused = || ctx.memory(|m| m.focused());
         ctx.memory_mut(|m| m.request_focus(id(2)));
@@ -408,13 +406,10 @@ mod tests {
                 nav.follow(ui.ctx());
                 for (i, y) in [0., 60., 300.].into_iter().enumerate() {
                     let r = Rect::from_min_size(pos2(0., y), vec2(90., 40.));
-                    let ours = UiBuilder::new().max_rect(r);
-                    let ours = if busy && i == 0 {
-                        ours.disabled()
-                    } else {
-                        ours
-                    };
-                    let ui = ui.new_child(ours);
+                    let mut ui = ui.new_child(UiBuilder::new().max_rect(r));
+                    if busy && i == 0 {
+                        ui.disable();
+                    }
                     tvnav::note(&ui.interact(r, id(i), Sense::click()));
                 }
                 tvnav::close_frame(ui.ctx());

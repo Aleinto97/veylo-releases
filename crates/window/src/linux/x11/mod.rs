@@ -463,7 +463,6 @@ impl Window {
                 OutputCommand::TextSelectionSettled(text) => {
                     self.share.select(server, self.window, self.last, text);
                 }
-                _ => {}
             }
         }
         if self.icon != wishes.output.cursor_icon {
@@ -744,20 +743,8 @@ fn make_shape(server: &Server, window: Id, icon: CursorIcon) -> Id {
         Icon::Default => (&["default", "left_ptr"], 68),
         Icon::PointingHand => (&["pointer", "hand2"], 60),
         Icon::Text => (&["text", "xterm"], 152),
-        Icon::Wait => (&["wait", "watch"], 150),
-        Icon::Progress => (&["progress", "left_ptr_watch"], 150),
-        Icon::Crosshair => (&["crosshair", "cross"], 34),
-        Icon::Move | Icon::AllScroll => (&["move", "fleur"], 52),
-        Icon::Grab => (&["grab", "openhand"], 60),
-        Icon::Grabbing => (&["grabbing", "closedhand"], 52),
-        Icon::NotAllowed | Icon::NoDrop => (&["not-allowed", "crossed_circle"], 0),
-        Icon::ResizeHorizontal | Icon::ResizeColumn | Icon::ResizeEast | Icon::ResizeWest => {
-            (&["ew-resize", "sb_h_double_arrow"], 108)
-        }
-        Icon::ResizeVertical | Icon::ResizeRow | Icon::ResizeNorth | Icon::ResizeSouth => {
-            (&["ns-resize", "sb_v_double_arrow"], 116)
-        }
-        Icon::Help => (&["help", "question_arrow"], 92),
+        Icon::ResizeEast | Icon::ResizeWest => (&["ew-resize", "sb_h_double_arrow"], 108),
+        Icon::ResizeNorth | Icon::ResizeSouth => (&["ns-resize", "sb_v_double_arrow"], 116),
         _ => (&["default", "left_ptr"], 68),
     };
     if let Ok(shapes) = Shapes::get() {

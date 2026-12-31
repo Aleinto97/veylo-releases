@@ -471,7 +471,6 @@ impl Window {
             match command {
                 OutputCommand::CopyText(text) => share.copy(link, seat.serial, text),
                 OutputCommand::TextSelectionSettled(text) => share.select(link, seat.serial, text),
-                _ => {}
             }
         }
     }

@@ -546,7 +546,7 @@ impl Word {
         let atlas = letters.width();
         for row in &galley.rows {
             // Each letter is a box of four corners: here, and in the picture that holds all letters.
-            for letter in row.visuals.mesh.vertices.chunks_exact(4) {
+            for letter in row.mesh.vertices.chunks_exact(4) {
                 let least = |of: &dyn Fn(&egui::epaint::Vertex) -> f32| {
                     letter
                         .iter()

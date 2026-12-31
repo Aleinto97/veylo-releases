@@ -580,8 +580,10 @@ mod tests {
             (0x14, [3; 3], 0.0)
         );
         assert_eq!(how(&TextureOptions::NEAREST).filter, 0);
-        let smaller = TextureOptions::LINEAR_REPEAT.with_mipmap_mode(Some(Linear));
-        let smaller = how(&smaller);
+        let smaller = how(&TextureOptions {
+            mipmap_mode: Some(Linear),
+            ..TextureOptions::LINEAR_REPEAT
+        });
         assert_eq!((smaller.filter, smaller.beyond), (0x15, [1; 3]));
         assert!(smaller.most > 100.0);
     }

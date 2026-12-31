@@ -282,7 +282,7 @@ pub(crate) fn touch(ui: &Ui, resp: &Response) -> (f32, f32) {
 /// A control drawn in a scope of its own (`add_enabled_ui`) cannot wrap by itself: it
 /// would run past the edge and widen everything under it.
 pub(crate) fn make_room(ui: &mut Ui, w: f32) {
-    if ui.layout().main_wrap
+    if ui.layout().main_wrap()
         && ui.available_size_before_wrap().x < w
         && ui.cursor().min.x > ui.max_rect().left() + 1.
     {
@@ -1046,11 +1046,7 @@ pub(crate) fn scroller(ui: &Ui, area: ScrollArea) -> ScrollArea {
     // No bar is ever drawn over the posters: the wheel, a swipe, the remote and the ends of a
     // shelf (see [`shelf_scroll`]) move the lists.
     let _ = ui;
-    area.scroll_source(scroll_area::ScrollSource {
-        drag: scroll_area::DragScroll::Never,
-        ..Default::default()
-    })
-    .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
+    area.bare()
 }
 /// How far a press at a shelf's end moves the row, as a share of what is visible.
 const SHELF_PAGE: f32 = 0.75;
@@ -1884,7 +1880,6 @@ pub(crate) fn pill_strip(ui: &mut Ui, salt: &str, width: f32, add: impl FnOnce(&
     scroller(&child, ScrollArea::horizontal())
         .id_salt(salt)
         .auto_shrink([false, false])
-        .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(&mut child, |ui| {
             Frame::NONE
                 .inner_margin(Margin::same(BLEED as i8))
@@ -2608,9 +2603,7 @@ mod tests {
             ..Default::default()
         };
         let out = crate::run_headless(ctx, input, f);
-        out.viewport_output
-            .get(&ViewportId::ROOT)
-            .is_some_and(|v| v.repaint_delay < Duration::from_secs(1))
+        out.repaint_delay < Duration::from_secs(1)
     }
 
     /// A headless egui past its start-up frames (egui asks for a few while it settles).

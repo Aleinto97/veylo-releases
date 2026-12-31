@@ -1,0 +1,19 @@
+[package]
+name = "veylo-ui"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "What the screens are made of: shapes, text, controls, and what becomes of a press or a key"
+
+# (The screens call it `egui`, as what was in its place before: they ask for the same things in the same words.)
+[lib]
+name = "egui"
+
+[lints]
+workspace = true
+
+[dependencies]
+veylo-base = { path = "../base" }
+veylo-type = { path = "../type" }
