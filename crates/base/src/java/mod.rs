@@ -349,7 +349,7 @@ unsafe impl Send for Known {}
 ///
 /// Whatever is asked for is said in one line, as Java's own tools write it: the class, the name, and the kinds of what
 /// goes to it and comes from it. Before it may stand the Android it came with, where that is a later one than Veylo
-/// needs. `tools/native/android-names.sh` holds every such line against the lists of the SDK.
+/// needs. `tools/do.sh android-names` holds every such line against the lists of the SDK, for each APK that is built.
 #[derive(Clone, Copy)]
 pub struct Java<'a>(*mut Table, PhantomData<&'a ()>);
 impl<'a> Java<'a> {
@@ -393,6 +393,8 @@ impl<'a> Java<'a> {
     }
     /// A class of the system's, `android/net/Uri`, or of the app's: only the activity knows where those are.
     pub fn class(&self, name: &str) -> Result<Object<'a>> {
+        // (Since when it is there is for whoever looks the name up: `tools/do.sh android-names`.)
+        let name = name.split_once(' ').map_or(name, |(_, name)| name);
         if name.starts_with(OURS) {
             let loader = "android/content/Context.getClassLoader()Ljava/lang/ClassLoader;";
             let loader = self.call(self.activity()?, loader, &[])?.object();

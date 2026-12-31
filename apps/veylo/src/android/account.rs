@@ -117,7 +117,7 @@ fn begin(which: u64, client: String, is_button: bool) {
         let client = client.clone();
         let hears = Door::new(
             java,
-            &["android/os/OutcomeReceiver"],
+            &["31 android/os/OutcomeReceiver"],
             move |java, name, with| {
                 match (name, with) {
                     ("onResult", [answer]) => {

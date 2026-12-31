@@ -1,19 +1,82 @@
 //! What builds, checks and feeds Veylo and is not in it: one program, whose first word says what it is to do.
 //!
-//!   cargo run -p veylo-tools -- <what> …
+//!   tools/do.sh <what> …            (from anywhere; it is built when it has to be)
 
 mod android_names;
+mod bytes;
+mod ipk;
+mod pack;
+mod package;
+mod parts;
+mod zip;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use veylo_base::error::Result;
+use veylo_base::error::{Context, Result};
 
+/// Does something with the words behind its name.
+type Does = fn(&[String]) -> Result<()>;
 /// What there is, how it is asked for, and what does it.
-const ALL: &[(&str, &str, fn(&[String]) -> Result<()>)] = &[(
-    "android-names",
-    "<api-versions.xml> <folder>…   every part of Android the sources name is there, and since when they say",
-    android_names::check,
-)];
+const ALL: &[(&str, &str, Does)] = &[
+    ("check", package::HOW, package::check),
+    ("ipk", ipk::HOW, ipk::make),
+    ("part", parts::HOW, parts::run),
+    (
+        "android-names",
+        "<api-versions.xml> <folder>…   every part of Android the sources name is there, and since when they say",
+        android_names::check,
+    ),
+];
+
+/// The words behind the first one.
+pub struct Words(Vec<String>);
+impl Words {
+    pub fn new(words: &[String]) -> Self {
+        Self(words.to_vec())
+    }
+    /// The next that is no option. (Options are taken first.)
+    pub fn word(&mut self) -> Result<String> {
+        let next = (!self.0.is_empty()).then(|| self.0.remove(0));
+        next.context("something is missing")
+    }
+    pub fn path(&mut self) -> Result<PathBuf> {
+        self.word().map(PathBuf::from)
+    }
+    pub fn rest(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.0)
+    }
+    pub fn flag(&mut self, name: &str) -> bool {
+        let long = self.0.len();
+        self.0.retain(|word| word != name);
+        self.0.len() < long
+    }
+    /// What stands behind each word of this name.
+    pub fn options(&mut self, name: &str) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        while let Some(at) = self.0.iter().position(|word| word == name) {
+            self.0.remove(at);
+            veylo_base::ensure!(at < self.0.len(), "{name} what?");
+            all.push(self.0.remove(at));
+        }
+        Ok(all)
+    }
+    pub fn option(&mut self, name: &str) -> Result<Option<String>> {
+        Ok(self.options(name)?.pop())
+    }
+    pub fn needed(&mut self, name: &str) -> Result<String> {
+        self.option(name)?.with_context(|| format!("no {name}"))
+    }
+}
+
+/// The folder all of Veylo is in: this one or one above it, and else where this program was built.
+pub fn root() -> Result<PathBuf> {
+    let here = std::env::current_dir()?;
+    let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut places = here.ancestors().chain(built.ancestors());
+    let place = places.find(|place| place.join("apps/veylo/Cargo.toml").is_file());
+    place.map(PathBuf::from).context("not in Veylo's folder")
+}
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -31,5 +94,31 @@ fn main() -> ExitCode {
             eprintln!("{what}: {why:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_are_taken_out_of_the_words() {
+        let words = [
+            "elf",
+            "--needed",
+            "a",
+            "file",
+            "--no-debug",
+            "--needed",
+            "b",
+        ]
+        .map(String::from);
+        let mut words = Words::new(&words);
+        assert_eq!(words.word().unwrap(), "elf");
+        assert_eq!(words.options("--needed").unwrap(), ["a", "b"]);
+        assert!(words.flag("--no-debug") && !words.flag("--no-debug"));
+        assert_eq!(words.path().unwrap(), PathBuf::from("file"));
+        assert!(words.word().is_err() && words.needed("--abi").is_err());
+        assert!(Words::new(&["--abi".into()]).option("--abi").is_err());
     }
 }

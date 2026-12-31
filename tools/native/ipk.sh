@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build Veylo's package for LG televisions (webOS 5 and newer), without LG's SDK: cargo-zigbuild
-# (the app, feature `webos`) and tools/native/ipk.py (the package).
+# (the app, feature `webos`) and crates/tools (the package).
 #
 #   tools/native/ipk.sh <out-dir>     -> <out-dir>/veylo-webos.ipk
 #
@@ -9,7 +9,7 @@
 # of LG's (SDL2, the media pipeline) is the television's own, opened at run time; nothing of it is
 # linked or shipped.
 #
-# Needs: Rust with the armv7-unknown-linux-gnueabi target, cargo-zigbuild and Zig, Python 3.
+# Needs: Rust with the armv7-unknown-linux-gnueabi target, cargo-zigbuild and Zig.
 # VEYLO_CARGO / CARGO_TARGET_DIR as in tools/native/common.sh.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
@@ -53,4 +53,4 @@ readelf -h "$bundle/veylo" | grep -q 'soft-float ABI' \
     || { echo "The binary is not for the soft-float ABI" >&2; exit 1; }
 grep -qaF "$version_marker" "$bundle/veylo" || { echo "The binary is not version $version" >&2; exit 1; }
 
-"$py" -I "$root/tools/native/ipk.py" "$bundle" "$out_dir/veylo-webos.ipk"
+tools ipk "$bundle" "$out_dir/veylo-webos.ipk"

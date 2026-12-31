@@ -105,9 +105,6 @@ PY
 step "The interface's context is not asked inside itself"
 python3 tools/ci/one_lock.py || status=1
 
-step "Package checks' own tests"
-[ -f tools/native/test_check.py ] && { python3 -m unittest discover -s tools/native -p 'test_*.py' 2>&1 | tail -3 || status=1; }
-
 step "The checks' own tests"
 python3 -m unittest discover -s tools/ci -p 'test_*.py' 2>&1 | tail -3 || status=1
 

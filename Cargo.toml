@@ -41,6 +41,13 @@ chunks_exact_to_as_chunks = "allow"
 lto = "thin"
 codegen-units = 1
 
+# For what builds and checks Veylo (tools/do.sh): soon there, and quick enough.
+[profile.tools]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 # Debug builds keep file and line for backtraces but no variable info: the app's debug binary
 # was ~690 MB with full debug info, and cargo keeps every old one (target/ reached 130 GB).
 # Dependencies carry none. Use `CARGO_PROFILE_DEV_DEBUG=full` when a debugger needs it.

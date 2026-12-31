@@ -26,12 +26,12 @@
 #   SHA256SUMS.txt           "# Veylo <version>" and the checksum of every file above
 #   SHA256SUMS.txt.sig       its signature (OpenSSH's): the in-app updater refuses a file that is not on
 #                            a list with this version and this signature
-# Every package is checked before it is written (tools/native/check.py): exactly the expected files,
+# Every package is checked before it is written (tools/do.sh check): exactly the expected files,
 # the binary of this version, no libraries the package does not ship, `--version` prints the version,
 # nothing over 256 MiB; and every published file passes the privacy check (no keys, secrets, local
 # paths or LAN addresses). A release is created as a draft, checked to hold every file, then published.
 #
-# Needs: Rust (the targets you build), Python 3, bsdtar (privacy check), gh (to publish);
+# Needs: Rust (the targets you build), bsdtar (privacy check), gh (to publish);
 # Android: see tools/native/apk.sh; Linux: binutils;
 # Windows: Git Bash and MSVC; macOS: Xcode command line tools.
 #   VEYLO_CARGO        the cargo command (default cargo; e.g. "flock <lock> cargo"); CARGO_TARGET_DIR honoured
@@ -195,16 +195,7 @@ build_windows() {
     check pe "$win/veylo-dx.exe" --gui --contains "$version_marker" \
         --deny-import 'vcruntime.*\.dll,msvcp.*\.dll,api-ms-win-crt-.*\.dll,ucrtbase\.dll,mfplat\.dll,mf\.dll,mfreadwrite\.dll,libegl\.dll,libglesv2\.dll,av(codec|format|util).*\.dll,libmpv.*\.dll'
     check run-version "$win/veylo-dx.exe" "$version"
-    "$py" - "$win" "$stage/$WIN_ASSET" <<'PY'
-import os, sys, zipfile
-src, dst = sys.argv[1:3]
-with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    for dirpath, dirs, files in os.walk(src):
-        dirs.sort()
-        for name in sorted(files):
-            path = os.path.join(dirpath, name)
-            z.write(path, os.path.relpath(path, src).replace(os.sep, "/"))
-PY
+    tools part folder "$win" "$stage/$WIN_ASSET"
     built_assets=("$stage/$WIN_ASSET")
 }
 
@@ -222,16 +213,7 @@ build_macos() {
     chmod 755 "$c/MacOS/veylo"
     sed -e "s/@VERSION@/$version/g" -e "s/@MIN_MACOS@/$MIN_MACOS/g" "$app/macos/Info.plist" > "$c/Info.plist"
     plutil -lint "$c/Info.plist" >/dev/null
-    "$py" - "$c/Info.plist" "$version" <<'PY'
-import plistlib, sys
-p = plistlib.load(open(sys.argv[1], "rb"))
-want = {"CFBundleIdentifier": "dev.veylo.dx", "CFBundleExecutable": "veylo", "CFBundleName": "Veylo",
-        "CFBundleShortVersionString": sys.argv[2], "CFBundlePackageType": "APPL"}
-bad = {k: p.get(k) for k, v in want.items() if p.get(k) != v}
-schemes = {s for t in p.get("CFBundleURLTypes", []) for s in t.get("CFBundleURLSchemes", [])}
-if bad or not {"stremio", "veylo"} <= schemes or "@" in plistlib.dumps(p).decode():
-    sys.exit(f"Info.plist is wrong: {bad}, URL schemes {sorted(schemes)}")
-PY
+    tools part plist "$c/Info.plist" "$version"
     local iconset="$work/veylo.iconset" size
     mkdir -p "$iconset"
     for size in 16 32 128 256 512; do
@@ -249,7 +231,7 @@ PY
     [ -z "$leak" ] || { echo "veylo links outside the system: $leak" >&2; exit 1; }
     local minos
     minos=$(otool -l "$c/MacOS/veylo" | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')
-    "$py" -c 'import sys; a,b=(tuple(int(x) for x in v.split(".")) for v in sys.argv[1:3]); sys.exit(a > b)' "${minos:-99}" "$MIN_MACOS" \
+    tools part no-newer "${minos:-99}" "$MIN_MACOS" \
         || { echo "veylo needs macOS ${minos:-?}, above the $MIN_MACOS the app promises" >&2; exit 1; }
     grep -qF "$version_marker" "$c/MacOS/veylo" || { echo "Contents/MacOS/veylo is not the $version binary" >&2; exit 1; }
     # An ad hoc signature (Apple Silicon runs only signed code).
@@ -257,13 +239,7 @@ PY
     codesign --verify --deep --strict "$bundle"
     check run-version "$c/MacOS/veylo" "$version"
     ditto -c -k --sequesterRsrc --keepParent "$bundle" "$stage/$MAC_ASSET"
-    "$py" - "$stage/$MAC_ASSET" <<'PY'
-import sys, zipfile
-names = zipfile.ZipFile(sys.argv[1]).namelist()
-bad = [n for n in names if not n.startswith("Veylo.app/")]
-if bad or "Veylo.app/Contents/MacOS/veylo" not in names:
-    sys.exit(f"{sys.argv[1]}: entries outside Veylo.app/ {bad[:5]}, or no Contents/MacOS/veylo")
-PY
+    tools part one-folder "$stage/$MAC_ASSET" Veylo.app Veylo.app/Contents/MacOS/veylo
     built_assets=("$stage/$MAC_ASSET")
 }
 

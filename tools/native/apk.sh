@@ -22,7 +22,7 @@
 #   platforms    ANDROID_PLATFORM    (default: the newest installed android-NN, at least 34)
 #   NDK          ANDROID_NDK_HOME, else ndk/NDK_VERSION, else the newest installed
 # VEYLO_CARGO / CARGO_TARGET_DIR as in tools/native/common.sh.
-# Every APK is checked before it is written (tools/native/check.py apk): identity, launcher alias,
+# Every APK is checked before it is written (tools/do.sh check apk): identity, launcher alias,
 # permissions, TV entry, link filters, exactly one ABI, stored and 16 KB aligned libveylo.so, no
 # libraries it does not ship, licences, and the classes the Rust side calls.
 set -euo pipefail
@@ -60,8 +60,7 @@ command -v javac >/dev/null && command -v jar >/dev/null || { echo "javac and ja
 echo "APK tools: $(basename "$bt") build-tools, android-$api, NDK $(basename "$ndk")"
 
 # Every part of Android that Rust names is there, and since when it says (a wrong name shows only when it is asked for).
-(cd "$root" && "${cargo_cmd[@]}" run --quiet --locked -p veylo-tools -- \
-    android-names "$platform/data/api-versions.xml" "$app/src" "$root/crates")
+tools android-names "$platform/data/api-versions.xml" "$app/src" "$root/crates"
 
 work=$(mktemp -d)
 trap 'rm -rf -- "${work:?}"' EXIT
@@ -131,18 +130,7 @@ assemble() {   # $1 variant, $2 abi, $3 rust target, $4 clang prefix, $5 asset n
     [ -f "$so" ] || { echo "cargo made no $so" >&2; exit 1; }
     "$ndk_bin/llvm-strip" --strip-debug -o "$work/libveylo-$abi.so" "$so"
     [ -f "$work/base-$kind.apk" ] || link_base "$kind"
-    "$py" - "$work/base-$kind.apk" "$work/dex/classes.dex" "$work/libveylo-$abi.so" "$abi" "$work/unaligned-$abi.apk" <<'PY'
-import sys, zipfile
-base, dex, so, abi, out = sys.argv[1:6]
-with zipfile.ZipFile(base) as zin, zipfile.ZipFile(out, "w") as z:
-    for info in zin.infolist():
-        if info.filename in ("classes.dex",) or info.filename.startswith("lib/"):
-            sys.exit(f"aapt2's base APK already holds {info.filename}")
-        z.writestr(info, zin.read(info.filename), compress_type=info.compress_type)
-    z.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
-    # Stored: extractNativeLibs=false maps it straight from the APK.
-    z.write(so, f"lib/{abi}/libveylo.so", compress_type=zipfile.ZIP_STORED)
-PY
+    tools part apk "$work/base-$kind.apk" "$work/dex/classes.dex" "$work/libveylo-$abi.so" "$abi" "$work/unaligned-$abi.apk"
     local apk="$work/unsigned-$asset"
     "$bt/zipalign" -f -P 16 4 "$work/unaligned-$abi.apk" "$apk"
     "$bt/zipalign" -c -P 16 4 "$apk" >/dev/null || { echo "$asset: zipalign check failed" >&2; exit 1; }

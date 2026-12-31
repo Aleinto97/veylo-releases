@@ -143,9 +143,6 @@ jobs:
         run: |
           python3 -m pip install --quiet --disable-pip-version-check pyyaml 2>/dev/null || true
           tools/ci/static-checks.sh
-      - name: Release tool tests (tools/native)
-        if: "!cancelled()"
-        run: python3 -m unittest discover -s tools/native -p 'test_*.py'
 
   test-root:
     needs: changes
@@ -171,6 +168,8 @@ jobs:
       - run: cargo test -p veylo-lang -p veylo-gist --locked
       - run: cargo clippy -p veylo-base -p veylo-type -p veylo-ui -p veylo-window --all-targets --locked -- -D warnings
       - run: cargo test -p veylo-base -p veylo-type -p veylo-ui -p veylo-window --locked
+      - run: cargo clippy -p veylo-tools --all-targets --locked -- -D warnings
+      - run: cargo test -p veylo-tools --locked
 
   test-player:
     needs: changes
