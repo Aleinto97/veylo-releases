@@ -1,0 +1,26 @@
+[package]
+name = "veylo-type-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz target for typefaces of others in veylo-type"
+
+# Standalone: CI does not build this, and no other build sees it.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+veylo-type = { path = ".." }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "typeface"
+path = "fuzz_targets/typeface.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,13 @@
+[package]
+name = "veylo-type"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+description = "Typefaces: reading them, setting text in them and drawing their letters"
+
+[lints]
+workspace = true
+
+[dependencies]
+veylo-base = { path = "../base" }
