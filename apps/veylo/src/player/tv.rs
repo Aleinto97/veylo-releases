@@ -535,17 +535,12 @@ fn clock_after(secs_from_now: f64) -> Option<(u32, u32)> {
 pub(super) fn clock_at(at: i64) -> Option<(u32, u32)> {
     #[cfg(unix)]
     {
-        let at = at as libc::time_t;
-        // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        let ok = unsafe { !libc::localtime_r(&at, &mut tm).is_null() };
-        ok.then_some((tm.tm_hour as u32, tm.tm_min as u32))
+        veylo_base::unix::wall(at).map(|wall| (wall.hour, wall.minute))
     }
     #[cfg(windows)]
     {
-        // SAFETY: a plain system call.
-        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        let now = [(t.wHour, 3600), (t.wMinute, 60), (t.wSecond, 1)];
+        let [t, _] = crate::system::windows::times();
+        let now = [(t.hour, 3600), (t.minute, 60), (t.second, 1)];
         let now: i64 = now.map(|(n, secs)| i64::from(n) * secs).iter().sum();
         let then = (now + at - backend::now_secs()).rem_euclid(86_400);
         Some(((then / 3600) as u32, (then / 60 % 60) as u32))

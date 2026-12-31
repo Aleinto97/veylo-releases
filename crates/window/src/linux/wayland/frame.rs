@@ -10,6 +10,10 @@ use egui::{Color32, CursorIcon, FontId, PointerButton};
 use super::link::{file, new, number, object, size, Link, Proxy};
 use super::protocol::*;
 
+unsafe extern "C" {
+    fn memfd_create(name: *const std::ffi::c_char, how: std::ffi::c_uint) -> std::os::fd::RawFd;
+}
+
 /// How high the bar is, and how far the shadow goes, in points.
 pub const BAR: i32 = 36;
 const SHADOW: i32 = 24;
@@ -386,7 +390,9 @@ impl Picture {
     fn share(&self, link: &Link, memory: Proxy) -> Option<Proxy> {
         // SAFETY: a plain call with a name; what it gives is ours alone.
         let shared = unsafe {
-            let shared = libc::memfd_create(c"veylo-frame".as_ptr(), libc::MFD_CLOEXEC);
+            /// `MFD_CLOEXEC`
+            const OURS_ALONE: std::ffi::c_uint = 1;
+            let shared = memfd_create(c"veylo-frame".as_ptr(), OURS_ALONE);
             (shared >= 0).then(|| OwnedFd::from_raw_fd(shared))
         }?;
         let bytes: Vec<u8> = self

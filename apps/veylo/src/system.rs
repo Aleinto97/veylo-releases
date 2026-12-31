@@ -141,18 +141,9 @@ mod language {
 #[cfg(target_os = "android")]
 mod language {
     pub fn first() -> Option<String> {
-        ["persist.sys.locale", "ro.product.locale"]
+        [c"persist.sys.locale", c"ro.product.locale"]
             .into_iter()
-            .find_map(property)
-    }
-    fn property(name: &str) -> Option<String> {
-        let name = std::ffi::CString::new(name).ok()?;
-        let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
-        // SAFETY: a name that ends as it should, and as much room as a value may take.
-        let long = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
-        let value = value.get(..usize::try_from(long).ok()?)?;
-        let value = std::str::from_utf8(value).ok()?;
-        (!value.is_empty()).then(|| value.to_owned())
+            .find_map(veylo_base::unix::property)
     }
 }
 #[cfg(target_os = "macos")]
@@ -223,6 +214,81 @@ mod language {
         };
         let first = names.split(|c| *c == 0).next()?;
         String::from_utf16(first).ok()
+    }
+}
+
+/// What Windows does for the app beside that.
+#[cfg(windows)]
+pub(crate) mod windows {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    /// `SYSTEMTIME`
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct Time {
+        pub year: u16,
+        pub month: u16,
+        pub weekday: u16,
+        pub day: u16,
+        pub hour: u16,
+        pub minute: u16,
+        pub second: u16,
+        pub thousandth: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(time: *mut Time);
+        fn GetSystemTime(time: *mut Time);
+        fn AttachConsole(process: u32) -> i32;
+        fn SetThreadExecutionState(how: u32) -> u32;
+        fn ExitProcess(status: u32) -> !;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(window: *mut c_void, text: *const u16, title: *const u16, how: u32) -> i32;
+    }
+
+    /// What the clock on the wall says here, and in Greenwich.
+    pub fn times() -> [Time; 2] {
+        let mut times = [Time::default(); 2];
+        // SAFETY: places for the answers.
+        unsafe {
+            GetLocalTime(&mut times[0]);
+            GetSystemTime(&mut times[1]);
+        }
+        times
+    }
+    /// What is written goes to where the program was called from, if that is somewhere.
+    pub fn use_console() {
+        /// `ATTACH_PARENT_PROCESS`
+        const OF_PARENT: u32 = u32::MAX;
+        // SAFETY: a plain call.
+        unsafe { AttachConsole(OF_PARENT) };
+    }
+    /// The screen stays on, and the computer awake, until this thread says otherwise or ends.
+    pub fn stay_awake(is_on: bool) {
+        /// `ES_CONTINUOUS`, `ES_SYSTEM_REQUIRED`, `ES_DISPLAY_REQUIRED`
+        const FROM_NOW_ON: u32 = 0x8000_0000;
+        const COMPUTER: u32 = 1;
+        const SCREEN: u32 = 2;
+        let how = if is_on { COMPUTER | SCREEN } else { 0 };
+        // SAFETY: a plain call.
+        unsafe { SetThreadExecutionState(FROM_NOW_ON | how) };
+    }
+    /// The end, at once: nothing of ours is taken apart.
+    pub fn leave(status: u32) -> ! {
+        // SAFETY: a plain call.
+        unsafe { ExitProcess(status) }
+    }
+    /// A message that somebody has to have seen.
+    pub fn say(text: &str) {
+        /// `MB_ICONERROR`
+        const AN_ERROR: u32 = 0x10;
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(text), wide("Veylo"));
+        // SAFETY: texts that end with a zero.
+        unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), AN_ERROR) };
     }
 }
 

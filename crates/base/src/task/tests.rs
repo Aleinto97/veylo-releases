@@ -175,7 +175,8 @@ fn times_come_in_their_order_and_not_too_early() {
             // (The far one is there first: the others are not to wait for it.)
             let far = spawn(sleep(Duration::from_secs(1000)));
             step_aside().await;
-            for time in [30, 10, 20, 0, 40] {
+            // (Far enough from each other for a clock that goes in steps, as Windows' does.)
+            for time in [180, 60, 120, 0, 240] {
                 let tx = tx.clone();
                 spawn(async move {
                     sleep(ms(time)).await;
@@ -188,7 +189,7 @@ fn times_come_in_their_order_and_not_too_early() {
             while let Some(time) = rx.next().await {
                 came.push(time);
             }
-            assert_eq!(came, [0, 10, 20, 30, 40]);
+            assert_eq!(came, [0, 60, 120, 180, 240]);
             assert!(began.elapsed() < Duration::from_secs(5));
             far.abort();
             drop(far.await);

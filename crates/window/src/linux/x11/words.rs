@@ -7,6 +7,10 @@ use std::sync::Mutex;
 use super::library::{Handle, Id, KeyEvent, Point};
 use super::server::Server;
 
+unsafe extern "C" {
+    fn setlocale(what: c_int, how: *const c_char) -> *const c_char;
+}
+
 /// Something an input method does with what is not written yet.
 #[derive(Debug, PartialEq)]
 pub enum Draft {
@@ -72,7 +76,9 @@ impl Words {
         // SAFETY: the calls X's papers describe, each list ended by nothing; what the callbacks are given stays as long as
         // the context.
         unsafe {
-            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+            /// `LC_CTYPE`: how letters are written, as the system has it.
+            const LETTERS: c_int = 0;
+            setlocale(LETTERS, c"".as_ptr());
             (x.set_modifiers)(c"".as_ptr());
             let nothing = null_mut::<c_void>();
             let mut method = (x.words)(display, nothing, nothing, nothing);
@@ -294,12 +300,9 @@ unsafe extern "C" fn draw(_: Handle, with: *const Mutex<Heard>, drawn: *const Dr
             }
             Some(text) if !text.text.is_null() => {
                 let many = usize::from(text.long);
-                let wide = std::slice::from_raw_parts(text.text.cast::<libc::wchar_t>(), many);
-                // (Which sign its numbers have depends on the processor.)
-                let letters = wide
-                    .iter()
-                    .map(|letter| u32::from_ne_bytes(letter.to_ne_bytes()));
-                let letters = letters.map(char::from_u32);
+                // (`wchar_t`: which sign its numbers have depends on the processor, and letters have none.)
+                let wide = std::slice::from_raw_parts(text.text.cast::<u32>(), many);
+                let letters = wide.iter().map(|letter| char::from_u32(*letter));
                 letters.map(|letter| letter.unwrap_or('\u{fffd}')).collect()
             }
             _ => Vec::new(),

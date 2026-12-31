@@ -166,7 +166,7 @@ pub fn run() {
     // terminal that started them (a redirected or piped output works without this).
     #[cfg(windows)]
     if args.iter().skip(1).any(|a| a.starts_with("--")) {
-        attach_parent_console();
+        system::windows::use_console();
     }
     if args.iter().skip(1).any(|a| *a == "--version") {
         println!("{}", env!("CARGO_PKG_VERSION"));
@@ -311,12 +311,6 @@ fn second_start() -> instance::Request {
         }
         _ => instance::Request::Show,
     }
-}
-#[cfg(windows)]
-fn attach_parent_console() {
-    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-    // SAFETY: plain Win32 call; failing (no parent console) leaves output where it was.
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 /// `VEYLO_PROFILE`: the profile lines on stderr. An Android app gets no environment, so there
 /// `adb shell setprop debug.veylo.profile 1` (before the app starts) turns them on.
@@ -519,25 +513,7 @@ fn message_box(text: &str) {
     android::toast(text);
 }
 #[cfg(windows)]
-fn message_box(text: &str) {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let wide = |s: &str| {
-        s.encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
-    let (text, title) = (wide(text), wide("Veylo"));
-    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; no owner window.
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
-    }
-}
+use system::windows::say as message_box;
 
 /// One frame that nobody sees, for the tests.
 #[cfg(test)]

@@ -3948,11 +3948,7 @@ struct DmaBufImages {
 /// from it) keeps the buffer alive, whatever fd number names it.
 #[cfg(target_os = "linux")]
 fn dmabuf_key(frame: &ZeroCopyFrame) -> Option<usize> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: a valid fd and a stat buffer to fill.
-    let ok = unsafe { libc::fstat(frame.dmabuf.fd.as_raw_fd(), st.as_mut_ptr()) } == 0;
-    // SAFETY: fstat succeeded, so `st` is initialised.
-    ok.then(|| unsafe { st.assume_init() }.st_ino as usize)
+    veylo_base::unix::identity(&frame.dmabuf.fd).map(|(_, inode)| inode as usize)
 }
 
 /// The visible rectangle `(left, top, width, height)` of a zero-copy
@@ -5055,7 +5051,7 @@ impl EglDmaBufRenderer {
     /// An EGL context on `egl_display` must be current on this thread, now
     /// and for every later call on the renderer including its drop, and
     /// `egl_display` must stay initialised for the renderer's lifetime.
-    pub unsafe fn new_in_current_gl_context(egl_display: *mut libc::c_void) -> Result<Self> {
+    pub unsafe fn new_in_current_gl_context(egl_display: *mut std::ffi::c_void) -> Result<Self> {
         let egl = egl_api()?;
         let gl = gl_api()?;
         if (egl.get_current_context)().is_null() {
@@ -9136,7 +9132,6 @@ mod tests {
     use crate::hwdec::{probe_vaapi_dmabuf_with, DRM_FORMAT_NV12, DRM_FORMAT_P010};
     use crate::render::uv_transform;
     use crate::{DmaBufExport, TransferFunction};
-    use std::os::fd::RawFd;
 
     fn skip(why: &str) {
         eprintln!("skipping: {why}");
@@ -9330,63 +9325,7 @@ mod tests {
         assert_eq!(again, probe);
     }
 
-    /// A CPU mapping of a dma-buf, bracketed by `DMA_BUF_IOCTL_SYNC`.
-    struct Mapping {
-        fd: RawFd,
-        ptr: *mut u8,
-        len: usize,
-    }
-
-    /// `_IOW('b', 0, struct dma_buf_sync)`.
-    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
-    const DMA_BUF_SYNC_WRITE: u64 = 2;
-    const DMA_BUF_SYNC_END: u64 = 4;
-
-    fn dma_buf_sync(fd: RawFd, flags: u64) {
-        let arg = flags;
-        unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &arg) };
-    }
-
-    impl Mapping {
-        fn new(export: &DmaBufExport) -> Option<Self> {
-            let fd = export.fd.as_raw_fd();
-            unsafe {
-                let len = libc::lseek(fd, 0, libc::SEEK_END);
-                libc::lseek(fd, 0, libc::SEEK_SET);
-                if len <= 0 {
-                    return None;
-                }
-                let ptr = libc::mmap(
-                    std::ptr::null_mut(),
-                    len as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                );
-                if ptr == libc::MAP_FAILED {
-                    return None;
-                }
-                dma_buf_sync(fd, DMA_BUF_SYNC_WRITE);
-                Some(Self {
-                    fd,
-                    ptr: ptr.cast(),
-                    len: len as usize,
-                })
-            }
-        }
-
-        fn bytes(&mut self) -> &mut [u8] {
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-        }
-    }
-
-    impl Drop for Mapping {
-        fn drop(&mut self) {
-            dma_buf_sync(self.fd, DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END);
-            unsafe { libc::munmap(self.ptr.cast(), self.len) };
-        }
-    }
+    use crate::hwdec::dmabuf::mapped::Mapping;
 
     /// Paints a coded surface through `sample(x, y) -> [Y, Cb, Cr]` codes
     /// (chroma taken at even x/y), `bytes` per sample, P010 codes shifted
@@ -9401,7 +9340,8 @@ mod tests {
         let (y_plane, uv_plane) = (export.planes[0], export.planes[1]);
         let y_end = y_plane.offset as usize + y_plane.pitch as usize * h;
         let uv_end = uv_plane.offset as usize + uv_plane.pitch as usize * h.div_ceil(2);
-        if y_end > map.len || uv_end > map.len {
+        let there = map.bytes().len();
+        if y_end > there || uv_end > there {
             return false;
         }
         let shift = if bytes == 2 { 6 } else { 0 };

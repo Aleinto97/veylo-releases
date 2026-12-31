@@ -13,7 +13,7 @@
 //!   (`starfish`), picture and sound, on a layer under the interface.
 
 #[cfg(target_os = "linux")]
-mod dmabuf;
+pub(crate) mod dmabuf;
 #[cfg(target_os = "linux")]
 mod ffi;
 #[cfg(target_os = "linux")]
@@ -39,6 +39,8 @@ pub mod direct_output;
 /// Decoded `CVPixelBuffer`s handed on without a copy (macOS).
 #[cfg(any(target_os = "macos", test))]
 mod field_pairs;
+#[cfg(windows)]
+mod foundation;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
 #[cfg(windows)]

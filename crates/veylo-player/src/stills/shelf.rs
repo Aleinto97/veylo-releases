@@ -542,20 +542,15 @@ fn makers() -> usize {
 /// The calling thread goes behind the film's own.
 pub fn step_back() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: a plain call without pointers; 0 stands for the calling thread.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-    }
+    let _ = veylo_base::unix::step(10);
     #[cfg(target_os = "macos")]
-    // SAFETY: a plain call without pointers, for the calling thread.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
-    }
+    veylo_base::unix::step_back();
     #[cfg(windows)]
     {
-        use windows::Win32::System::Threading as t;
+        use crate::system_windows::{GetCurrentThread, SetThreadPriority};
+        const THREAD_PRIORITY_LOWEST: i32 = -2;
         // SAFETY: the calling thread's own handle, which nobody closes.
-        let _ = unsafe { t::SetThreadPriority(t::GetCurrentThread(), t::THREAD_PRIORITY_LOWEST) };
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
     }
 }
 

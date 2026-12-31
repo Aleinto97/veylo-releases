@@ -5,6 +5,8 @@ use std::os::fd::RawFd;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 
+use veylo_base::unix::{wait, Look};
+
 use super::library::{kind, Event, Handle, Id, MessageEvent, Xlib};
 
 macro_rules! atoms {
@@ -222,18 +224,8 @@ impl Server {
                 return;
             }
             let files = std::iter::once(self.file()).chain(files.iter().copied());
-            let mut looks: Vec<_> = files
-                .map(|fd| libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                })
-                .collect();
-            let time = time.map_or(-1, |time| {
-                let up = time.as_micros().div_ceil(1000);
-                c_int::try_from(up).unwrap_or(c_int::MAX)
-            });
-            libc::poll(looks.as_mut_ptr(), looks.len() as _, time);
+            let mut looks: Vec<_> = files.map(Look::at).collect();
+            let _ = wait(&mut looks, time);
         }
     }
 }

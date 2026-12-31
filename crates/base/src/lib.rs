@@ -6,6 +6,8 @@ pub mod channel;
 pub mod com;
 pub mod dates;
 pub mod error;
+#[cfg(windows)]
+pub mod graphics;
 pub mod inflate;
 #[cfg(any(target_os = "android", test))]
 pub mod java;
@@ -20,6 +22,8 @@ pub mod pattern;
 pub mod qr;
 pub mod task;
 pub mod temp;
+#[cfg(unix)]
+pub mod unix;
 pub mod url;
 
 /// `#[veylo_base::async_test]` makes a test of an `async fn`. With `(timeless)` its clock stands still, and goes on

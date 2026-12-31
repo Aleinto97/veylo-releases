@@ -7,6 +7,12 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::OnceLock;
 use veylo_base::{library::Library, log};
 
+unsafe extern "C" {
+    fn free(what: *mut c_void);
+    #[cfg(test)]
+    fn strdup(text: *const c_char) -> *mut c_char;
+}
+
 /// The library's callback: an event number, a value and a text.
 pub type Callback = unsafe extern "C" fn(c_int, i64, *const c_char, *mut c_void);
 
@@ -48,7 +54,7 @@ impl CxxString {
         let text = String::from_utf8_lossy(bytes).into_owned();
         if self.data.cast::<u8>() != self.local.as_mut_ptr() {
             // `operator delete` is `free` in the system's libstdc++.
-            libc::free(self.data.cast());
+            free(self.data.cast());
         }
         self.data = std::ptr::null_mut();
         text
@@ -256,7 +262,7 @@ mod tests {
         let mut s = CxxString::new();
         // SAFETY: strdup's copy is freed by `take`.
         unsafe {
-            s.data = libc::strdup(text.as_ptr());
+            s.data = strdup(text.as_ptr());
             s.len = text.as_bytes().len();
             assert_eq!(s.take(), text.to_str().unwrap());
         }

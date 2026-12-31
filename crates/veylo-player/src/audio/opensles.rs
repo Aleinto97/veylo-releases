@@ -810,9 +810,7 @@ fn rebuild_delay(failures: u32) -> Duration {
 /// Move the calling (renderer) thread to the audio priority class so a busy
 /// decoder cannot starve it into underruns. Failure (no permission) is fine.
 fn raise_writer_priority() {
-    // SAFETY: plain syscall; `who` 0 is the calling thread on Linux/Android.
-    let r = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -16) };
-    if r != 0 {
+    if veylo_base::unix::step(-16).is_err() {
         log::debug!("opensles: cannot raise the writer thread priority");
     }
 }

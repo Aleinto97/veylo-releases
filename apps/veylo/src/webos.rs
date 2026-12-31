@@ -530,22 +530,14 @@ fn data_folder(
 /// webOS gives an app no terminal: what it prints goes to a file, the last run's kept beside it.
 fn log_to(path: &std::path::Path) {
     let _ = std::fs::rename(path, path.with_extension("old.log"));
-    let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return;
-    };
-    // SAFETY: plain file calls on a path of our own; 1 and 2 are replaced in one step each.
-    unsafe {
-        let fd = libc::open(
-            c_path.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-            // The group is the television's developer login, which reads it over ssh.
-            0o640,
-        );
-        if fd >= 0 {
-            libc::dup2(fd, 1);
-            libc::dup2(fd, 2);
-            libc::close(fd);
-        }
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut how = std::fs::OpenOptions::new();
+    // The group is the television's developer login, which reads it over ssh.
+    how.write(true).create(true).truncate(true).mode(0o640);
+    if let Ok(file) = how.open(path) {
+        let file = file.into();
+        veylo_base::unix::stand_in(&file, 1);
+        veylo_base::unix::stand_in(&file, 2);
     }
     crate::player_log::listen();
 }
@@ -963,8 +955,7 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
 /// saver's questions come on one); what crashes then hangs on to the television's crash collector,
 /// the app counts as open until the set restarts and neither starts nor updates (seen on an LG CX).
 pub fn leave(status: i32) -> ! {
-    // SAFETY: a plain system call.
-    unsafe { libc::_exit(status) }
+    veylo_base::unix::leave(status)
 }
 
 /// Test builds: `cmd` in [`DIR`](dev::DIR), one command a line, taken and removed.

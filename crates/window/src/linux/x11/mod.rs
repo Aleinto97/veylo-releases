@@ -187,11 +187,13 @@ impl Window {
         server.say_text(window, atoms.name, atoms.string, look.title.as_bytes());
         let class = format!("{0}\0{0}\0", look.id);
         server.say_text(window, atoms.class, atoms.string, class.as_bytes());
-        let mut machine = [0_u8; 256];
-        // SAFETY: a buffer as long as it says, less the zero that ends it.
-        unsafe { libc::gethostname(machine.as_mut_ptr().cast(), 255) };
-        let machine = machine.split(|byte| *byte == 0).next().unwrap_or_default();
-        server.say_text(window, atoms.machine, atoms.string, machine);
+        let machine = std::fs::read("/proc/sys/kernel/hostname").unwrap_or_default();
+        server.say_text(
+            window,
+            atoms.machine,
+            atoms.string,
+            machine.trim_ascii_end(),
+        );
         server.say(
             window,
             atoms.net_pid,

@@ -1,30 +1,25 @@
 //! A bell that any thread can ring to wake the one that waits at the window's line.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub struct Bell(Arc<OwnedFd>);
+pub struct Bell(Arc<File>);
 impl Bell {
     pub fn new() -> Result<Self, String> {
-        // SAFETY: a plain call; what it gives is ours alone.
-        let made = unsafe {
-            let file = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
-            (file >= 0).then(|| OwnedFd::from_raw_fd(file))
-        };
-        let made = made.ok_or_else(|| std::io::Error::last_os_error().to_string())?;
-        Ok(Self(Arc::new(made)))
+        let bell = veylo_base::unix::bell().map_err(|why| why.to_string())?;
+        Ok(Self(Arc::new(bell)))
     }
     pub fn ring(&self) {
-        let one = 1_u64;
-        // SAFETY: eight bytes, as it wants them. (It is full only when it rings already.)
-        unsafe { libc::write(self.0.as_raw_fd(), (&raw const one).cast(), 8) };
+        // (It is full only when it rings already.)
+        let _ = (&*self.0).write(&1_u64.to_ne_bytes());
     }
     /// Heard.
     pub fn hush(&self) {
-        let mut count = 0_u64;
-        // SAFETY: room for eight bytes. (Nothing to read is no error here.)
-        unsafe { libc::read(self.0.as_raw_fd(), (&raw mut count).cast(), 8) };
+        // (Nothing to read is no error here.)
+        let _ = (&*self.0).read(&mut [0; 8]);
     }
     pub fn file(&self) -> RawFd {
         self.0.as_raw_fd()

@@ -138,10 +138,7 @@ fn read_on(shared: &Shared) {
     // A new thread has the priority of the one that made it, here the player's own, raised one: the
     // network and all it starts are not to go before the interface.
     #[cfg(target_os = "android")]
-    // SAFETY: a plain system call; 0 is this thread.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 0);
-    }
+    let _ = veylo_base::unix::step(0);
     let _gone = Gone(shared);
     let mut st = shared.lock();
     loop {
