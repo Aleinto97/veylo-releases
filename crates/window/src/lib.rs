@@ -10,6 +10,8 @@ pub mod gl;
 pub mod input;
 #[cfg(all(target_os = "linux", not(target_abi = "eabi")))]
 mod linux;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod paint;
 #[cfg(any(target_os = "linux", windows, test))]
 mod places;
@@ -45,13 +47,14 @@ pub struct CreationContext<'a> {
     pub egui_ctx: egui::Context,
     pub gl: Option<&'a Arc<gl::Gl>>,
     /// The window, and what draws in it.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub graphics: Option<&'a Graphics>,
 }
-/// What draws in a window of Windows'.
-#[cfg(windows)]
+/// What draws in a window of Windows' or a Mac's.
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Debug)]
 pub struct Graphics {
+    /// (On a Mac what is in it: its view.)
     pub window: *mut std::ffi::c_void,
     pub name: String,
     /// The processor does it.
@@ -72,6 +75,8 @@ pub struct Look {
     pub size: [f32; 2],
     pub least: [f32; 2],
     pub icon: Option<Icon>,
+    /// A Mac's menu: hide it, hide the others, show all, quit.
+    pub menu: [String; 4],
 }
 /// Four bytes a point: red, green, blue, and how much of it is to be seen.
 #[derive(Clone)]
@@ -106,5 +111,7 @@ impl From<&str> for Failed {
 pub use android::run;
 #[cfg(all(target_os = "linux", not(target_abi = "eabi")))]
 pub use linux::run;
+#[cfg(target_os = "macos")]
+pub use mac::run;
 #[cfg(windows)]
 pub use windows::run;

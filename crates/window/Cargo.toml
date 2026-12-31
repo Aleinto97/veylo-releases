@@ -16,3 +16,8 @@ veylo-base = { path = "../base" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Its own `main`: a Mac has windows on its main thread alone.
+[[test]]
+name = "window"
+harness = false

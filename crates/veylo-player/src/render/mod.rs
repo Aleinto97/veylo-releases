@@ -1,65 +1,35 @@
-//! `render` stage: presents decoded [`VideoFrame`]s in a winit window through
-//! wgpu (Vulkan or GL on Linux, Wayland or X11).
+//! What draws pictures: how large they are and where they lie in the window, which way they are turned, what is said of
+//! their colours, and what draws them on each system.
 //!
-//! NV12 frames are uploaded as two textures (`R8Unorm` luma, `Rg8Unorm`
-//! chroma) and converted to RGB in `shader.wgsl`; RGBA frames go straight to
-//! an `Rgba8Unorm` texture. 10-bit P010 frames use `R16Unorm`/`Rg16Unorm`
-//! when the adapter offers `TEXTURE_FORMAT_16BIT_NORM` with filtering, and
-//! otherwise `R16Uint`/`Rg16Uint` (core WebGPU, so every adapter) filtered in
-//! the shader; see [`P010Path`]. HDR10 (PQ) and HLG pictures are tone-mapped
-//! to SDR BT.709 with the BT.2390 EETF, BT.2020 primaries gamut-mapped to
-//! BT.709. The picture is scaled per [`FitMode`] with black letterbox bars.
+//! - [`dmabuf_egl`]: OpenGL ES on Linux, Android and LG, a decoder's picture where it lies.
+//! - [`d3d11`]: Direct3D 11, in a layer of its own under the interface ([`dcomp_windows`]).
+//! - [`video_layer_macos`]: the Mac's own video layer, and [`metal_macos`] for what that cannot show.
 //!
-//! [`OffscreenRenderer`] runs the same pipeline without a window, for tests
-//! and screenshots. [`dmabuf_egl`] presents VA-API DMA-BUFs zero-copy (and
-//! CPU frames through texture uploads) with EGL + OpenGL ES 3 instead
-//! (headless, inside a GTK `GLArea` or a Wayland EGL subsurface).
-//!
-//! The wgpu / winit presenters need the `wgpu-window` feature (on by
-//! default). Without it only `dmabuf_egl` (EGL / CGL: Linux, Android,
-//! macOS) or `d3d11` (Windows), the uniform and geometry helpers and the
-//! test-pattern generators are built, so an embedder that brings its own
-//! window pulls in neither wgpu nor winit. [`DrawInfo`] / [`DrawPath`]
-//! describe the last draw of either presenter.
-
-#[cfg(feature = "wgpu-render")]
-use std::borrow::Cow;
-#[cfg(feature = "wgpu-window")]
-use std::sync::Arc;
-#[cfg(feature = "wgpu-window")]
-use veylo_base::log;
-
-#[cfg(feature = "wgpu-window")]
-use veylo_base::channel::{self, Receiver, Sender, TryRecvError};
-#[cfg(feature = "wgpu-window")]
-use winit::application::ApplicationHandler;
-#[cfg(feature = "wgpu-window")]
-use winit::dpi::LogicalSize;
-#[cfg(feature = "wgpu-window")]
-use winit::event::{ElementState, KeyEvent, WindowEvent};
-#[cfg(feature = "wgpu-window")]
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-#[cfg(feature = "wgpu-window")]
-use winit::keyboard::{KeyCode, PhysicalKey};
-#[cfg(feature = "wgpu-window")]
-use winit::window::{Window, WindowId};
+//! 10-bit P010 and 8-bit NV12 pictures become RGB in the shaders. HDR10 (PQ) and HLG pictures are tone-mapped to SDR
+//! where the screen shows no HDR, with the BT.2390 EETF or another curve ([`HdrToneMapMode`]), and BT.2020 colours are
+//! mapped to the screen's. The picture is scaled per [`FitMode`] with black letterbox bars. [`DrawInfo`] /
+//! [`DrawPath`] describe the last draw.
 
 use crate::{
     ColorRange, ColorSpace, FitMode, HdrMetadata, PixelFormat, TransferFunction, VideoFrame,
 };
-#[cfg(feature = "wgpu-render")]
+#[cfg(any(test, target_os = "macos"))]
 use crate::{PlayerError, Result};
+#[cfg(any(test, target_os = "macos"))]
+use std::borrow::Cow;
 
 #[cfg(windows)]
 pub mod d3d11;
 #[cfg(windows)]
 pub mod dcomp_windows;
 pub mod deinterlace;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub mod dmabuf_egl;
 pub mod hdr_policy;
-#[cfg(all(target_os = "macos", feature = "wgpu-render"))]
-mod iosurface_macos;
+#[cfg(target_os = "macos")]
+pub mod metal_macos;
+#[cfg(any(windows, target_os = "macos"))]
+mod picture;
 #[cfg(any(windows, test))]
 mod texture_views;
 /// The system video layer under the UI (`AVSampleBufferDisplayLayer`).
@@ -77,7 +47,7 @@ pub enum DrawPath {
     /// A DMA-BUF imported zero-copy through this path.
     DmaBuf(DmaBufImportPath),
     /// macOS: the planes of the decoder's own IOSurface as textures of
-    /// wgpu's Metal device ([`EmbeddedRenderer::import`]).
+    /// the interface's Metal device ([`metal_macos`]).
     MetalTexture,
     /// macOS: a pixel buffer shown by the system video layer under the UI
     /// (the window server converts and composites it; nothing is drawn by
@@ -151,6 +121,7 @@ pub enum DmaBufImportPath {
 /// buffer reused at the same address with the same timestamp does not
 /// match unless its sampled contents match too. Small planes (tests,
 /// thumbnails) are hashed whole.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UploadIdentity {
     y_ptr: usize,
@@ -164,6 +135,7 @@ pub(crate) struct UploadIdentity {
     sample_hash: u64,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl UploadIdentity {
     /// Planes up to this many bytes are hashed whole.
     const FULL_HASH_BYTES: usize = 64 * 1024;
@@ -226,6 +198,7 @@ impl UploadIdentity {
 /// and filter footprints and clamped to the viewport. `None` when the
 /// picture covers the whole viewport (no letterbox bars to skip) or the
 /// transform is degenerate: then the draw needs no scissor.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn picture_scissor(transform: [f32; 4], width: u32, height: u32) -> Option<[u32; 4]> {
     if width == 0 || height == 0 {
         return None;
@@ -257,101 +230,6 @@ pub(crate) fn picture_scissor(transform: [f32; 4], width: u32, height: u32) -> O
     Some([px0, py0, px1 - px0, py1 - py0])
 }
 
-/// The presentation shader source.
-pub const SHADER_SOURCE: &str = include_str!("shader.wgsl");
-
-/// Bytes of the wgpu renderer's Dolby Vision reshaping buffer (`dovi` in
-/// `shader.wgsl`).
-#[cfg(feature = "wgpu-render")]
-const DOVI_BUFFER_BYTES: u64 = (crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S * 16) as u64;
-
-/// Uniform slots of a renderer: draws per submission that keep their own
-/// uniforms (the ring wraps after that many).
-#[cfg(feature = "wgpu-render")]
-const PARAMS_SLOTS: u32 = 8;
-
-/// Bytes between uniform slots: [`RenderParams`] rounded up to the
-/// device's dynamic-offset alignment.
-#[cfg(feature = "wgpu-render")]
-fn params_slot_stride(alignment: u32) -> u32 {
-    let size = std::mem::size_of::<RenderParams>() as u32;
-    size.next_multiple_of(alignment.max(1))
-}
-
-/// Wakes the window's event loop: a frame or status line is waiting.
-#[cfg(feature = "wgpu-window")]
-#[derive(Debug, Clone, Copy)]
-struct Wake;
-
-/// Waits here until a future is there.
-#[cfg(feature = "wgpu-window")]
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-    struct Unpark(std::thread::Thread);
-    impl std::task::Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Arc::new(Unpark(std::thread::current())).into();
-    let mut context = std::task::Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        match future.as_mut().poll(&mut context) {
-            std::task::Poll::Ready(value) => return value,
-            std::task::Poll::Pending => std::thread::park(),
-        }
-    }
-}
-
-/// Frames queued between [`forward_to_window`] and the window; the window
-/// keeps only the newest anyway.
-#[cfg(feature = "wgpu-window")]
-const WINDOW_FRAME_QUEUE: usize = 2;
-
-/// Moves frames and status lines from the host's channels to the window's
-/// (`frame_tx`, `status_tx`), waking its event loop for each, so the loop
-/// sleeps until something arrives instead of polling. Ends when both
-/// inputs are closed or the window is gone (dropping `frame_rx` tells the
-/// producer).
-#[cfg(feature = "wgpu-window")]
-fn forward_to_window(
-    frame_rx: Receiver<VideoFrame>,
-    status_rx: Option<Receiver<String>>,
-    frame_tx: Sender<VideoFrame>,
-    status_tx: Sender<String>,
-    proxy: winit::event_loop::EventLoopProxy<Wake>,
-) {
-    let mut frames = Some(frame_rx);
-    let mut status = status_rx;
-    while frames.is_some() || status.is_some() {
-        let open: Vec<&dyn channel::Awaited> = (status.iter().map(|rx| rx as _))
-            .chain(frames.iter().map(|rx| rx as _))
-            .collect();
-        channel::first(&open, None);
-        let mut delivered = true;
-        match status.as_ref().map(Receiver::try_recv) {
-            Some(Ok(line)) => delivered &= status_tx.send(line).is_ok(),
-            Some(Err(TryRecvError::Disconnected)) => status = None,
-            _ => {}
-        }
-        match frames.as_ref().map(Receiver::try_recv) {
-            Some(Ok(frame)) => delivered &= frame_tx.send(frame).is_ok(),
-            Some(Err(TryRecvError::Disconnected)) => frames = None,
-            _ => {}
-        }
-        if !delivered || proxy.send_event(Wake).is_err() {
-            return;
-        }
-    }
-    // Both closed: the window sees the disconnects on this last wake.
-    drop((frame_tx, status_tx));
-    let _ = proxy.send_event(Wake);
-}
-
-/// Seconds jumped by the arrow keys.
-#[cfg(feature = "wgpu-window")]
-const SEEK_STEP_SECS: f64 = 5.0;
-
 /// HDR luminance shown as SDR white (ITU-R BT.2408 reference white).
 pub const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
 
@@ -361,7 +239,7 @@ pub const SDR_REFERENCE_WHITE_NITS: f32 = 203.0;
 pub const PQ_DEFAULT_PEAK_NITS: f32 = 10000.0;
 
 /// Source peak of a PQ picture without metadata for a renderer that does not
-/// measure the scene (wgpu, Direct3D 11): the usual mastering level. Room for
+/// measure the scene (Direct3D 11, Metal): the usual mastering level. Room for
 /// 10000 nits would dim every such film, faces and whites included.
 pub const PQ_ASSUMED_PEAK_NITS: f32 = 1000.0;
 
@@ -781,103 +659,13 @@ impl VideoRenderSettings {
     }
 }
 
-/// User commands sent from the window to the playback controller.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PlayerCommand {
-    TogglePause,
-    /// Seek by this many seconds (negative = backwards).
-    SeekRelative(f64),
-    CycleFit,
-    Quit,
-    /// Switch to the next audio track (`A`).
-    NextAudioTrack,
-    /// Switch to the next subtitle track (`S`).
-    NextSubtitleTrack,
-    /// Show or hide subtitles (`V`).
-    ToggleSubtitles,
-    /// Play faster (`]`).
-    SpeedUp,
-    /// Play slower (`[`).
-    SpeedDown,
-}
-
-/// The fit mode after `mode` in the `F` key cycle: Fit -> Fill -> Stretch -> Fit.
-pub fn next_fit_mode(mode: FitMode) -> FitMode {
-    match mode {
-        FitMode::Fit => FitMode::Fill,
-        FitMode::Fill => FitMode::Stretch,
-        FitMode::Stretch => FitMode::Fit,
-    }
-}
-
-/// Maps a pressed key to a command. Auto-repeat only repeats seeks.
-#[cfg(feature = "wgpu-window")]
-pub fn command_for_key(code: KeyCode, repeat: bool) -> Option<PlayerCommand> {
-    let command = match code {
-        KeyCode::Space => PlayerCommand::TogglePause,
-        KeyCode::ArrowRight => PlayerCommand::SeekRelative(SEEK_STEP_SECS),
-        KeyCode::ArrowLeft => PlayerCommand::SeekRelative(-SEEK_STEP_SECS),
-        KeyCode::KeyF => PlayerCommand::CycleFit,
-        KeyCode::KeyQ | KeyCode::Escape => PlayerCommand::Quit,
-        KeyCode::KeyA => PlayerCommand::NextAudioTrack,
-        KeyCode::KeyS => PlayerCommand::NextSubtitleTrack,
-        KeyCode::KeyV => PlayerCommand::ToggleSubtitles,
-        KeyCode::BracketRight => PlayerCommand::SpeedUp,
-        KeyCode::BracketLeft => PlayerCommand::SpeedDown,
-        _ => return None,
-    };
-    if repeat && !matches!(command, PlayerCommand::SeekRelative(_)) {
-        return None;
-    }
-    Some(command)
-}
-
-/// Window title for `base` plus a playback `status` line (position,
-/// stream, current subtitle...). Line breaks in `status` (multi-line
-/// subtitles) become " / "; an empty status leaves just `base`.
-pub fn compose_window_title(base: &str, status: &str) -> String {
-    let status = status
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ");
-    match (base.is_empty(), status.is_empty()) {
-        (_, true) => base.to_string(),
-        (true, false) => status,
-        (false, false) => format!("{base} — {status}"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Uniforms and aspect-ratio math
 // ---------------------------------------------------------------------------
 
-/// How P010 planes reach the shader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum P010Path {
-    /// `R16Unorm` luma / `Rg16Unorm` chroma through the filtering sampler.
-    /// Needs `Features::TEXTURE_FORMAT_16BIT_NORM` and filterable formats.
-    Unorm16,
-    /// `R16Uint` luma / `Rg16Uint` chroma read with `textureLoad` and
-    /// filtered bilinearly in the shader. Core WebGPU: works on every adapter.
-    Uint16,
-}
-
-impl P010Path {
-    /// Shader `sample_mode` value.
-    pub fn sample_mode(self) -> u32 {
-        match self {
-            P010Path::Unorm16 => 0,
-            P010Path::Uint16 => 1,
-        }
-    }
-}
-
-/// Mirror of `Params` in `shader.wgsl` (112 bytes, std140-compatible).
+/// What a shader is told of a picture and where it goes.
 /// Dynamic peak detection and contrast recovery are GLES-only
-/// ([`dmabuf_egl`]); the wgpu presenters tone-map to the static peak.
-#[repr(C)]
+/// ([`dmabuf_egl`]); the others tone-map to the static peak.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderParams {
     pub scale_x: f32,
@@ -890,8 +678,6 @@ pub struct RenderParams {
     pub color_space: u32,
     /// 0 = SDR, 1 = PQ, 2 = HLG; see [`transfer_mode`].
     pub transfer: u32,
-    /// P010 sampling, see [`P010Path::sample_mode`].
-    pub sample_mode: u32,
     /// HDR nits shown as SDR white.
     pub ref_white_nits: f32,
     /// Brightest HDR nits the tone curve has to fit under SDR white.
@@ -925,30 +711,12 @@ pub struct RenderParams {
     /// (`(0.25, 0.0)` for the default left siting).
     pub chroma_shift_x: f32,
     pub chroma_shift_y: f32,
-    /// 1 = reshape a Dolby Vision IPT picture with the frame's RPU (the
-    /// renderer's reshaping buffer), 0 = take the base layer as it is.
-    pub dovi: u32,
     /// Dither amplitude: one step of the target (0: none, a float one).
     pub dither_lsb: f32,
     /// PQ signals of the source peak and of the target white, for the tone
     /// curve; [`with_settings`](Self::with_settings) works them out.
     pub tone_src_pq: f32,
     pub tone_dst_pq: f32,
-    /// Keep the struct a multiple of 16 bytes.
-    pub reserved: [u32; 2],
-}
-
-// (28 fields of four bytes: there are no gaps between them.)
-const _: () = assert!(std::mem::size_of::<RenderParams>() == 28 * 4);
-#[cfg(feature = "wgpu-render")]
-impl RenderParams {
-    /// As a shader reads it.
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: all of a plain `repr(C)` struct, in which no byte belongs to none of its fields.
-        unsafe {
-            std::slice::from_raw_parts(std::ptr::from_ref(self).cast(), std::mem::size_of::<Self>())
-        }
-    }
 }
 
 impl Default for RenderParams {
@@ -961,7 +729,6 @@ impl Default for RenderParams {
             format_mode: 0,
             color_space: 0,
             transfer: 0,
-            sample_mode: 0,
             ref_white_nits: SDR_REFERENCE_WHITE_NITS,
             peak_nits: SDR_REFERENCE_WHITE_NITS,
             rotation: 0,
@@ -976,11 +743,9 @@ impl Default for RenderParams {
             perceptual_gamut: 0,
             chroma_shift_x: 0.25,
             chroma_shift_y: 0.0,
-            dovi: 0,
             dither_lsb: 1.0 / 255.0,
             tone_src_pq: 0.0,
             tone_dst_pq: 0.0,
-            reserved: [0; 2],
         }
         .with_tone_signals()
     }
@@ -1042,19 +807,6 @@ impl RenderParams {
     pub fn with_peak_nits(mut self, nits: f32) -> Self {
         self.peak_nits = nits.max(self.ref_white_nits);
         self.with_tone_signals()
-    }
-
-    /// Turns the Dolby Vision RPU reshaping on (`true` only for an IPT
-    /// picture whose reshaping is in the renderer's buffer).
-    pub fn with_dovi(mut self, on: bool) -> Self {
-        self.dovi = u32::from(on);
-        self
-    }
-
-    /// Selects how the shader reads P010 planes.
-    pub fn with_p010_path(mut self, path: P010Path) -> Self {
-        self.sample_mode = path.sample_mode();
-        self
     }
 
     /// Sets where the chroma samples sit.
@@ -1482,60 +1234,12 @@ pub fn frame_planes(
     }
 }
 
-/// `row_bytes` rounded up to `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (256).
-#[cfg(feature = "wgpu-render")]
-pub fn padded_bytes_per_row(row_bytes: u32) -> u32 {
-    row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
-}
-
-/// Prepares `rows` rows of `row_bytes` visible bytes, `stride` bytes apart in
-/// `data`, for a texture upload. Returns the bytes and their `bytes_per_row`,
-/// always a multiple of 256: data whose stride is already aligned is borrowed,
-/// anything else is repacked with padded rows.
-#[cfg(feature = "wgpu-render")]
-pub fn pack_plane(
-    data: &[u8],
-    stride: u32,
-    row_bytes: u32,
-    rows: u32,
-) -> Result<(Cow<'_, [u8]>, u32)> {
-    if row_bytes == 0 || rows == 0 {
-        return Err(PlayerError::Render("empty plane".into()));
-    }
-    if stride < row_bytes {
-        return Err(PlayerError::Render(format!(
-            "plane stride {stride} is smaller than its row size {row_bytes}"
-        )));
-    }
-    let (stride_us, row_us, rows_us) = (stride as usize, row_bytes as usize, rows as usize);
-    let needed = stride_us * (rows_us - 1) + row_us;
-    if data.len() < needed {
-        return Err(PlayerError::Render(format!(
-            "plane holds {} bytes, {rows} rows of stride {stride} need {needed}",
-            data.len()
-        )));
-    }
-    if stride.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) {
-        return Ok((Cow::Borrowed(&data[..needed]), stride));
-    }
-    let padded = padded_bytes_per_row(row_bytes);
-    let padded_us = padded as usize;
-    let mut packed = vec![0u8; padded_us * rows_us];
-    for (dst, src) in packed
-        .chunks_exact_mut(padded_us)
-        .zip(data.chunks(stride_us))
-    {
-        dst[..row_us].copy_from_slice(&src[..row_us]);
-    }
-    Ok((Cow::Owned(packed), padded))
-}
-
 /// Prepares a plane for `Queue::write_texture`, which (unlike buffer to
 /// texture copies) takes any `bytes_per_row` that is a whole number of
 /// texels: `rows` rows of `row_bytes` visible bytes, `stride` bytes apart,
 /// of `texel_bytes`-byte texels. A stride of whole texels is borrowed as
 /// is (no copy); only a stride that splits a texel is repacked, tightly.
-#[cfg(feature = "wgpu-render")]
+#[cfg(any(test, target_os = "macos"))]
 pub fn pack_plane_texels(
     data: &[u8],
     stride: u32,
@@ -1835,1497 +1539,15 @@ pub fn generate_test_p010_hdr10_frame(width: u32, height: u32, frame_idx: u32) -
 // GPU pipeline shared by the window and offscreen renderers
 // ---------------------------------------------------------------------------
 
-/// The P010 path `adapter` can run: [`P010Path::Unorm16`] when it offers
-/// `TEXTURE_FORMAT_16BIT_NORM` and can sample and filter both formats.
-#[cfg(feature = "wgpu-render")]
-pub fn p010_path_for_adapter(adapter: &wgpu::Adapter) -> P010Path {
-    if !adapter
-        .features()
-        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
-    {
-        return P010Path::Uint16;
-    }
-    let usable = |format: wgpu::TextureFormat| {
-        let features = adapter.get_texture_format_features(format);
-        features
-            .allowed_usages
-            .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
-            && features
-                .flags
-                .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
-    };
-    if usable(wgpu::TextureFormat::R16Unorm) && usable(wgpu::TextureFormat::Rg16Unorm) {
-        P010Path::Unorm16
-    } else {
-        P010Path::Uint16
-    }
-}
-
-/// The P010 path a device opened elsewhere can run: [`P010Path::Unorm16`]
-/// only when `TEXTURE_FORMAT_16BIT_NORM` was enabled on it, else
-/// [`P010Path::Uint16`]. The caller enables that feature only where
-/// [`p010_path_for_adapter`] picks `Unorm16`, since wgpu cannot report a
-/// device's adapter-specific filtering.
-#[cfg(feature = "wgpu-render")]
-fn p010_path_for_device_features(features: wgpu::Features) -> P010Path {
-    if features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) {
-        P010Path::Unorm16
-    } else {
-        P010Path::Uint16
-    }
-}
-
-#[cfg(feature = "wgpu-window")]
-fn render_err(what: &str, e: &dyn std::fmt::Display) -> PlayerError {
-    PlayerError::Render(format!("{what}: {e}"))
-}
-
-/// Opens a device on `adapter`, enabling 16-bit normalized textures when the
-/// chosen P010 path needs them. `prefer` forces a path (`Unorm16` fails on
-/// adapters without it); `None` picks the best one.
-#[cfg(feature = "wgpu-window")]
-async fn request_device(
-    adapter: &wgpu::Adapter,
-    prefer: Option<P010Path>,
-) -> Result<(wgpu::Device, wgpu::Queue, P010Path)> {
-    let best = p010_path_for_adapter(adapter);
-    let path = match prefer {
-        Some(P010Path::Unorm16) if best != P010Path::Unorm16 => {
-            return Err(PlayerError::Render(
-                "adapter cannot sample R16Unorm/Rg16Unorm textures".into(),
-            ));
-        }
-        Some(path) => path,
-        None => best,
-    };
-    let required_features = match path {
-        P010Path::Unorm16 => wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
-        P010Path::Uint16 => wgpu::Features::empty(),
-    };
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("veylo-player"),
-            required_features,
-            required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                .using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::Performance,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| render_err("request device", &e))?;
-    Ok((device, queue, path))
-}
-
-/// Textures for the current frame geometry; unused planes are 1x1 dummies so
-/// the bind group layout stays fixed.
-#[cfg(feature = "wgpu-render")]
-struct FrameTextures {
-    format: PixelFormat,
-    width: u32,
-    height: u32,
-    /// NV12 luma, or P010 luma on [`P010Path::Unorm16`].
-    y: wgpu::Texture,
-    /// NV12 chroma, or P010 chroma on [`P010Path::Unorm16`].
-    uv: wgpu::Texture,
-    rgba: wgpu::Texture,
-    /// P010 luma on [`P010Path::Uint16`].
-    y_int: wgpu::Texture,
-    /// P010 chroma on [`P010Path::Uint16`].
-    uv_int: wgpu::Texture,
-    /// The planes are a decoder's own memory: nothing is uploaded into them.
-    imported: bool,
-    bind_group: wgpu::BindGroup,
-}
-
-/// Everything about a picture but its pixels.
-#[cfg(feature = "wgpu-render")]
-struct Described<'a> {
-    color_space: ColorSpace,
-    transfer: TransferFunction,
-    color_range: ColorRange,
-    hdr_metadata: &'a HdrMetadata,
-    sar: (u32, u32),
-    rotation_deg: u16,
-    chroma_location: crate::ChromaLocation,
-    dovi: Option<&'a std::sync::Arc<crate::DoviReshape>>,
-}
-
-/// Device, pipeline and frame textures; draws into any view of
-/// `target_format`.
-#[cfg(feature = "wgpu-render")]
-struct RenderCore {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    /// [`PARAMS_SLOTS`] uniform slots `params_stride` bytes apart, bound
-    /// with a dynamic offset: each draw writes its own slot, so two draws
-    /// in one submission (two views of the picture) keep their own
-    /// uniforms instead of both seeing the last write.
-    params_buffer: wgpu::Buffer,
-    params_stride: u32,
-    /// Slot the next [`write_params`](Self::write_params) takes.
-    params_next: std::cell::Cell<u32>,
-    /// Dynamic offset of the slot written last.
-    params_offset: std::cell::Cell<u32>,
-    /// The Dolby Vision reshaping of the current frame
-    /// ([`DOVI_GPU_VEC4S`](crate::bitstream::dovi_rpu::DOVI_GPU_VEC4S)
-    /// `vec4`s, binding 7); written only when the reshaping changes.
-    dovi_buffer: wgpu::Buffer,
-    /// What `dovi_buffer` holds; `None` when the frame has no RPU (the
-    /// buffer then keeps stale data the shader does not read).
-    dovi: Option<std::sync::Arc<crate::DoviReshape>>,
-    textures: Option<FrameTextures>,
-    p010_path: P010Path,
-    /// Bits a channel of the target, for the dither.
-    target_depth: u8,
-    color_space: ColorSpace,
-    transfer: TransferFunction,
-    color_range: ColorRange,
-    hdr_metadata: HdrMetadata,
-    sar: (u32, u32),
-    rotation_deg: u16,
-    chroma_location: crate::ChromaLocation,
-    /// Overrides the metadata / default source peak for HDR pictures.
-    hdr_peak_nits: Option<f32>,
-    /// Picture controls and HDR curve (clamped).
-    settings: VideoRenderSettings,
-}
-
-#[cfg(feature = "wgpu-render")]
-/// Draw video in an existing wgpu render pass. The host owns the swap chain,
-/// viewport and overlay controls. Plane textures persist across frame uploads.
-///
-/// Two ways to draw: [`draw`](Self::draw) writes the uniforms and draws in
-/// one call; [`prepare`](Self::prepare) (before the pass, e.g. an
-/// `egui_wgpu` callback's `prepare`) plus [`paint`](Self::paint) (inside it)
-/// writes the uniforms only when they changed, so redrawing a held picture
-/// costs one draw call and no buffer write. Use one way or the other.
-pub struct EmbeddedRenderer(RenderCore, Option<(RenderParams, u32)>);
-
-#[cfg(feature = "wgpu-render")]
-impl EmbeddedRenderer {
-    /// A renderer drawing into `format` views on the host's `device`. P010
-    /// takes [`P010Path::Unorm16`] (hardware-filtered `R16Unorm`/`Rg16Unorm`)
-    /// when the device was opened with `TEXTURE_FORMAT_16BIT_NORM`, which the
-    /// host must request only where [`p010_path_for_adapter`] returns
-    /// `Unorm16`; every other device keeps the [`P010Path::Uint16`] path.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let p010_path = p010_path_for_device_features(device.features());
-        Self(
-            RenderCore::new(device.clone(), queue.clone(), format, p010_path),
-            None,
-        )
-    }
-
-    /// Writes the uniforms for a `size` (width, height) target and `fit`,
-    /// only when they differ from the ones written last. Returns whether a
-    /// picture has been uploaded (else [`paint`](Self::paint) draws nothing).
-    pub fn prepare(&mut self, size: (u32, u32), fit: FitMode) -> bool {
-        if self.0.textures.is_none() || size.0 == 0 || size.1 == 0 {
-            return false;
-        }
-        let params = self.0.params(size, fit);
-        if self.1.map(|(p, _)| p) != Some(params) {
-            let offset = self.0.write_params_value(&params);
-            self.1 = Some((params, offset));
-        }
-        true
-    }
-
-    /// Draws the uploaded picture over the pass's viewport (letterbox bars
-    /// black) with the uniforms [`prepare`](Self::prepare) wrote.
-    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let (Some(textures), Some((_, offset))) = (&self.0.textures, self.1) {
-            pass.set_pipeline(&self.0.pipeline);
-            pass.set_bind_group(0, &textures.bind_group, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
-    }
-
-    /// Whether a picture has been uploaded (and not [`clear`](Self::clear)ed).
-    pub fn has_picture(&self) -> bool {
-        self.0.textures.is_some()
-    }
-
-    /// Drops the plane textures (their GPU memory) until the next upload.
-    pub fn clear(&mut self) {
-        self.0.textures = None;
-        self.1 = None;
-    }
-
-    /// Source peak luminance for tone mapping HDR pictures (a measured
-    /// scene peak); `None` uses the metadata / [`default_peak_nits`].
-    pub fn set_hdr_peak_nits(&mut self, nits: Option<f32>) {
-        self.0.hdr_peak_nits = nits;
-    }
-
-    /// The transfer function of the uploaded picture, as drawn.
-    pub fn transfer(&self) -> TransferFunction {
-        self.0.transfer
-    }
-
-    /// The source peak the tone curve uses for the uploaded picture, in
-    /// nits; `None` for SDR.
-    pub fn source_peak_nits(&self) -> Option<f32> {
-        (self.0.transfer != TransferFunction::Sdr).then(|| {
-            unmeasured_peak_nits(self.0.transfer, &self.0.hdr_metadata, self.0.hdr_peak_nits)
-        })
-    }
-
-    /// How this renderer uploads P010 frames.
-    pub fn p010_path(&self) -> P010Path {
-        self.0.p010_path
-    }
-
-    pub fn upload(&mut self, frame: &VideoFrame) -> Result<()> {
-        self.0.upload_frame(frame)
-    }
-
-    /// Takes a decoder's picture as it is, in its pixel buffer: the GPU
-    /// reads that very memory, and it goes back to the decoder when another
-    /// picture took its place and is drawn. An error leaves the picture
-    /// before in force.
-    #[cfg(target_os = "macos")]
-    pub fn import(&mut self, frame: &crate::ZeroCopyFrame) -> Result<()> {
-        self.0.import_frame(frame)
-    }
-
-    /// See [`WgpuRenderer::set_settings`]. Takes effect on the next
-    /// [`draw`](Self::draw), including a redraw of a paused frame, without
-    /// re-uploading it.
-    pub fn set_settings(&mut self, settings: VideoRenderSettings) {
-        self.0.settings = settings.clamped();
-    }
-
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, size: (u32, u32), fit: FitMode) {
-        if let Some(textures) = &self.0.textures {
-            // Its own uniform slot: a second draw this frame (another
-            // size or fit) does not overwrite this one's.
-            let offset = self.0.write_params(size, fit);
-            pass.set_pipeline(&self.0.pipeline);
-            pass.set_bind_group(0, &textures.bind_group, &[offset]);
-            pass.draw(0..3, 0..1);
-        }
-    }
-}
-
-#[cfg(feature = "wgpu-render")]
-impl RenderCore {
-    fn new(
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        target_format: wgpu::TextureFormat,
-        p010_path: P010Path,
-    ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("veylo-player shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_SOURCE)),
-        });
-
-        let texture_entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let float = wgpu::TextureSampleType::Float { filterable: true };
-        let uint = wgpu::TextureSampleType::Uint;
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("veylo-player bind group layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<RenderParams>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-                texture_entry(1, float),
-                texture_entry(2, float),
-                texture_entry(3, float),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                texture_entry(5, uint),
-                texture_entry(6, uint),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(DOVI_BUFFER_BYTES),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("veylo-player pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("veylo-player pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("veylo-player sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        let params_stride = params_slot_stride(device.limits().min_uniform_buffer_offset_alignment);
-        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("veylo-player params"),
-            size: u64::from(params_stride) * u64::from(PARAMS_SLOTS),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dovi_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("veylo-player Dolby Vision reshaping"),
-            size: DOVI_BUFFER_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        Self {
-            device,
-            queue,
-            pipeline,
-            bind_group_layout,
-            sampler,
-            params_buffer,
-            params_stride,
-            params_next: std::cell::Cell::new(0),
-            params_offset: std::cell::Cell::new(0),
-            dovi_buffer,
-            dovi: None,
-            textures: None,
-            p010_path,
-            target_depth: match target_format {
-                wgpu::TextureFormat::Rgb10a2Unorm => 10,
-                wgpu::TextureFormat::Rgba16Float => 16,
-                _ => 8,
-            },
-            color_space: ColorSpace::default(),
-            transfer: TransferFunction::default(),
-            color_range: ColorRange::default(),
-            hdr_metadata: HdrMetadata::default(),
-            sar: (1, 1),
-            rotation_deg: 0,
-            chroma_location: crate::ChromaLocation::default(),
-            hdr_peak_nits: None,
-            settings: VideoRenderSettings::default(),
-        }
-    }
-
-    fn upload_frame(&mut self, frame: &VideoFrame) -> Result<()> {
-        let (width, height) = (frame.width, frame.height);
-        if width == 0 || height == 0 {
-            return Err(PlayerError::Render(format!(
-                "frame has no pixels ({width}x{height})"
-            )));
-        }
-        let max = self.device.limits().max_texture_dimension_2d;
-        if width > max || height > max {
-            return Err(PlayerError::Render(format!(
-                "frame {width}x{height} exceeds the GPU texture limit {max}"
-            )));
-        }
-        let stale = self.textures.as_ref().is_none_or(|t| {
-            t.imported || t.format != frame.format || t.width != width || t.height != height
-        });
-        if stale {
-            self.textures = Some(self.create_textures(frame.format, width, height));
-        }
-        let Some(textures) = self.textures.as_ref() else {
-            return Err(PlayerError::Render("frame textures missing".into()));
-        };
-
-        let (main, chroma) = frame_planes(frame.format, width, height);
-        let upload = |texture: &wgpu::Texture, plane: PlaneSize, data: &[u8], stride: u32| {
-            let stride = if stride == 0 { plane.row_bytes } else { stride };
-            // write_texture takes any whole-texel row pitch: the decoder's
-            // own stride is uploaded in place, without a repacking copy.
-            let texel_bytes = plane.row_bytes / plane.width.max(1);
-            let (data, bpr) =
-                pack_plane_texels(data, stride, plane.row_bytes, plane.height, texel_bytes)?;
-            write_plane(&self.queue, texture, &data, bpr, plane.width, plane.height);
-            Ok::<(), PlayerError>(())
-        };
-        let (main_tex, chroma_tex) = match (frame.format, self.p010_path) {
-            (PixelFormat::Rgba8, _) => (&textures.rgba, None),
-            (PixelFormat::P010, P010Path::Uint16) => (&textures.y_int, Some(&textures.uv_int)),
-            (PixelFormat::Nv12 | PixelFormat::P010, _) => (&textures.y, Some(&textures.uv)),
-        };
-        upload(main_tex, main, &frame.y_plane, frame.y_stride)?;
-        if let (Some(texture), Some(plane)) = (chroma_tex, chroma) {
-            upload(texture, plane, &frame.uv_plane, frame.uv_stride)?;
-        }
-        self.describe(Described {
-            color_space: frame.color_space,
-            transfer: frame.transfer,
-            color_range: frame.color_range,
-            hdr_metadata: &frame.hdr_metadata,
-            sar: frame.sar,
-            rotation_deg: frame.rotation_deg,
-            chroma_location: frame.chroma_location,
-            dovi: frame.dovi.as_ref(),
-        });
-        Ok(())
-    }
-
-    /// See [`EmbeddedRenderer::import`].
-    #[cfg(target_os = "macos")]
-    fn import_frame(&mut self, frame: &crate::ZeroCopyFrame) -> Result<()> {
-        let image = (frame.dmabuf.pixel_buffer.as_ref())
-            .ok_or_else(|| PlayerError::Render("the picture has no pixel buffer".into()))?;
-        let format = frame.format;
-        let as_numbers = format == PixelFormat::P010 && self.p010_path == P010Path::Uint16;
-        let formats = match format {
-            PixelFormat::P010 if as_numbers => {
-                [wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint]
-            }
-            PixelFormat::P010 => [
-                wgpu::TextureFormat::R16Unorm,
-                wgpu::TextureFormat::Rg16Unorm,
-            ],
-            _ => [wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm],
-        };
-        let [luma, chroma] = iosurface_macos::planes(&self.device, image, formats)?;
-        // The places this format leaves empty are taken over from the picture
-        // before.
-        let old = match self.textures.take() {
-            Some(t) if t.format == format => t,
-            _ => self.create_textures(format, 1, 1),
-        };
-        let planes = match as_numbers {
-            true => [old.y, old.uv, old.rgba, luma, chroma],
-            false => [luma, chroma, old.rgba, old.y_int, old.uv_int],
-        };
-        let size = (frame.display_width, frame.display_height);
-        self.textures = Some(self.bind_textures(format, size, planes, true));
-        self.describe(Described {
-            color_space: frame.color_space,
-            transfer: frame.transfer,
-            color_range: frame.color_range,
-            hdr_metadata: &frame.hdr_metadata,
-            sar: frame.sar,
-            rotation_deg: frame.rotation_deg,
-            chroma_location: frame.chroma_location,
-            dovi: frame.dovi.as_ref(),
-        });
-        Ok(())
-    }
-
-    /// Everything about the picture in the textures.
-    fn describe(&mut self, frame: Described<'_>) {
-        self.color_space = frame.color_space;
-        self.transfer = effective_transfer(frame.color_space, frame.transfer);
-        self.color_range = frame.color_range;
-        let dovi = frame
-            .dovi
-            .filter(|_| frame.color_space == ColorSpace::DolbyVisionIpt);
-        self.hdr_metadata =
-            tone_mapping_metadata(frame.color_space, frame.hdr_metadata, dovi.map(|d| &**d));
-        match dovi {
-            // Reshaping changes per scene, not per frame: most frames
-            // share their predecessor's (the same Arc, or equal data).
-            Some(d)
-                if self.dovi.as_ref().is_some_and(|old| {
-                    std::sync::Arc::ptr_eq(old, d) || old.gpu_data() == d.gpu_data()
-                }) => {}
-            Some(d) => {
-                let numbers = d.gpu_data().as_flattened().iter();
-                let bytes: Vec<u8> = numbers.flat_map(|v| v.to_ne_bytes()).collect();
-                self.queue.write_buffer(&self.dovi_buffer, 0, &bytes);
-                self.dovi = Some(std::sync::Arc::clone(d));
-            }
-            None => self.dovi = None,
-        }
-        self.sar = frame.sar;
-        self.rotation_deg = frame.rotation_deg;
-        self.chroma_location = frame.chroma_location;
-    }
-
-    fn params(&self, surface: (u32, u32), fit: FitMode) -> RenderParams {
-        let Some(t) = &self.textures else {
-            return RenderParams::default();
-        };
-        let params = RenderParams::new(
-            t.format,
-            self.color_space,
-            (t.width, t.height),
-            surface,
-            fit,
-        )
-        .with_view(
-            (t.width, t.height),
-            self.sar,
-            self.rotation_deg,
-            surface,
-            fit,
-            &self.settings,
-        )
-        .with_transfer(self.transfer)
-        .with_color_range(self.color_range)
-        .with_chroma_location(self.chroma_location)
-        .with_target_depth(self.target_depth)
-        .with_p010_path(self.p010_path)
-        .with_dovi(self.color_space == ColorSpace::DolbyVisionIpt && self.dovi.is_some());
-        let params = if self.transfer == TransferFunction::Sdr {
-            params
-        } else {
-            params.with_peak_nits(unmeasured_peak_nits(
-                self.transfer,
-                &self.hdr_metadata,
-                self.hdr_peak_nits,
-            ))
-        };
-        params
-            .with_settings(&self.settings)
-            .bicubic_only_when_enlarging((t.width, t.height), surface)
-    }
-
-    /// Writes the uniforms for a draw into the next slot; returns its
-    /// dynamic offset (also kept for [`encode_pass`](Self::encode_pass)).
-    fn write_params(&self, surface: (u32, u32), fit: FitMode) -> u32 {
-        self.write_params_value(&self.params(surface, fit))
-    }
-
-    fn write_params_value(&self, params: &RenderParams) -> u32 {
-        let slot = self.params_next.get();
-        self.params_next.set((slot + 1) % PARAMS_SLOTS);
-        let offset = slot * self.params_stride;
-        self.queue
-            .write_buffer(&self.params_buffer, u64::from(offset), params.bytes());
-        self.params_offset.set(offset);
-        offset
-    }
-
-    /// Records a pass that clears `view` to black and draws the frame.
-    #[cfg(feature = "wgpu-window")]
-    fn encode_pass(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("veylo-player present"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        if let Some(textures) = &self.textures {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &textures.bind_group, &[self.params_offset.get()]);
-            pass.draw(0..3, 0..1);
-        }
-    }
-
-    fn create_textures(&self, format: PixelFormat, width: u32, height: u32) -> FrameTextures {
-        use wgpu::TextureFormat as Tf;
-        let texture = |label: &str, size: (u32, u32), format: Tf| {
-            self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            })
-        };
-        let (main, chroma) = frame_planes(format, width, height);
-        let main = (main.width, main.height);
-        let chroma = chroma.map_or((1, 1), |p| (p.width, p.height));
-        let one = (1, 1);
-        // Sizes of: y, uv, rgba, y_int, uv_int.
-        let (y_size, uv_size, rgba_size, y_int_size, uv_int_size) = match (format, self.p010_path) {
-            (PixelFormat::Rgba8, _) => (one, one, main, one, one),
-            (PixelFormat::P010, P010Path::Uint16) => (one, one, one, main, chroma),
-            (PixelFormat::Nv12 | PixelFormat::P010, _) => (main, chroma, one, one, one),
-        };
-        let (y_format, uv_format) = match (format, self.p010_path) {
-            (PixelFormat::P010, P010Path::Unorm16) => (Tf::R16Unorm, Tf::Rg16Unorm),
-            _ => (Tf::R8Unorm, Tf::Rg8Unorm),
-        };
-        let y = texture("veylo-player luma", y_size, y_format);
-        let uv = texture("veylo-player chroma", uv_size, uv_format);
-        let rgba = texture("veylo-player rgba", rgba_size, Tf::Rgba8Unorm);
-        let y_int = texture("veylo-player luma u16", y_int_size, Tf::R16Uint);
-        let uv_int = texture("veylo-player chroma u16", uv_int_size, Tf::Rg16Uint);
-        self.bind_textures(format, (width, height), [y, uv, rgba, y_int, uv_int], false)
-    }
-
-    /// The bind group of a picture's planes: y, uv, rgba, y_int, uv_int.
-    fn bind_textures(
-        &self,
-        format: PixelFormat,
-        (width, height): (u32, u32),
-        planes: [wgpu::Texture; 5],
-        imported: bool,
-    ) -> FrameTextures {
-        let views =
-            (planes.each_ref()).map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
-        let [y, uv, rgba, y_int, uv_int] = planes;
-        let [y_view, uv_view, rgba_view, y_int_view, uv_int_view] = &views;
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("veylo-player bind group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.params_buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<RenderParams>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(uv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(rgba_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(y_int_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(uv_int_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: self.dovi_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        FrameTextures {
-            format,
-            width,
-            height,
-            y,
-            uv,
-            rgba,
-            y_int,
-            uv_int,
-            imported,
-            bind_group,
-        }
-    }
-}
-
-#[cfg(feature = "wgpu-render")]
-fn write_plane(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    data: &[u8],
-    bytes_per_row: u32,
-    width: u32,
-    height: u32,
-) {
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bytes_per_row),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Window renderer
 // ---------------------------------------------------------------------------
 
-/// Presents frames on a window surface.
-#[cfg(feature = "wgpu-window")]
-pub struct WgpuRenderer {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    core: RenderCore,
-    config: wgpu::SurfaceConfiguration,
-    /// Non-sRGB view of the surface: the shader writes gamma-encoded values.
-    view_format: wgpu::TextureFormat,
-    fit: FitMode,
-}
-
-#[cfg(feature = "wgpu-window")]
-impl WgpuRenderer {
-    /// Creates the GPU device and surface for `window`.
-    pub fn new(window: Arc<Window>, fit: FitMode) -> Result<Self> {
-        block_on(Self::new_async(window, fit))
-    }
-
-    async fn new_async(window: Arc<Window>, fit: FitMode) -> Result<Self> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|e| render_err("create surface", &e))?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::from_env()
-                    .unwrap_or(wgpu::PowerPreference::LowPower),
-                force_fallback_adapter: false,
-                compatible_surface: Some(&surface),
-                apply_limit_buckets: false,
-            })
-            .await
-            .map_err(|_| PlayerError::Render("no GPU adapter can present to this window".into()))?;
-        let info = adapter.get_info();
-        let (device, queue, p010_path) = request_device(&adapter, None).await?;
-        log::info!(
-            "render: {} ({:?}), P010 via {p010_path:?}",
-            info.name,
-            info.backend
-        );
-
-        let caps = surface.get_capabilities(&adapter);
-        let surface_format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| PlayerError::Render("surface reports no formats".into()))?;
-        let view_format = surface_format.remove_srgb_suffix();
-        let size = window.inner_size();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            alpha_mode: caps
-                .alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: if view_format == surface_format {
-                Vec::new()
-            } else {
-                vec![view_format]
-            },
-        };
-        surface.configure(&device, &config);
-        let core = RenderCore::new(device, queue, view_format, p010_path);
-
-        Ok(Self {
-            window,
-            surface,
-            core,
-            config,
-            view_format,
-            fit,
-        })
-    }
-
-    pub fn window(&self) -> &Window {
-        &self.window
-    }
-
-    pub fn fit(&self) -> FitMode {
-        self.fit
-    }
-
-    pub fn set_fit(&mut self, fit: FitMode) {
-        self.fit = fit;
-        self.write_params();
-    }
-
-    /// How this renderer uploads P010 frames.
-    pub fn p010_path(&self) -> P010Path {
-        self.core.p010_path
-    }
-
-    /// Source peak luminance for tone mapping HDR frames (e.g. MaxCLL);
-    /// `None` uses [`default_peak_nits`].
-    pub fn set_hdr_peak_nits(&mut self, nits: Option<f32>) {
-        self.core.hdr_peak_nits = nits;
-        self.write_params();
-    }
-
-    /// Sets brightness, contrast, saturation, gamma, the HDR target white
-    /// and tone-map curve (clamped); sharpening and debanding are EGL-only.
-    pub fn set_settings(&mut self, settings: VideoRenderSettings) {
-        self.core.settings = settings.clamped();
-        self.write_params();
-    }
-
-    /// Reconfigures the surface for a new window size; zero sizes (a
-    /// minimised window) are ignored until the window is restored.
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.core.device, &self.config);
-        self.write_params();
-    }
-
-    /// Reconfigures the surface at the window's current size, e.g. after
-    /// [`SurfaceFault::Reconfigure`].
-    pub fn reconfigure(&mut self) {
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
-        self.config.width = size.width;
-        self.config.height = size.height;
-        self.surface.configure(&self.core.device, &self.config);
-        self.write_params();
-    }
-
-    /// Uploads `frame` so the next [`render`](Self::render) shows it.
-    pub fn upload_frame(&mut self, frame: &VideoFrame) -> Result<()> {
-        self.core.upload_frame(frame)?;
-        self.write_params();
-        Ok(())
-    }
-
-    /// Draws the latest uploaded frame (or black before the first one) and
-    /// presents it.
-    pub fn render(&mut self) -> std::result::Result<(), SurfaceFault> {
-        let (output, suboptimal) = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => (t, false),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, true),
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                return Err(SurfaceFault::Reconfigure)
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => return Err(SurfaceFault::Timeout),
-            wgpu::CurrentSurfaceTexture::Occluded => return Err(SurfaceFault::Occluded),
-            wgpu::CurrentSurfaceTexture::Validation => return Err(SurfaceFault::Validation),
-        };
-        let view = output.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.view_format),
-            ..Default::default()
-        });
-        let mut encoder =
-            self.core
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("veylo-player frame"),
-                });
-        self.core.encode_pass(&mut encoder, &view);
-        self.core.queue.submit(Some(encoder.finish()));
-        self.window.pre_present_notify();
-        self.core.queue.present(output);
-        if suboptimal {
-            self.reconfigure();
-        }
-        Ok(())
-    }
-
-    fn write_params(&self) {
-        self.core
-            .write_params((self.config.width, self.config.height), self.fit);
-    }
-}
-
-/// Why [`WgpuRenderer::render`] showed nothing.
-#[cfg(feature = "wgpu-window")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceFault {
-    /// The surface was lost or no longer matches the window: reconfigure it.
-    Reconfigure,
-    /// No frame came in time: try again.
-    Timeout,
-    /// The window is hidden.
-    Occluded,
-    /// The surface refused the request.
-    Validation,
-}
-
-// ---------------------------------------------------------------------------
-// Offscreen renderer
-// ---------------------------------------------------------------------------
-
-/// Format of the offscreen target; like the window view it is not sRGB, so
-/// readback bytes are exactly what a window would show.
-#[cfg(feature = "wgpu-window")]
-const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-
-/// Runs the presentation pipeline into a texture and reads the picture back:
-/// for tests, screenshots and checking colour handling without a window.
-#[cfg(feature = "wgpu-window")]
-pub struct OffscreenRenderer {
-    core: RenderCore,
-    adapter_info: wgpu::AdapterInfo,
-    width: u32,
-    height: u32,
-    target: wgpu::Texture,
-    readback: wgpu::Buffer,
-    padded_bytes_per_row: u32,
-}
-
-#[cfg(feature = "wgpu-window")]
-impl OffscreenRenderer {
-    /// A `width` x `height` target on the default adapter (falling back to a
-    /// software adapter), using the best P010 path it supports.
-    pub fn new(width: u32, height: u32) -> Result<Self> {
-        Self::with_p010_path(width, height, None)
-    }
-
-    /// Like [`new`](Self::new), forcing the P010 path when `path` is set.
-    pub fn with_p010_path(width: u32, height: u32, path: Option<P010Path>) -> Result<Self> {
-        block_on(Self::new_async(width, height, path))
-    }
-
-    async fn new_async(width: u32, height: u32, path: Option<P010Path>) -> Result<Self> {
-        if width == 0 || height == 0 {
-            return Err(PlayerError::Render(format!(
-                "offscreen target has no pixels ({width}x{height})"
-            )));
-        }
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let mut adapter = None;
-        for force_fallback_adapter in [false, true] {
-            adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::from_env()
-                        .unwrap_or(wgpu::PowerPreference::LowPower),
-                    force_fallback_adapter,
-                    compatible_surface: None,
-                    apply_limit_buckets: false,
-                })
-                .await
-                .ok();
-            if adapter.is_some() {
-                break;
-            }
-        }
-        let adapter = adapter.ok_or_else(|| PlayerError::Render("no GPU adapter".into()))?;
-        let adapter_info = adapter.get_info();
-        let (device, queue, p010_path) = request_device(&adapter, path).await?;
-        let max = device.limits().max_texture_dimension_2d;
-        if width > max || height > max {
-            return Err(PlayerError::Render(format!(
-                "offscreen target {width}x{height} exceeds the GPU texture limit {max}"
-            )));
-        }
-
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let core = RenderCore::new(device, queue, OFFSCREEN_FORMAT, p010_path);
-        let target = core.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("veylo-player offscreen target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: OFFSCREEN_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let padded_bytes_per_row = padded_bytes_per_row(width * 4);
-        let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("veylo-player offscreen readback"),
-            size: u64::from(padded_bytes_per_row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        if let Some(e) = scope.pop().await {
-            return Err(render_err("offscreen pipeline", &e));
-        }
-
-        Ok(Self {
-            core,
-            adapter_info,
-            width,
-            height,
-            target,
-            readback,
-            padded_bytes_per_row,
-        })
-    }
-
-    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
-        &self.adapter_info
-    }
-
-    /// How this renderer uploads P010 frames.
-    pub fn p010_path(&self) -> P010Path {
-        self.core.p010_path
-    }
-
-    /// See [`WgpuRenderer::set_hdr_peak_nits`].
-    pub fn set_hdr_peak_nits(&mut self, nits: Option<f32>) {
-        self.core.hdr_peak_nits = nits;
-    }
-
-    /// See [`WgpuRenderer::set_settings`].
-    pub fn set_settings(&mut self, settings: VideoRenderSettings) {
-        self.core.settings = settings.clamped();
-    }
-
-    /// Uniforms the next [`render`](Self::render) of the uploaded frame uses.
-    pub fn params(&self, fit: FitMode) -> RenderParams {
-        self.core.params((self.width, self.height), fit)
-    }
-
-    /// Uploads and draws `frame`, returning the target as tightly packed
-    /// RGBA8 rows (`width * 4` bytes each), gamma-encoded as a window shows it.
-    pub fn render(&mut self, frame: &VideoFrame, fit: FitMode) -> Result<Vec<u8>> {
-        self.render_picture(fit, |core| core.upload_frame(frame))
-    }
-
-    /// [`Self::render`] of a decoder's picture, read where it lies.
-    #[cfg(target_os = "macos")]
-    pub fn render_imported(
-        &mut self,
-        frame: &crate::ZeroCopyFrame,
-        fit: FitMode,
-    ) -> Result<Vec<u8>> {
-        self.render_picture(fit, |core| core.import_frame(frame))
-    }
-
-    fn render_picture(
-        &mut self,
-        fit: FitMode,
-        take: impl FnOnce(&mut RenderCore) -> Result<()>,
-    ) -> Result<Vec<u8>> {
-        // A cheap handle, so the core can be borrowed mutably below.
-        let device = self.core.device.clone();
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let uploaded = take(&mut self.core);
-        self.core.write_params((self.width, self.height), fit);
-
-        let view = self
-            .target
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("veylo-player offscreen frame"),
-        });
-        self.core.encode_pass(&mut encoder, &view);
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.target,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_bytes_per_row),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.core.queue.submit(Some(encoder.finish()));
-        let validation = block_on(scope.pop());
-        uploaded?;
-        if let Some(e) = validation {
-            return Err(render_err("offscreen render", &e));
-        }
-
-        let slice = self.readback.slice(..);
-        let (tx, rx) = channel::bounded(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()
-            .map_err(|e| render_err("offscreen readback", &e))?
-            .map_err(|e| render_err("offscreen readback", &e))?;
-        let row_bytes = (self.width * 4) as usize;
-        let mut pixels = Vec::with_capacity(row_bytes * self.height as usize);
-        {
-            let mapped = slice
-                .get_mapped_range()
-                .map_err(|e| render_err("offscreen readback", &e))?;
-            for row in mapped.chunks(self.padded_bytes_per_row as usize) {
-                pixels.extend_from_slice(&row[..row_bytes]);
-            }
-        }
-        self.readback.unmap();
-        Ok(pixels)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Window and event loop
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "wgpu-window")]
-struct PlayerApp {
-    title: String,
-    frame_rx: Receiver<VideoFrame>,
-    /// Status lines shown after the title; `None` for [`run_window`].
-    status_rx: Option<Receiver<String>>,
-    cmd_tx: Sender<PlayerCommand>,
-    renderer: Option<WgpuRenderer>,
-    /// Latest received frame not yet uploaded.
-    pending: Option<VideoFrame>,
-    frames_closed: bool,
-    /// Latest status line.
-    status: String,
-    status_closed: bool,
-    fit: FitMode,
-    error: Option<PlayerError>,
-}
-
-#[cfg(feature = "wgpu-window")]
-impl PlayerApp {
-    fn new(
-        title: String,
-        frame_rx: Receiver<VideoFrame>,
-        status_rx: Option<Receiver<String>>,
-        cmd_tx: Sender<PlayerCommand>,
-    ) -> Self {
-        Self {
-            title,
-            frame_rx,
-            status_closed: status_rx.is_none(),
-            status_rx,
-            cmd_tx,
-            renderer: None,
-            pending: None,
-            frames_closed: false,
-            status: String::new(),
-            fit: FitMode::default(),
-            error: None,
-        }
-    }
-
-    /// Keeps only the newest queued frame. Returns whether one arrived.
-    fn drain_frames(&mut self) -> bool {
-        let mut received = false;
-        loop {
-            match self.frame_rx.try_recv() {
-                Ok(frame) => {
-                    self.pending = Some(frame);
-                    received = true;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if !self.frames_closed {
-                        log::debug!("render: frame channel closed");
-                    }
-                    self.frames_closed = true;
-                    break;
-                }
-            }
-        }
-        received
-    }
-
-    /// Takes the newest status line and retitles the window if it changed.
-    fn drain_status(&mut self) {
-        let Some(status_rx) = &self.status_rx else {
-            return;
-        };
-        let mut latest = None;
-        loop {
-            match status_rx.try_recv() {
-                Ok(status) => latest = Some(status),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.status_closed = true;
-                    break;
-                }
-            }
-        }
-        if let Some(status) = latest.filter(|s| *s != self.status) {
-            self.status = status;
-            if let Some(renderer) = &self.renderer {
-                renderer
-                    .window()
-                    .set_title(&compose_window_title(&self.title, &self.status));
-            }
-        }
-    }
-
-    fn quit(&mut self, event_loop: &ActiveEventLoop) {
-        // The controller may already be gone; quitting goes ahead regardless.
-        let _ = self.cmd_tx.send(PlayerCommand::Quit);
-        event_loop.exit();
-    }
-
-    fn fail(&mut self, event_loop: &ActiveEventLoop, error: PlayerError) {
-        log::error!("render: {error}");
-        self.error.get_or_insert(error);
-        self.quit(event_loop);
-    }
-
-    fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
-        if event.state != ElementState::Pressed {
-            return;
-        }
-        let PhysicalKey::Code(code) = event.physical_key else {
-            return;
-        };
-        let Some(command) = command_for_key(code, event.repeat) else {
-            return;
-        };
-        match command {
-            PlayerCommand::Quit => self.quit(event_loop),
-            PlayerCommand::CycleFit => {
-                self.fit = next_fit_mode(self.fit);
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.set_fit(self.fit);
-                    renderer.window().request_redraw();
-                }
-                let _ = self.cmd_tx.send(command);
-            }
-            _ => {
-                let _ = self.cmd_tx.send(command);
-            }
-        }
-    }
-
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
-        self.drain_frames();
-        let Some(renderer) = &mut self.renderer else {
-            return;
-        };
-        if let Some(frame) = self.pending.take() {
-            if let Err(e) = renderer.upload_frame(&frame) {
-                log::warn!("render: dropped frame at {:.3}s: {e}", frame.pts_secs);
-            }
-        }
-        match renderer.render() {
-            Ok(()) => {}
-            Err(SurfaceFault::Reconfigure) => {
-                renderer.reconfigure();
-                renderer.window().request_redraw();
-            }
-            Err(SurfaceFault::Timeout) => {
-                log::warn!("render: surface timeout, retrying");
-                renderer.window().request_redraw();
-            }
-            // Hidden: the next redraw comes when it shows again.
-            Err(SurfaceFault::Occluded) => {}
-            Err(SurfaceFault::Validation) => {
-                self.fail(
-                    event_loop,
-                    PlayerError::Render("the surface's frame was refused".into()),
-                );
-            }
-        }
-    }
-}
-
-#[cfg(feature = "wgpu-window")]
-impl ApplicationHandler<Wake> for PlayerApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.renderer.is_some() {
-            return;
-        }
-        let attributes = Window::default_attributes()
-            .with_title(compose_window_title(&self.title, &self.status))
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Arc::new(window),
-            Err(e) => {
-                self.fail(
-                    event_loop,
-                    PlayerError::Render(format!("create window: {e}")),
-                );
-                return;
-            }
-        };
-        match WgpuRenderer::new(window, self.fit) {
-            Ok(renderer) => {
-                // Wayland maps the window on its first presented buffer.
-                renderer.window().request_redraw();
-                self.renderer = Some(renderer);
-            }
-            Err(e) => self.fail(event_loop, e),
-        }
-    }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => self.quit(event_loop),
-            WindowEvent::Resized(size) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(size.width, size.height);
-                    renderer.window().request_redraw();
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, &event),
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
-            _ => {}
-        }
-    }
-
-    /// A frame or status line arrived (see [`forward_to_window`]).
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _wake: Wake) {
-        if self.drain_frames() {
-            if let Some(renderer) = &self.renderer {
-                renderer.window().request_redraw();
-            }
-        }
-        self.drain_status();
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Woken by window events and by `user_event` when a frame or a
-        // status line comes in: nothing to poll, paused or not.
-        event_loop.set_control_flow(ControlFlow::Wait);
-    }
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // Release the surface before the window and display connection go.
-        self.renderer = None;
-    }
-}
-
-#[cfg(feature = "wgpu-window")]
-fn run_app(
-    title: String,
-    frame_rx: Receiver<VideoFrame>,
-    status_rx: Option<Receiver<String>>,
-    cmd_tx: Sender<PlayerCommand>,
-) -> Result<()> {
-    let event_loop = EventLoop::<Wake>::with_user_event()
-        .build()
-        .map_err(|e| PlayerError::Render(format!("event loop: {e}")))?;
-    let proxy = event_loop.create_proxy();
-    let (frame_tx, window_frames) = channel::bounded(WINDOW_FRAME_QUEUE);
-    let (status_tx, window_status) = channel::unbounded();
-    let window_status = status_rx.is_some().then_some(window_status);
-    std::thread::Builder::new()
-        .name("veylo-window-feed".into())
-        .spawn(move || forward_to_window(frame_rx, status_rx, frame_tx, status_tx, proxy))
-        .map_err(|e| PlayerError::Render(format!("window feed thread: {e}")))?;
-    let mut app = PlayerApp::new(title, window_frames, window_status, cmd_tx);
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| PlayerError::Render(format!("event loop: {e}")))?;
-    match app.error.take() {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
-
-/// Opens a window titled `title` and shows the newest frame from `frame_rx`
-/// until the user quits (Q, Escape or the close button), which also sends
-/// [`PlayerCommand::Quit`] on `cmd_tx`. Must run on the main thread.
-///
-/// Keys: Space pause, Left/Right seek 5 s, F cycle fit mode, A next audio
-/// track, S next subtitle track, V toggle subtitles, `[` / `]` speed.
-#[cfg(feature = "wgpu-window")]
-pub fn run_window(
-    title: String,
-    frame_rx: Receiver<VideoFrame>,
-    cmd_tx: Sender<PlayerCommand>,
-) -> Result<()> {
-    run_app(title, frame_rx, None, cmd_tx)
-}
-
-/// [`run_window`] whose title also shows the newest line from `status_rx`
-/// (e.g. `00:12 / 01:45 [HEVC Main10 HDR10] | "Subtitle line"`), composed by
-/// [`compose_window_title`]. An empty line shows just `title`.
-#[cfg(feature = "wgpu-window")]
-pub fn run_window_with_status(
-    title: String,
-    frame_rx: Receiver<VideoFrame>,
-    status_rx: Receiver<String>,
-    cmd_tx: Sender<PlayerCommand>,
-) -> Result<()> {
-    run_app(title, frame_rx, Some(status_rx), cmd_tx)
-}
-
 /// f64 reference of the HDR colour science both shaders implement (tone
-/// curves, gamut matrices, Oklab mapping), shared by the wgpu and EGL tests
-/// (the EGL ones run on Linux only, so some helpers idle elsewhere without
-/// `wgpu-window`).
+/// curves, gamut matrices, Oklab mapping), shared by the tests of all that
+/// draw (some helpers idle where one of them is not).
 #[cfg(test)]
-#[cfg_attr(
-    all(not(target_os = "linux"), not(feature = "wgpu-window")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod hdr_reference {
     use super::gamut::{self, apply};
 
@@ -4123,7 +2345,6 @@ mod hdr_math_tests {
         assert_eq!((p.output_gamut, p.perceptual_gamut), (1, 0));
         let p = RenderParams::default().with_settings(&d);
         assert_eq!((p.output_gamut, p.perceptual_gamut), (0, 1));
-        assert_eq!(std::mem::size_of::<RenderParams>(), 112);
     }
 
     /// The two PQ signals of the tone curve follow the peak and the white
@@ -4194,21 +2415,17 @@ mod hdr_math_tests {
     /// of Metal and Direct3D: only the guarded helper may call it, and every
     /// colour is scrubbed of NaN.
     #[test]
-    fn every_shader_guards_tanh_and_scrubs_nan() {
-        for (name, src) in [
-            ("shader.wgsl", include_str!("shader.wgsl")),
-            ("d3d11.rs", include_str!("d3d11.rs")),
-        ] {
-            let bare = src
-                .lines()
-                .map(|l| l.split("//").next().unwrap_or(""))
-                .filter(|l| l.contains("tanh(") && !l.contains("stanh("))
-                .collect::<Vec<_>>();
-            assert_eq!(bare.len(), 1, "{name}: {bare:?}");
-            assert!(bare[0].contains("clamp(x, -10.0, 10.0)"), "{name}");
-            assert!(src.contains("finite01(picture_adjust(to_display(rgb)))"));
-            assert!(src.contains("& 0x7fffffffu) > 0x7f800000u"));
-        }
+    fn the_shader_guards_tanh_and_scrubs_nan() {
+        let src = include_str!("picture.shader");
+        let bare = src
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .filter(|l| l.contains("tanh(") && !l.contains("stanh("))
+            .collect::<Vec<_>>();
+        assert_eq!(bare.len(), 1, "{bare:?}");
+        assert!(bare[0].contains("clamp(x, -10.0, 10.0)"));
+        assert!(src.contains("finite01(picture_adjust(to_display(rgb)))"));
+        assert!(src.contains("& 0x7fffffffu) > 0x7f800000u"));
     }
 
     #[test]
@@ -4316,7 +2533,7 @@ mod hdr_math_tests {
         assert!(r::hue_diff(h_yellow, h_blue) > 150.0);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn chroma_locations_shift_the_lookup_from_the_centred_position() {
         use crate::ChromaLocation as C;
@@ -4344,25 +2561,13 @@ mod hdr_math_tests {
 
     /// The three shaders read the Dolby Vision reshaping in the layout
     /// [`crate::DoviReshape::gpu_data`] packs it in.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn shaders_carry_the_dolby_vision_reshaping_layout() {
         use crate::bitstream::dovi_rpu::{DOVI_COMP_VEC4S, DOVI_GPU_VEC4S, MAX_PIECES};
-        let d3d11 = include_str!("d3d11.rs");
-        let start = d3d11.find("const HLSL: &str = r#\"").expect("HLSL source");
-        let hlsl = &d3d11[start..];
-        let hlsl = &hlsl[..hlsl.find("\"#;").expect("end of the HLSL source")];
+        let picture = include_str!("picture.shader");
         assert_eq!(DOVI_GPU_VEC4S, 1 + 3 * DOVI_COMP_VEC4S);
         for (name, src, needles) in [
-            (
-                "WGSL",
-                SHADER_SOURCE,
-                [
-                    format!("data: array<vec4<f32>, {DOVI_GPU_VEC4S}>"),
-                    format!("const DOVI_COMP_VEC4S: u32 = {DOVI_COMP_VEC4S}u;"),
-                    format!("const DOVI_MAX_PIECES: u32 = {MAX_PIECES}u;"),
-                ],
-            ),
             (
                 "GLSL",
                 dmabuf_egl::FRAGMENT_BODY,
@@ -4373,12 +2578,12 @@ mod hdr_math_tests {
                 ],
             ),
             (
-                "HLSL",
-                hlsl,
+                "picture.shader",
+                picture,
                 [
                     format!("float4 u_dovi_data[{DOVI_GPU_VEC4S}];"),
-                    format!("static const int DOVI_COMP_VEC4S = {DOVI_COMP_VEC4S};"),
-                    format!("static const int DOVI_MAX_PIECES = {MAX_PIECES};"),
+                    format!("CONST int DOVI_COMP_VEC4S = {DOVI_COMP_VEC4S};"),
+                    format!("CONST int DOVI_MAX_PIECES = {MAX_PIECES};"),
                 ],
             ),
         ] {
@@ -4389,20 +2594,14 @@ mod hdr_math_tests {
     }
 
     // The GLSL lives in dmabuf_egl.rs, which Windows does not build; Linux CI
-    // checks all three sources.
-    #[cfg(not(windows))]
+    // checks both.
+    #[cfg(not(any(windows, target_os = "macos")))]
     #[test]
     fn shaders_carry_the_reference_constants() {
-        // The HLSL lives in the Windows-only d3d11.rs: read it from source
-        // so every platform checks it.
-        let d3d11 = include_str!("d3d11.rs");
-        let start = d3d11.find("const HLSL: &str = r#\"").expect("HLSL source");
-        let hlsl = &d3d11[start..];
-        let hlsl = &hlsl[..hlsl.find("\"#;").expect("end of the HLSL source")];
+        let picture = include_str!("picture.shader");
         for (name, src) in [
-            ("WGSL", SHADER_SOURCE),
             ("GLSL", dmabuf_egl::FRAGMENT_BODY),
-            ("HLSL", hlsl),
+            ("picture.shader", picture),
         ] {
             for m in [
                 gamut::BT2020_TO_BT709,
@@ -4439,7 +2638,8 @@ mod hdr_math_tests {
     }
 }
 
-#[cfg(all(test, feature = "wgpu-window"))]
+#[cfg(test)]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod tests {
     use super::*;
 
@@ -4629,7 +2829,6 @@ mod tests {
         assert_eq!((p.format_mode, p.color_space), (1, 2));
         assert_eq!(color_space_mode(ColorSpace::Bt601), 1);
         assert_eq!(format_mode(PixelFormat::Nv12), 0);
-        assert_eq!(std::mem::size_of::<RenderParams>(), 112);
     }
 
     #[test]
@@ -4861,87 +3060,6 @@ mod tests {
     }
 
     #[test]
-    fn fit_cycle_and_keys() {
-        assert_eq!(next_fit_mode(FitMode::Fit), FitMode::Fill);
-        assert_eq!(next_fit_mode(FitMode::Fill), FitMode::Stretch);
-        assert_eq!(next_fit_mode(FitMode::Stretch), FitMode::Fit);
-
-        assert_eq!(
-            command_for_key(KeyCode::Space, false),
-            Some(PlayerCommand::TogglePause)
-        );
-        assert_eq!(
-            command_for_key(KeyCode::ArrowRight, false),
-            Some(PlayerCommand::SeekRelative(5.0))
-        );
-        assert_eq!(
-            command_for_key(KeyCode::ArrowLeft, true),
-            Some(PlayerCommand::SeekRelative(-5.0))
-        );
-        assert_eq!(
-            command_for_key(KeyCode::KeyF, false),
-            Some(PlayerCommand::CycleFit)
-        );
-        assert_eq!(
-            command_for_key(KeyCode::KeyQ, false),
-            Some(PlayerCommand::Quit)
-        );
-        assert_eq!(
-            command_for_key(KeyCode::Escape, false),
-            Some(PlayerCommand::Quit)
-        );
-        assert_eq!(command_for_key(KeyCode::Space, true), None);
-        assert_eq!(command_for_key(KeyCode::KeyZ, false), None);
-    }
-
-    #[test]
-    fn padded_rows_align_to_256() {
-        assert_eq!(padded_bytes_per_row(1), 256);
-        assert_eq!(padded_bytes_per_row(256), 256);
-        assert_eq!(padded_bytes_per_row(257), 512);
-        assert_eq!(padded_bytes_per_row(1920), 2048);
-        assert_eq!(padded_bytes_per_row(3840 * 4), 3840 * 4);
-    }
-
-    #[test]
-    fn pack_plane_borrows_aligned_strides() {
-        let data = vec![7u8; 512 * 3];
-        let (packed, bpr) = pack_plane(&data, 512, 300, 3).unwrap();
-        assert_eq!(bpr, 512);
-        assert!(matches!(packed, Cow::Borrowed(_)));
-        assert_eq!(packed.len(), 512 * 2 + 300);
-    }
-
-    #[test]
-    fn pack_plane_repacks_unaligned_strides() {
-        // 3 rows of 5 visible bytes, stride 7; last row is short (no padding).
-        let mut data = Vec::new();
-        for row in 0..3u8 {
-            data.extend((0..5).map(|i| row * 10 + i));
-            if row < 2 {
-                data.extend([0xEE, 0xEE]);
-            }
-        }
-        let (packed, bpr) = pack_plane(&data, 7, 5, 3).unwrap();
-        assert_eq!(bpr, 256);
-        assert_eq!(packed.len(), 256 * 3);
-        for row in 0..3usize {
-            let expected: Vec<u8> = (0..5).map(|i| row as u8 * 10 + i).collect();
-            assert_eq!(&packed[row * 256..row * 256 + 5], &expected[..]);
-            assert!(packed[row * 256 + 5..(row + 1) * 256]
-                .iter()
-                .all(|&b| b == 0));
-        }
-    }
-
-    #[test]
-    fn pack_plane_rejects_bad_input() {
-        assert!(pack_plane(&[0u8; 100], 4, 5, 2).is_err()); // stride < row
-        assert!(pack_plane(&[0u8; 10], 8, 8, 2).is_err()); // too short
-        assert!(pack_plane(&[], 8, 0, 2).is_err()); // empty
-    }
-
-    #[test]
     fn pack_plane_texels_borrows_whole_texel_strides() {
         // A decoder stride (not 256-aligned) is uploaded in place.
         let frame = generate_test_p010_hdr10_frame(641, 361, 3);
@@ -5013,49 +3131,6 @@ mod tests {
         let after = UploadIdentity::of(&big);
         assert_eq!(before.y_ptr, after.y_ptr);
         assert_ne!(before, after);
-    }
-
-    #[test]
-    fn test_frame_planes_pack_for_upload() {
-        let frame = generate_test_nv12_frame(641, 361, 3);
-        let (y, bpr) = pack_plane(&frame.y_plane, frame.y_stride, 641, 361).unwrap();
-        assert_eq!(bpr % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
-        assert_eq!(y.len(), (bpr * 361) as usize);
-        assert_eq!(&y[..641], &frame.y_plane[..641]);
-        let (uv, bpr) = pack_plane(&frame.uv_plane, frame.uv_stride, 642, 181).unwrap();
-        assert_eq!(bpr % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
-        assert_eq!(
-            &uv[bpr as usize..bpr as usize + 642],
-            &frame.uv_plane[frame.uv_stride as usize..][..642]
-        );
-    }
-
-    #[test]
-    fn shader_compiles_and_matches_uniform_layout() {
-        use wgpu::naga;
-        let module = naga::front::wgsl::parse_str(SHADER_SOURCE).expect("WGSL parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)
-        .expect("WGSL validates");
-
-        let entry_points: Vec<_> = module
-            .entry_points
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert!(entry_points.contains(&"vs_main"));
-        assert!(entry_points.contains(&"fs_main"));
-
-        let (_, params) = module
-            .global_variables
-            .iter()
-            .find(|(_, g)| g.name.as_deref() == Some("params"))
-            .expect("params uniform");
-        let size = module.types[params.ty].inner.size(module.to_ctx());
-        assert_eq!(size as usize, std::mem::size_of::<RenderParams>());
     }
 
     // -----------------------------------------------------------------------
@@ -5378,38 +3453,6 @@ mod tests {
     }
 
     #[test]
-    fn p010_planes_pack_to_256_byte_rows() {
-        let frame = generate_test_p010_hdr10_frame(641, 361, 3);
-        let (luma, chroma) = frame_planes(PixelFormat::P010, 641, 361);
-        let chroma = chroma.unwrap();
-
-        // Y: 2 bytes per pixel, stride 1344 -> repacked to 1536-byte rows.
-        let (y, bpr) = pack_plane(&frame.y_plane, frame.y_stride, luma.row_bytes, 361).unwrap();
-        assert_eq!(bpr, 1536);
-        assert_eq!(y.len(), 1536 * 361);
-        for row in [0usize, 200, 360] {
-            assert_eq!(
-                &y[row * 1536..][..1282],
-                &frame.y_plane[row * frame.y_stride as usize..][..1282]
-            );
-        }
-        // UV: 4 bytes per chroma pair, 1284 visible bytes per row.
-        let (uv, bpr) =
-            pack_plane(&frame.uv_plane, frame.uv_stride, chroma.row_bytes, 181).unwrap();
-        assert_eq!(bpr, 1536);
-        assert_eq!(
-            &uv[180 * 1536..][..1284],
-            &frame.uv_plane[180 * frame.uv_stride as usize..][..1284]
-        );
-        // A 256-aligned stride is borrowed: 1920 px * 2 bytes = 3840 = 15 * 256.
-        let frame = generate_test_p010_hdr10_frame(1920, 4, 0);
-        assert_eq!(frame.y_stride, 3840);
-        let (y, bpr) = pack_plane(&frame.y_plane, frame.y_stride, 3840, 4).unwrap();
-        assert!(matches!(y, Cow::Borrowed(_)));
-        assert_eq!(bpr, 3840);
-    }
-
-    #[test]
     fn transfer_uniforms_encode_pq_and_hlg() {
         assert_eq!(transfer_mode(TransferFunction::Sdr), 0);
         assert_eq!(transfer_mode(TransferFunction::Pq), 1);
@@ -5423,7 +3466,7 @@ mod tests {
             (1920, 1080),
             FitMode::Fit,
         );
-        assert_eq!((base.transfer, base.sample_mode), (0, 0));
+        assert_eq!(base.transfer, 0);
         assert_eq!(base.ref_white_nits, SDR_REFERENCE_WHITE_NITS);
 
         let pq = base.with_transfer(TransferFunction::Pq);
@@ -5434,133 +3477,6 @@ mod tests {
         assert_eq!(pq.with_peak_nits(1000.0).peak_nits, 1000.0);
         // A peak below reference white would invert the tone curve.
         assert_eq!(pq.with_peak_nits(50.0).peak_nits, SDR_REFERENCE_WHITE_NITS);
-        assert_eq!(pq.with_p010_path(P010Path::Uint16).sample_mode, 1);
-        assert_eq!(pq.with_p010_path(P010Path::Unorm16).sample_mode, 0);
-
-        // Byte layout seen by the GPU.
-        let uniform = pq.with_p010_path(P010Path::Uint16);
-        let bytes = uniform.bytes();
-        assert_eq!(bytes.len(), 112);
-        let word = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        assert_eq!([word(4), word(5), word(6), word(7)], [2, 2, 1, 1]);
-        assert_eq!(f32::from_bits(word(8)), 203.0);
-        assert_eq!(f32::from_bits(word(9)), 10000.0);
-    }
-
-    #[test]
-    fn shader_params_offsets_match_rust() {
-        use wgpu::naga;
-        let module = naga::front::wgsl::parse_str(SHADER_SOURCE).expect("WGSL parses");
-        let (_, params) = module
-            .global_variables
-            .iter()
-            .find(|(_, g)| g.name.as_deref() == Some("params"))
-            .expect("params uniform");
-        let naga::TypeInner::Struct { members, span } = &module.types[params.ty].inner else {
-            panic!("params is a struct");
-        };
-        assert_eq!(*span as usize, std::mem::size_of::<RenderParams>());
-        assert_eq!(span % 16, 0, "uniform size keeps 16-byte alignment");
-        let offset = |name: &str| {
-            members
-                .iter()
-                .find(|m| m.name.as_deref() == Some(name))
-                .unwrap_or_else(|| panic!("member {name}"))
-                .offset as usize
-        };
-        assert_eq!(
-            offset("format_mode"),
-            std::mem::offset_of!(RenderParams, format_mode)
-        );
-        assert_eq!(
-            offset("color_space"),
-            std::mem::offset_of!(RenderParams, color_space)
-        );
-        assert_eq!(
-            offset("transfer"),
-            std::mem::offset_of!(RenderParams, transfer)
-        );
-        assert_eq!(
-            offset("sample_mode"),
-            std::mem::offset_of!(RenderParams, sample_mode)
-        );
-        assert_eq!(
-            offset("ref_white_nits"),
-            std::mem::offset_of!(RenderParams, ref_white_nits)
-        );
-        assert_eq!(
-            offset("peak_nits"),
-            std::mem::offset_of!(RenderParams, peak_nits)
-        );
-        for (name, rust) in [
-            (
-                "chroma_shift_x",
-                std::mem::offset_of!(RenderParams, chroma_shift_x),
-            ),
-            (
-                "chroma_shift_y",
-                std::mem::offset_of!(RenderParams, chroma_shift_y),
-            ),
-            ("rotation", std::mem::offset_of!(RenderParams, rotation)),
-            (
-                "color_range",
-                std::mem::offset_of!(RenderParams, color_range),
-            ),
-            ("brightness", std::mem::offset_of!(RenderParams, brightness)),
-            ("contrast", std::mem::offset_of!(RenderParams, contrast)),
-            ("saturation", std::mem::offset_of!(RenderParams, saturation)),
-            ("gamma", std::mem::offset_of!(RenderParams, gamma)),
-            ("hdr_mode", std::mem::offset_of!(RenderParams, hdr_mode)),
-            ("dither_lsb", std::mem::offset_of!(RenderParams, dither_lsb)),
-            (
-                "tone_src_pq",
-                std::mem::offset_of!(RenderParams, tone_src_pq),
-            ),
-            (
-                "tone_dst_pq",
-                std::mem::offset_of!(RenderParams, tone_dst_pq),
-            ),
-        ] {
-            assert_eq!(offset(name), rust, "{name}");
-        }
-    }
-
-    #[test]
-    fn track_subtitle_and_speed_keys() {
-        let cases = [
-            (KeyCode::KeyA, PlayerCommand::NextAudioTrack),
-            (KeyCode::KeyS, PlayerCommand::NextSubtitleTrack),
-            (KeyCode::KeyV, PlayerCommand::ToggleSubtitles),
-            (KeyCode::BracketRight, PlayerCommand::SpeedUp),
-            (KeyCode::BracketLeft, PlayerCommand::SpeedDown),
-        ];
-        for (key, command) in cases {
-            assert_eq!(command_for_key(key, false), Some(command), "{key:?}");
-            // Holding a key does not cycle tracks or speeds repeatedly.
-            assert_eq!(command_for_key(key, true), None, "{key:?} repeat");
-        }
-        // Existing bindings are unchanged.
-        assert_eq!(
-            command_for_key(KeyCode::Space, false),
-            Some(PlayerCommand::TogglePause)
-        );
-        assert_eq!(command_for_key(KeyCode::KeyX, false), None);
-    }
-
-    #[test]
-    fn window_title_carries_status() {
-        assert_eq!(compose_window_title("Veylo", ""), "Veylo");
-        assert_eq!(compose_window_title("Veylo", "  \n "), "Veylo");
-        assert_eq!(
-            compose_window_title("Veylo", "00:12 / 01:45 [HEVC Main10 HDR10] | \"Hi\""),
-            "Veylo — 00:12 / 01:45 [HEVC Main10 HDR10] | \"Hi\""
-        );
-        // Multi-line subtitles stay on one title line.
-        assert_eq!(
-            compose_window_title("Veylo", "00:01 | \"One\nTwo\""),
-            "Veylo — 00:01 | \"One / Two\""
-        );
-        assert_eq!(compose_window_title("", "00:01"), "00:01");
     }
 
     #[test]
@@ -5596,26 +3512,15 @@ mod tests {
     // Offscreen GPU rendering
     // -----------------------------------------------------------------------
 
-    /// An offscreen renderer, or `None` (test skipped) without any adapter.
-    fn offscreen(width: u32, height: u32, path: Option<P010Path>) -> Option<OffscreenRenderer> {
-        match OffscreenRenderer::with_p010_path(width, height, path) {
-            Ok(renderer) => {
-                let info = renderer.adapter_info();
-                eprintln!(
-                    "offscreen: {} ({:?}, {}), P010 via {:?}",
-                    info.name,
-                    info.backend,
-                    info.driver,
-                    renderer.p010_path()
-                );
-                Some(renderer)
-            }
-            Err(e) => {
-                eprintln!("offscreen GPU test skipped: {e}");
-                None
-            }
-        }
+    /// Metal or Direct3D, drawing into a picture that is read back. (OpenGL has its own tests of this kind.)
+    #[cfg(any(windows, target_os = "macos"))]
+    fn offscreen(width: u32, height: u32) -> Offscreen {
+        Offscreen::new(width, height).expect("the graphics draw")
     }
+    #[cfg(windows)]
+    use d3d11::Offscreen;
+    #[cfg(target_os = "macos")]
+    use metal_macos::Offscreen;
 
     fn rgb_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [f64; 3] {
         let i = ((y * width + x) * 4) as usize;
@@ -5633,12 +3538,11 @@ mod tests {
 
     /// Regression: a PQ film without HDR10 metadata was toned down as if it reached 10000 nits,
     /// so 100 and 203 nits came out as 76 and 111 on Windows, macOS and X11.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn pq_without_metadata_is_not_dimmed() {
         let (w, h) = (420, 240);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let mut frame = generate_test_p010_hdr10_frame(w, h, 0);
         let mut greys = |frame: &VideoFrame| -> Vec<f64> {
             let pixels = renderer.render(frame, FitMode::Stretch).expect("render");
@@ -5653,10 +3557,11 @@ mod tests {
         assert!((bare[1] - 0.725 * 255.0).abs() <= 3.0, "{bare:?}");
     }
 
-    /// Renders the HDR10 pattern and checks tone mapping on `path`.
-    fn check_hdr10_render(path: Option<P010Path>) -> Option<Vec<u8>> {
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn gpu_tone_maps_p010_hdr10() {
         let (w, h) = (420, 240);
-        let mut renderer = offscreen(w, h, path)?;
+        let mut renderer = offscreen(w, h);
         // The pattern reaches 4000 nits and more: leave it room.
         renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         // Golden values of the legacy desaturating clip: the reference
@@ -5669,7 +3574,7 @@ mod tests {
         let pixels = renderer.render(&frame, FitMode::Stretch).expect("render");
         assert_eq!(pixels.len(), (w * h * 4) as usize);
         let params = renderer.params(FitMode::Stretch);
-        assert_eq!((params.format_mode, params.transfer), (2, 1));
+        assert_eq!((params.mode0[0], params.mode0[2]), (2, 1));
         let peak = f64::from(PQ_DEFAULT_PEAK_NITS);
 
         // Neutral luminance bars.
@@ -5743,32 +3648,20 @@ mod tests {
                 );
             }
         }
-        Some(pixels)
     }
 
-    #[test]
-    fn gpu_tone_maps_p010_hdr10() {
-        check_hdr10_render(None);
-    }
-
-    #[test]
-    fn gpu_tone_maps_p010_hdr10_on_uint16_path() {
-        check_hdr10_render(Some(P010Path::Uint16));
-    }
-
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_hdr_peak_metadata_brightens_midtones() {
         let (w, h) = (420, 240);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let frame = generate_test_p010_hdr10_frame(w, h, 0);
         let grey = |pixels: &[u8], i: u32| rgb_at(pixels, w, 35 + 70 * i, 150)[1];
         renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         let default = renderer.render(&frame, FitMode::Stretch).unwrap();
         // MaxCLL 1000: the curve only has to fit 1000 nits under SDR white.
         renderer.set_hdr_peak_nits(Some(1000.0));
-        assert_eq!(renderer.params(FitMode::Stretch).peak_nits, 1000.0);
+        assert_eq!(renderer.params(FitMode::Stretch).tone[1], 1000.0);
         let mastered = renderer.render(&frame, FitMode::Stretch).unwrap();
         for i in 1..=3 {
             assert!(grey(&mastered, i) > grey(&default, i), "bar {i} brightens");
@@ -5786,89 +3679,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gpu_p010_paths_agree() {
-        let Some(mut auto) = offscreen(64, 48, None) else {
-            return;
-        };
-        if auto.p010_path() != P010Path::Unorm16 {
-            eprintln!("adapter lacks 16-bit norm textures; Uint16 path covered elsewhere");
-            return;
-        }
-        let mut uint = offscreen(64, 48, Some(P010Path::Uint16)).expect("uint16 path");
-        // Scaled 2x and letterboxed, so the bilinear filters are compared too.
-        let frame = generate_test_p010_hdr10_frame(37, 23, 4);
-        let a = auto.render(&frame, FitMode::Fit).expect("unorm16 render");
-        let b = uint.render(&frame, FitMode::Fit).expect("uint16 render");
-        let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
-        assert!(worst <= 2, "Unorm16 and Uint16 differ by {worst}");
-    }
-
-    #[test]
-    fn embedded_p010_path_follows_device_features() {
-        let norm16 = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
-        assert_eq!(p010_path_for_device_features(norm16), P010Path::Unorm16);
-        assert_eq!(
-            p010_path_for_device_features(norm16 | wgpu::Features::DEPTH_CLIP_CONTROL),
-            P010Path::Unorm16
-        );
-        assert_eq!(
-            p010_path_for_device_features(wgpu::Features::empty()),
-            P010Path::Uint16
-        );
-        assert_eq!(
-            p010_path_for_device_features(wgpu::Features::DEPTH_CLIP_CONTROL),
-            P010Path::Uint16
-        );
-    }
-
-    /// An [`EmbeddedRenderer`] on each P010 path's device picks that path
-    /// and uploads and draws a P010 frame without validation errors.
-    #[test]
-    fn gpu_embedded_renderer_uses_device_p010_path() {
-        let Some(auto) = offscreen(64, 48, None) else {
-            return;
-        };
-        let uint = offscreen(64, 48, Some(P010Path::Uint16)).expect("uint16 path");
-        let frame = generate_test_p010_hdr10_frame(37, 23, 4);
-        for host in [&auto, &uint] {
-            let (device, queue) = (&host.core.device, &host.core.queue);
-            let mut embedded = EmbeddedRenderer::new(device, queue, OFFSCREEN_FORMAT);
-            assert_eq!(embedded.p010_path(), host.p010_path());
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            embedded.upload(&frame).expect("embedded upload");
-            let view = host
-                .target
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("embedded test"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations::default(),
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                embedded.draw(&mut pass, (64, 48), FitMode::Fit);
-            }
-            queue.submit(Some(encoder.finish()));
-            let error = block_on(scope.pop());
-            assert!(error.is_none(), "{:?}: {error:?}", host.p010_path());
-        }
-    }
-
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_decodes_p010_sdr_and_hlg() {
         let (w, h) = (80, 8);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         // 10-bit SDR BT.709 greys: black, 50%, white; and 100% red.
         let bars = [
             [64, 512, 512],
@@ -5925,12 +3740,11 @@ mod tests {
         frame
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_full_range_is_not_crushed() {
         let (w, h) = (64, 32);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let full = nv12_halves(w, h, 16, 235, crate::ColorRange::Full);
         let px = renderer.render(&full, FitMode::Stretch).unwrap();
         assert_close(
@@ -5956,14 +3770,13 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_rotation_and_settings() {
         // A 64x32 picture (dark left, bright right) turned 90 degrees fills
         // a 32x64 target with the dark half on top.
         let (w, h) = (32, 64);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let mut frame = nv12_halves(64, 32, 16, 235, crate::ColorRange::Limited);
         frame.rotation_deg = 90;
         let px = renderer.render(&frame, FitMode::Fit).unwrap();
@@ -5997,9 +3810,7 @@ mod tests {
         // Brightness lifts mid-grey; neutral settings change nothing.
         let grey = nv12_halves(64, 32, 126, 126, crate::ColorRange::Limited);
         let (gw, gh) = (64, 32);
-        let Some(mut renderer) = offscreen(gw, gh, None) else {
-            return;
-        };
+        let mut renderer = offscreen(gw, gh);
         let base = rgb_at(
             &renderer.render(&grey, FitMode::Stretch).unwrap(),
             gw,
@@ -6032,12 +3843,11 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_nv12_sdr_fast_path_unchanged() {
         let (w, h) = (700, 300);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let frame = generate_test_nv12_frame(w, h, 0);
         let pixels = renderer.render(&frame, FitMode::Stretch).unwrap();
         for (i, bar) in BARS_75.iter().enumerate() {
@@ -6197,11 +4007,6 @@ mod tests {
 
     #[test]
     fn render_params_carry_quality_and_view() {
-        assert_eq!(
-            std::mem::size_of::<RenderParams>(),
-            112,
-            "matches shader.wgsl"
-        );
         let hq = VideoRenderSettings {
             high_quality_scaling: true,
             ..Default::default()
@@ -6308,20 +4113,19 @@ mod tests {
         (0..width).map(|x| rgb_at(pixels, width, x, y)[0]).collect()
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_bicubic_keeps_flat_fields_ramps_and_edges() {
         let (w, h) = (128, 64);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         renderer.set_settings(HQ);
         // The shapes alone, without the noise of the dither.
-        renderer.core.target_depth = 16;
+        renderer.set_dithers(false);
 
         // A flat field stays exactly flat (the weights sum to 1).
         let flat = nv12_luma(32, 16, |_, _| 126);
         let px = renderer.render(&flat, FitMode::Stretch).unwrap();
-        assert_eq!(renderer.params(FitMode::Stretch).high_quality, 1);
+        assert_eq!(renderer.params(FitMode::Stretch).mode2[0], 1);
         let want = rgb_at(&px, w, 64, 32);
         for y in (0..h).step_by(3) {
             for x in 0..w {
@@ -6362,14 +4166,13 @@ mod tests {
         assert!(hq[56] < bl[56] + 0.5 && hq[71] > bl[71] - 0.5, "steeper");
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_bicubic_stays_inside_the_picture_and_covers_rgba_and_p010() {
         let (w, h) = (128, 64);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         renderer.set_settings(HQ);
-        renderer.core.target_depth = 16;
+        renderer.set_dithers(false);
         // Letterboxed grey: the picture's first and last columns are grey,
         // not darkened by the black bars or the texture edge.
         let grey = nv12_luma(32, 32, |_, _| 126);
@@ -6396,7 +4199,7 @@ mod tests {
             assert_close(rgb_at(&px, w, x, y), [200.0, 100.0, 50.0], 0.5, "flat RGBA");
         }
 
-        // P010 (the adapter's path): flat stays flat, same as bilinear.
+        // P010: flat stays flat, same as bilinear.
         let mut p010 = generate_test_p010_hdr10_frame(32, 16, 0);
         p010.transfer = TransferFunction::Sdr;
         p010.color_space = ColorSpace::Bt709;
@@ -6429,10 +4232,8 @@ mod tests {
         use crate::hwdec::pixel_buffer_macos::PixelBufferPool;
         use crate::hwdec::video_output_macos::BufferLedger;
         let (w, h) = (128, 72);
-        for path in [None, Some(P010Path::Uint16)] {
-            let Some(mut renderer) = offscreen(w, h, path) else {
-                return;
-            };
+        {
+            let mut renderer = offscreen(w, h);
             let mut pool = PixelBufferPool::default();
             let ledger = BufferLedger::shared();
             let before = ledger.counts().live;
@@ -6472,7 +4273,7 @@ mod tests {
                     .expect("the buffer itself");
                 drop(zero_copy);
                 let differing = copied.iter().zip(&imported).filter(|(a, b)| a != b).count();
-                assert_eq!(differing, 0, "picture {n} via {:?}", renderer.p010_path());
+                assert_eq!(differing, 0, "picture {n}");
             }
             drop(renderer);
             assert_eq!(ledger.counts().live, before, "buffers left behind");
@@ -6481,12 +4282,11 @@ mod tests {
 
     /// A level between two steps of the target comes out as itself on
     /// average, with neighbouring steps only.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_dither_keeps_levels_between_two_steps() {
         let (w, h) = (128, 64);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         for code in [400u16, 401, 402, 403] {
             let mut frame = generate_test_p010_hdr10_frame(32, 16, 0);
             frame.transfer = TransferFunction::Sdr;
@@ -6509,13 +4309,12 @@ mod tests {
 
     /// Drawn at a third or a quarter of its size, a picture keeps the light
     /// of its fine lines, wherever they fall.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_small_pictures_read_every_line() {
         let (w, h) = (64, 32);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
-        renderer.core.target_depth = 16;
+        let mut renderer = offscreen(w, h);
+        renderer.set_dithers(false);
         for at in 0..4 {
             let lines = nv12_luma(w * 4, h * 4, |x, _| if x % 4 == at { 235 } else { 16 });
             let px = renderer.render(&lines, FitMode::Stretch).unwrap();
@@ -6525,12 +4324,11 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_zoom_pan_and_aspect_override() {
         let (w, h) = (64, 32);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let halves = nv12_halves(w, h, 16, 235, crate::ColorRange::Limited);
         let zoomed = |pan_x| VideoRenderSettings {
             zoom: 2.0,
@@ -6565,7 +4363,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Spline, Display P3 and Oklab gamut mapping (wgpu)
+    // Spline, Display P3 and Oklab gamut mapping
     // -----------------------------------------------------------------------
 
     /// BT.2020 PQ limited-range 10-bit codes of linear BT.2020 `nits`.
@@ -6588,13 +4386,12 @@ mod tests {
         ("orange", [150.0, 60.0, 0.0]),
     ];
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_oklab_gamut_mapping_keeps_hue() {
         use hdr_reference as hr;
         let (w, h) = (80, 8);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let bars: Vec<[u16; 3]> = WIDE_COLOURS
             .iter()
             .map(|(_, n)| bt2020_pq_codes(*n))
@@ -6634,13 +4431,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_spline_brightens_midtones() {
         use hdr_reference as hr;
         let (w, h) = (420, 240);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let frame = generate_test_p010_hdr10_frame(w, h, 0);
         renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         let mut by_mode = Vec::new();
@@ -6649,11 +4445,11 @@ mod tests {
                 hdr_tone_map: mode,
                 ..VideoRenderSettings::default()
             });
-            assert_eq!(
-                renderer.params(FitMode::Stretch).hdr_mode,
-                mode.shader_mode() as u32
-            );
             let pixels = renderer.render(&frame, FitMode::Stretch).unwrap();
+            assert_eq!(
+                renderer.params(FitMode::Stretch).mode0[3],
+                mode.shader_mode()
+            );
             let levels: Vec<f64> = (0..HDR10_TEST_LUMINANCE_NITS.len() as u32)
                 .map(|i| rgb_at(&pixels, w, 35 + 70 * i, 150)[1])
                 .collect();
@@ -6692,13 +4488,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_display_p3_keeps_white_and_sdr_colour() {
         use hdr_reference as hr;
         let (w, h) = (80, 8);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let p3 = VideoRenderSettings {
             output_gamut: OutputGamut::DisplayP3,
             ..VideoRenderSettings::default()
@@ -6726,7 +4521,7 @@ mod tests {
         // HDR: neutral greys stay neutral and match the BT.709 output; the
         // P3 primaries survive on a P3 surface.
         let hdr = generate_test_p010_hdr10_frame(420, 240, 0);
-        let mut big = offscreen(420, 240, None).expect("second renderer");
+        let mut big = offscreen(420, 240);
         big.set_settings(p3);
         let on_p3 = big.render(&hdr, FitMode::Stretch).unwrap();
         big.set_settings(VideoRenderSettings::default());
@@ -6798,9 +4593,10 @@ mod tests {
         frame
     }
 
-    /// wgpu: a Dolby Vision frame with an RPU looks like the same picture
+    /// A Dolby Vision frame with an RPU looks like the same picture
     /// reshaped on the CPU ([`crate::DoviReshape::apply`]) and drawn
     /// without one, and differs from the base layer drawn as it is.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_dolby_vision_rpu_reshaping_matches_the_cpu_reshaping() {
         let patches: [[u16; 3]; 6] = [
@@ -6814,9 +4610,7 @@ mod tests {
             [350, 470, 540],
         ];
         let (w, h) = (240, 8);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         let reshape = std::sync::Arc::new(
             crate::bitstream::dovi_rpu::RpuParser::new()
                 .parse(&crate::bitstream::dovi_rpu::tests::p5_reshaping_nal())
@@ -6861,14 +4655,14 @@ mod tests {
         let got = renderer
             .render(&with_rpu, FitMode::Stretch)
             .expect("DV render");
-        assert_eq!(renderer.params(FitMode::Stretch).dovi, 1);
+        assert_eq!(renderer.params(FitMode::Stretch).mode2[3], 1);
         let want = renderer
             .render(&reshaped, FitMode::Stretch)
             .expect("CPU-reshaped render");
         let base = renderer
             .render(&plain, FitMode::Stretch)
             .expect("plain render");
-        assert_eq!(renderer.params(FitMode::Stretch).dovi, 0);
+        assert_eq!(renderer.params(FitMode::Stretch).mode2[3], 0);
         let mut moved = 0.0f64;
         for k in 0..patches.len() as u32 {
             // Centre of the patch, away from the chroma blend at its edges.
@@ -6878,7 +4672,7 @@ mod tests {
                 rgb_at(&want, w, x, 4),
                 rgb_at(&base, w, x, 4),
             );
-            eprintln!("wgpu DV patch {k}: RPU {g:?}, CPU-reshaped {r:?}, no RPU {b:?}");
+            eprintln!("DV patch {k}: RPU {g:?}, CPU-reshaped {r:?}, no RPU {b:?}");
             assert_close(g, r, 2.0, &format!("patch {k}"));
             moved = (0..3).map(|c| (g[c] - b[c]).abs()).fold(moved, f64::max);
         }
@@ -6890,15 +4684,14 @@ mod tests {
         assert_eq!(again, got);
     }
 
-    /// wgpu: neutral IPT greys come out neutral and as bright as the HDR10
+    /// Neutral IPT greys come out neutral and as bright as the HDR10
     /// grey of the same PQ signal; P / T chroma keeps its hue.
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn gpu_dolby_vision_ipt_greys_and_hues() {
         use hdr_reference as hr;
         let (w, h) = (180, 8);
-        let Some(mut renderer) = offscreen(w, h, None) else {
-            return;
-        };
+        let mut renderer = offscreen(w, h);
         // The greys reach 5900 nits.
         renderer.set_hdr_peak_nits(Some(PQ_DEFAULT_PEAK_NITS));
         let greys: Vec<[f64; 3]> = (1..=9).map(|k| [f64::from(k) / 10.0, 0.0, 0.0]).collect();
@@ -6915,7 +4708,7 @@ mod tests {
             });
             let got = renderer.render(&dv, FitMode::Stretch).expect("DV render");
             let params = renderer.params(FitMode::Stretch);
-            assert_eq!((params.color_space, params.transfer), (3, 1));
+            assert_eq!((params.mode0[1], params.mode0[2]), (3, 1));
             let want = renderer
                 .render(&hdr10, FitMode::Stretch)
                 .expect("HDR10 render");
@@ -6923,7 +4716,7 @@ mod tests {
             for (k, g) in greys.iter().enumerate() {
                 let x = 10 + 20 * k as u32;
                 let p = rgb_at(&got, w, x, 4);
-                eprintln!("wgpu DV I = {:.1}: {p:?}", g[0]);
+                eprintln!("DV I = {:.1}: {p:?}", g[0]);
                 assert!(
                     (p[0] - p[1]).abs() <= 1.0 && (p[1] - p[2]).abs() <= 1.0,
                     "I = {:.1} is tinted: {p:?}",
@@ -6942,9 +4735,7 @@ mod tests {
             [0.5, 0.0, -0.08],
         ];
         let (cw, ch) = (80, 8);
-        let Some(mut renderer) = offscreen(cw, ch, None) else {
-            return;
-        };
+        let mut renderer = offscreen(cw, ch);
         let frame = dv_ipt_bars_frame(cw, ch, &chroma);
         let pixels = renderer
             .render(&frame, FitMode::Stretch)
@@ -6954,7 +4745,7 @@ mod tests {
             let lin = gamut::apply(&gamut::BT2020_TO_BT709, hr::dv_ipt_to_bt2020_nits(*ipt));
             let want = hr::hue_deg(hr::oklab(lin.map(|v| v / 100.0), false));
             let got = hr::output_hue(p, false);
-            eprintln!("wgpu DV {ipt:?}: {p:?} hue {got:.0} (reference {want:.0})");
+            eprintln!("DV {ipt:?}: {p:?} hue {got:.0} (reference {want:.0})");
             let max = |c: [f64; 3]| (0..3).max_by(|&a, &b| c[a].total_cmp(&c[b])).unwrap();
             let min = |c: [f64; 3]| (0..3).min_by(|&a, &b| c[a].total_cmp(&c[b])).unwrap();
             match k {

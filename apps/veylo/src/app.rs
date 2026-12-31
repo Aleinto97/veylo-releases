@@ -679,7 +679,7 @@ impl Jobs {
     }
 }
 pub struct App {
-    /// Draws the video into eframe's GL context (zero-copy through EGL where it can).
+    /// Draws the video (zero-copy where it can).
     presenter: crate::presenter::VideoPresenter,
     software_ui: bool,
     auto_zoom: f32,
@@ -3352,8 +3352,7 @@ impl App {
 impl crate::shell::App for App {
     /// Windows and macOS: the interface's surface is composed with alpha over the picture's own
     /// layer (a Direct3D 11 swap chain, the system video layer), so the window clears to nothing
-    /// while that layer shows a picture and to opaque black otherwise (eframe's default is
-    /// translucent, which an opaque surface never showed).
+    /// while that layer shows a picture and to opaque black otherwise .
     #[cfg(any(windows, target_os = "macos"))]
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         if self.player.is_some() && self.presenter.under_layer_active() {
@@ -3457,10 +3456,6 @@ impl crate::shell::App for App {
     }
     /// Also called while the window is hidden, unlike `ui`.
     fn logic(&mut self, ctx: &Context, _frame: &mut crate::shell::Frame) {
-        #[cfg(wgpu)]
-        if crate::gpu::device_lost() {
-            return self.start_anew();
-        }
         #[cfg(target_os = "macos")]
         crate::links_macos::wakes(ctx);
         #[cfg(any(windows, target_os = "linux"))]
@@ -3633,12 +3628,12 @@ impl crate::shell::App for App {
     }
     /// Android, webOS: the window's pixels carry alpha since the video layer sits under it (the
     /// interface is see-through only where the player screen opens it onto the picture), so a
-    /// frame starts opaque instead of eframe's translucent default.
+    /// frame starts opaque.
     #[cfg(any(target_os = "android", feature = "webos"))]
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 1.]
     }
-    #[cfg(not(any(eframe, target_os = "android", feature = "webos")))]
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
     fn lost(&mut self) {
         self.start_anew();
     }
@@ -3648,7 +3643,7 @@ impl crate::shell::App for App {
         if let Some(ready) = self.update_ready.take() {
             crate::updater::apply_on_exit(&ready);
         }
-        // The GL renderer goes while eframe's context is still current.
+        // What draws pictures goes while the window's graphics are still there.
         self.presenter.destroy_gl();
     }
 }

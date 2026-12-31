@@ -139,7 +139,7 @@ launch "$clip"
 sleep 4
 shot 10-player
 python3 "$here/image-stats.py" "$prev" --require-video >/dev/null || fail "the player shows no video frame"
-grep -E 'Veylo profile (GL|WGPU)' "$log" | head -1 || true
+grep -E 'Veylo profile (GL|METAL)' "$log" | head -1 || true
 key Escape
 shot 11-player-closed change
 check_alive "closing the player"

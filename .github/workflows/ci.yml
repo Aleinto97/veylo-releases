@@ -7,26 +7,26 @@
 #   lint             no compiler: privacy gate, rustfmt, script syntax, pinned actions, licence set
 #   test-root        crates/core, crates/media-proxy, crates/http, crates/lang: clippy -D warnings,
 #                    unit tests
-#   test-player      crates/veylo-player: clippy (both feature sets), unit tests
+#   test-player      crates/veylo-player: clippy, unit tests
 #   test-32bit       the core crates and the player built for 32 bits (a television's word size,
 #                    which no other job runs)
 #   test-app         apps/veylo on Linux: clippy -D warnings, unit + integration tests (font
 #                    coverage, the committed seed store)
-#   check-desktop    the same player + app checks on Windows and macOS, and the renderer's tests on
-#                    Metal
+#   check-desktop    the same player + app checks on Windows and macOS, a real window of ours on both,
+#                    and the picture's renderer
 #   check-android    clippy -D warnings for aarch64-linux-android and thumbv7neon-linux-androideabi
 #   check-webos      the LG build of player and app (feature webos): clippy, and the whole player
 #                    against a stand-in for the television's pipeline
 #   package-linux    tools/release.sh -> install.sh -> the INSTALLED copy: --version, --self-test,
-#                    launch under Xvfb (both renderers) and headless Weston, the colour-bar
-#                    picture test, the renderer colour test (wgpu, OpenGL, the CPU fallback), the
+#                    launch under Xvfb and headless Weston, the colour-bar
+#                    picture test, the renderer colour test, the
 #                    scripted UI walk, the updater end to end against a local fake release
-#   package-windows  tools/release.sh -> install.ps1 -> imports, --version, --self-test, launch
-#                    (reports the renderer it got), picture test, renderer colour test (must be
-#                    Direct3D 12 on the GPU path), the update script on made-up packages, updater
+#   package-windows  tools/release.sh -> install.ps1 -> imports, --version, --self-test, launch,
+#                    picture test, renderer colour test (must be on the
+#                    picture's own layer), the update script on made-up packages, updater
 #                    end to end
 #   package-macos    tools/release.sh -> install.sh -> codesign, --version, --self-test, launch,
-#                    picture test, renderer colour test (OpenGL and Metal), veylo:// links,
+#                    picture test, renderer colour test, veylo:// links,
 #                    updater end to end
 #   android-apk      APKs through tools/release.sh; arm64/armv7 checked against the published ones
 #                    (can the new APK replace the installed app?); the x86_64 test APK for:
@@ -191,16 +191,10 @@ jobs:
           workspaces: . -> target
           shared-key: ci-player
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The app builds the player without default features; the wgpu window + veylo-play binary
-      # are the default ones. Both must stay warning-free.
-      - name: Clippy (no default features, as the app builds it)
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --lib --tests -- -D warnings
-      - name: Clippy (default features, all targets)
+      - name: Clippy (all targets)
         run: cargo clippy --manifest-path "$MANIFEST" --locked --all-targets -- -D warnings
-      - name: Clippy (the wgpu colour pipeline alone, as the desktop app builds it)
-        run: cargo clippy --manifest-path "$MANIFEST" --locked --no-default-features --features wgpu-render --lib --tests -- -D warnings
-      - name: Unit tests (no default features)
-        run: cargo test --manifest-path "$MANIFEST" --locked --no-default-features --lib
+      - name: Unit tests
+        run: cargo test --manifest-path "$MANIFEST" --locked --lib
       - name: Colour-bar finder (crates/picture-check, used by the app's picture test)
         run: |
           cargo clippy --manifest-path crates/picture-check/Cargo.toml --locked --all-targets -- -D warnings
@@ -231,7 +225,7 @@ jobs:
       - name: Core crates
         run: cargo test --locked --target "$TARGET" -p rustmedia-core -p rustmedia-media-proxy -p veylo-http -p veylo-gist
       - name: Player (no default features, as the app builds it)
-        run: cargo test --locked --target "$TARGET" -p veylo-player --no-default-features --lib
+        run: cargo test --locked --target "$TARGET" -p veylo-player --lib
 
   test-app:
     needs: changes
@@ -286,15 +280,11 @@ jobs:
           workspaces: . -> target
           shared-key: ci-check-${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Player clippy + unit tests (as the app builds it)
+      # (Among them the picture's renderer, whose colours are compared with sums made here.)
+      - name: Player clippy + unit tests
         run: |
-          cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --tests -- -D warnings
-          cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib
-      # The shaders and the decoder's own memory drawn by Metal: the renderer's tests, which the
-      # app's build of the player leaves out.
-      - name: Player GPU tests (Metal)
-        if: matrix.os == 'macos'
-        run: cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --lib -- render::tests::gpu_
+          cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --lib --tests -- -D warnings
+          cargo test --manifest-path crates/veylo-player/Cargo.toml --locked --lib
       # Files that are locked, renamed while they are open, handed to the disk: each system has its way.
       - name: Core clippy + tests (the store)
         run: |
@@ -350,7 +340,7 @@ jobs:
             echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
           } >> "$GITHUB_ENV"
       - name: Player clippy (no default features, as the app builds it)
-        run: cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --no-default-features --lib --target ${{ matrix.rust_target }} -- -D warnings
+        run: cargo clippy --manifest-path crates/veylo-player/Cargo.toml --locked --lib --target ${{ matrix.rust_target }} -- -D warnings
       - name: App clippy
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --lib --target ${{ matrix.rust_target }} -- -D warnings
 
@@ -374,12 +364,12 @@ jobs:
           shared-key: ci-check-webos
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Player clippy
-        run: cargo clippy -p veylo-player --locked --no-default-features --features webos --lib --tests -- -D warnings
+        run: cargo clippy -p veylo-player --locked --features webos --lib --tests -- -D warnings
       - name: Player tests
-        run: cargo test -p veylo-player --locked --no-default-features --features webos --lib -- --skip starfish::tests::whole
+        run: cargo test -p veylo-player --locked --features webos --lib -- --skip starfish::tests::whole
       # They run against the clock: with the machine to themselves.
       - name: Whole films on a simulated pipeline
-        run: cargo test -p veylo-player --locked --no-default-features --features webos --lib starfish::tests::whole
+        run: cargo test -p veylo-player --locked --features webos --lib starfish::tests::whole
       - name: App clippy
         run: cargo clippy -p veylo --locked --features webos-dev --all-targets -- -D warnings
       - name: App tests
@@ -453,14 +443,14 @@ jobs:
         run: |
           set -euo pipefail
           exe="$HOME/.local/bin/veylo"
-          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-x11.png" gl 0
-          xvfb-run -a -s "-screen 0 1920x1080x24 -extension GLX" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-x11-noglx.png" gl 0
+          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-x11.png" 0
+          xvfb-run -a -s "-screen 0 1920x1080x24 -extension GLX" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-x11-noglx.png" 0
       - name: Launch and colour test under headless Weston (Wayland; it draws no frame, so Veylo does)
         run: |
           set -euo pipefail
           eval "$(tools/ci/weston-headless.sh)"
           tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-wayland.png" 30
-          tools/ci/picture-test.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-colour-wayland.png" gl 0
+          tools/ci/picture-test.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-colour-wayland.png" 0
       - name: UI walk (every tab, a title, Search, Settings, the player; xdotool on Xvfb)
         if: matrix.walk
         run: |
@@ -643,19 +633,16 @@ jobs:
         run: tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos.png" 30
       - name: Picture test (colour bars reach the screen)
         run: VEYLO_REQUIRE_VIDEO=1 tools/ci/launch-check.sh "$VEYLO_EXE" "$OUT/macos-bars.png" 20 -- "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
-      # The renderer reads back its own frame and measures the six bars, on the GPU path: Metal
-      # (the default), which reads the decoder's own buffers, and OpenGL, which gets copies. The
+      # The renderer reads back its own frame and measures the six bars: Metal, from the decoder's own
+      # buffers. The
       # system video layer is off here (VEYLO_VIDEO_OUTPUT=gpu): the window server composites it,
       # so the renderer cannot read it back, and the app's own `screencapture` (no Screen Recording
       # grant) sees it at a third of its level. The launch check above captures the layer from
       # outside and finds the bars.
-      - name: Renderer colour test (Metal without a copy, OpenGL)
+      - name: Renderer colour test (Metal without a copy)
         env:
           VEYLO_VIDEO_OUTPUT: gpu
-        run: |
-          set -euo pipefail
-          VEYLO_EXPECT_ZERO_COPY=1 tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" auto 0
-          tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-gl.png" gl 0
+        run: VEYLO_EXPECT_ZERO_COPY=1 tools/ci/picture-test.sh "$VEYLO_EXE" "$OUT/macos-colour-default.png" 0
       - name: Links (veylo://, handed over by the system)
         run: tools/ci/links-macos.sh /Applications/Veylo.app
       - name: Updater end to end (local fake releases, one that starts and one that does not)
@@ -762,7 +749,7 @@ jobs:
           bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_x86_64_linux_android="$bin/x86_64-linux-android26-clang" AR_x86_64_linux_android="$bin/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
-          tests=$(cargo test --locked --no-run --target x86_64-linux-android -p veylo-player --no-default-features --lib \
+          tests=$(cargo test --locked --no-run --target x86_64-linux-android -p veylo-player --lib \
             --message-format=json | python3 -c '
           import json, sys
           for line in sys.stdin:

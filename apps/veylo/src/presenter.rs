@@ -3,13 +3,12 @@
 //! The picture is drawn by [`EglDmaBufRenderer`], the same renderer the
 //! Flutter app presents through: VA-API / V4L2 DMA-BUFs (and Android
 //! hardware buffers) are imported as EGL images and sampled in place, CPU
-//! frames are uploaded into textures. It attaches to eframe's own GL
+//! frames are uploaded into textures. It attaches to the window's own GL
 //! context as a *shared* context, so egui's GL state survives each draw.
 //!
-//! On eframe's wgpu renderer (Metal; see `gpu.rs`) the
-//! picture goes through the player's wgpu colour pipeline instead
-//! (`presenter_wgpu.rs`): CPU pictures uploaded, on Metal the decoder's
-//! read in place, the same colour handling. On Windows it has a layer of its
+//! On a Mac pictures go on the system's own video layer under the interface
+//! (`presenter_macos.rs`), and the ones it cannot show are drawn by Metal
+//! (`presenter_metal.rs`). On Windows the picture has a layer of its
 //! own under the interface (`presenter_windows.rs`).
 //!
 //! Where none of them can draw the presenter still takes frames and hands CPU pictures out as RGBA8
@@ -35,12 +34,13 @@ use veylo_player::{
     FitMode, TransferFunction, VideoFrame,
 };
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use veylo_player::render::dmabuf_egl::EglDmaBufRenderer;
 
-#[cfg(wgpu)]
-#[path = "presenter_wgpu.rs"]
-mod wgpu_path;
+/// macOS: the pictures that the system's layer cannot show, drawn by Metal.
+#[cfg(target_os = "macos")]
+#[path = "presenter_metal.rs"]
+mod metal_path;
 
 #[path = "presenter_cpu.rs"]
 mod cpu_path;
@@ -118,7 +118,7 @@ impl FallbackPicture {
 pub const FALLBACK_MAX_WIDTH: u32 = 1920;
 
 /// Whether a `GL_RENDERER` string names a software rasteriser.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub fn is_software_renderer_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
@@ -137,15 +137,15 @@ pub fn is_software_renderer_name(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // The GL renderer, pinned to the thread (and context) it was made on.
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 type Renderer = EglDmaBufRenderer;
 
-/// No EGL renderer on Windows: an empty type keeps the code paths uniform.
-#[cfg(windows)]
+/// No EGL renderer there: an empty type keeps the code paths uniform.
+#[cfg(any(windows, target_os = "macos"))]
 enum Renderer {}
 
-#[cfg(windows)]
-#[allow(clippy::unused_self)]
+#[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::unused_self, dead_code)]
 impl Renderer {
     fn render_engine_frame_to_current_fb(
         &mut self,
@@ -212,9 +212,8 @@ impl Pinned {
 
 struct Inner {
     renderer: Option<Pinned>,
-    /// The wgpu picture path (eframe's wgpu renderer).
-    #[cfg(wgpu)]
-    wgpu: Option<wgpu_path::WgpuVideo>,
+    #[cfg(target_os = "macos")]
+    metal: metal_path::MetalVideo,
     /// Why the CPU fallback draws (logged with the first fallback picture).
     fallback_reason: Option<String>,
     /// The fallback picture size last logged.
@@ -241,6 +240,7 @@ struct Inner {
 impl Inner {
     /// Draws the slot's picture over the whole current framebuffer
     /// (`vp_w` x `vp_h` at the origin), or paints it black without one.
+    #[cfg(not(target_os = "macos"))]
     fn paint(&mut self, vp_w: u32, vp_h: u32, fit: FitMode, paused: bool) {
         let Some(renderer) = self.renderer.as_mut().and_then(Pinned::on_gl_thread) else {
             return;
@@ -348,34 +348,13 @@ impl std::fmt::Debug for VideoPresenter {
 
 impl VideoPresenter {
     fn with_renderer(renderer: Option<Renderer>, software_gl: bool) -> Self {
-        Self::build(renderer, software_gl, None)
-    }
-
-    #[cfg(not(wgpu))]
-    fn build(renderer: Option<Renderer>, software_gl: bool, _wgpu: Option<()>) -> Self {
-        Self::build_inner(renderer, software_gl, false)
-    }
-
-    #[cfg(wgpu)]
-    fn build(
-        renderer: Option<Renderer>,
-        software_gl: bool,
-        wgpu: Option<wgpu_path::WgpuVideo>,
-    ) -> Self {
-        let has_wgpu = wgpu.is_some();
-        let p = Self::build_inner(renderer, software_gl, has_wgpu);
-        p.lock().wgpu = wgpu;
-        p
-    }
-
-    fn build_inner(renderer: Option<Renderer>, software_gl: bool, has_wgpu: bool) -> Self {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let dmabuf = renderer
             .as_ref()
             .is_some_and(Renderer::supports_dmabuf_import);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let dmabuf = false;
-        let has_renderer = renderer.is_some() || has_wgpu;
+        let has_renderer = renderer.is_some();
         let renderer = renderer.map(|r| Pinned {
             renderer: std::mem::ManuallyDrop::new(r),
             thread: std::thread::current().id(),
@@ -385,8 +364,8 @@ impl VideoPresenter {
             film: Arc::default(),
             inner: Arc::new(Mutex::new(Inner {
                 renderer,
-                #[cfg(wgpu)]
-                wgpu: None,
+                #[cfg(target_os = "macos")]
+                metal: metal_path::MetalVideo::default(),
                 fallback_reason: None,
                 fallback_logged: None,
                 frame: None,
@@ -414,8 +393,8 @@ impl VideoPresenter {
         }
     }
 
-    /// The presenter for the window eframe just made: on its wgpu device, or attached to its
-    /// GL context (then call from `App::new`, on the main thread, while that context is
+    /// The presenter for the window that was just made: with what the system has for pictures, or attached to its
+    /// GL context (then call from `App::new`, while that context is
     /// current), or the RGBA fallback alone. Prints one line naming the renderer.
     #[cfg(windows)]
     pub fn init(cc: &crate::shell::CreationContext<'_>) -> Self {
@@ -452,24 +431,21 @@ impl VideoPresenter {
         p.under_declined = Arc::from(declined.as_str());
         p.registered()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     pub fn init(cc: &crate::shell::CreationContext<'_>) -> Self {
-        #[cfg(wgpu)]
-        if let Some(rs) = cc.wgpu_render_state.as_ref() {
-            let video = wgpu_path::WgpuVideo::new(rs);
-            let software = video.is_software();
-            let label = video.label();
-            let profile = video.profile_line();
-            let mut p = Self::build(None, software, Some(video));
-            #[cfg(target_os = "macos")]
-            {
-                p.lock().mac = mac_path::MacOutput::on_wgpu(cc);
-            }
-            p.label = Arc::from(label.as_str());
-            p.profile = Arc::from(profile.as_str());
-            eprintln!("veylo: drawing with {label}");
+        let mut p = Self::new_unavailable();
+        let Some(graphics) = cc.graphics else {
             return p.registered();
-        }
+        };
+        p.has_renderer = true;
+        p.lock().mac = mac_path::MacOutput::new(graphics.window);
+        p.label = Arc::from(format!("Metal · {}", graphics.name).as_str());
+        p.profile = Arc::from(format!("Veylo profile METAL {}", graphics.name).as_str());
+        eprintln!("veylo: drawing with {}", p.label);
+        p.registered()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn init(cc: &crate::shell::CreationContext<'_>) -> Self {
         let Some(gl) = cc.gl.as_ref() else {
             let p = Self::new_unavailable();
             p.lock().fallback_reason = Some("the window has no GPU renderer".into());
@@ -478,11 +454,6 @@ impl VideoPresenter {
         let p = Self::init_in_current_gl(gl);
         if !p.has_renderer {
             let reason = p.lock().fallback_reason.clone().unwrap_or_default();
-            #[cfg(eframe)]
-            if crate::gpu::gl_presenter_unavailable(&cc.egui_ctx) {
-                // The window closes before its first frame and opens again on wgpu.
-                return p.registered();
-            }
             eprintln!(
                 "veylo: video uses the CPU fallback ({reason}): pictures are converted on the \
                  CPU, at most {FALLBACK_MAX_WIDTH} pixels wide, HDR tone-mapped"
@@ -508,16 +479,16 @@ impl VideoPresenter {
     }
 
     /// The `VEYLO_PROFILE` start line: `Veylo profile GL <vendor> <renderer> ...` on OpenGL,
-    /// `Veylo profile WGPU <API> <adapter> ...` on wgpu.
+    /// `Veylo profile D3D11 <adapter> ...` on Windows, `Veylo profile METAL <device>` on a Mac.
     pub fn profile_line(&self) -> &str {
         &self.profile
     }
 
-    /// Attaches to eframe's GL context. Call from `App::new` with
+    /// Attaches to the window's GL context. Call from `App::new` with
     /// `cc.gl`, on the main thread, while that context is current; all
-    /// later draws must happen on this thread (egui_glow paint callbacks
+    /// later draws must happen on this thread (paint callbacks
     /// do). Without EGL (GLX) the presenter falls back to RGBA.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     pub fn init_in_current_gl(gl: &crate::shell::Gl) -> Self {
         // SAFETY: the window's context is current.
         let [vendor, name] = unsafe { crate::shell::names(gl) };
@@ -550,22 +521,23 @@ impl VideoPresenter {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether a GPU renderer draws the picture: the EGL / CGL renderer on GL, the wgpu
-    /// pipeline on wgpu, the layer under the interface on Windows (else the RGBA fallback does).
+    /// Whether a GPU renderer draws the picture: the EGL renderer on GL, Metal, the layer under the interface on
+    /// Windows (else the RGBA fallback does).
     pub fn has_gl_renderer(&self) -> bool {
         #[cfg(windows)]
         return self.under.as_ref().is_some_and(|u| u.usable());
         #[cfg(not(windows))]
         {
-            self.has_renderer && !self.wgpu_failed()
+            self.has_renderer && !self.metal_failed()
         }
     }
 
-    /// The wgpu pipeline was refused at its first use (the RGBA fallback draws instead).
-    fn wgpu_failed(&self) -> bool {
-        #[cfg(wgpu)]
-        return self.lock().wgpu.as_ref().is_some_and(|w| w.failed);
-        #[cfg(not(wgpu))]
+    /// Metal refused to draw pictures (the RGBA fallback draws instead).
+    #[cfg_attr(windows, allow(dead_code))]
+    fn metal_failed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.lock().metal.failed;
+        #[cfg(not(target_os = "macos"))]
         false
     }
 
@@ -738,7 +710,7 @@ impl VideoPresenter {
         let synced = {
             let mut inner = self.lock();
             let inner = &mut *inner;
-            let takes_buffers = inner.wgpu.as_ref().is_some_and(|w| w.takes_buffers());
+            let takes_buffers = inner.metal.takes_buffers();
             inner.mac.sync(
                 (size.x, size.y),
                 &inner.settings,
@@ -858,7 +830,7 @@ impl VideoPresenter {
         (self.copies).store(to as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether eframe's GL is a software rasteriser (llvmpipe, ...).
+    /// Whether the window's graphics are a software rasteriser (llvmpipe, WARP).
     pub fn is_software_gl(&self) -> bool {
         self.software_gl
     }
@@ -879,10 +851,9 @@ impl VideoPresenter {
         if let Some(info) = inner.mac.draw_info(&inner.settings) {
             return info;
         }
-        #[cfg(wgpu)]
-        if let Some(w) = inner.wgpu.as_ref() {
-            return w.draw_info(&inner.settings);
-        }
+        #[cfg(target_os = "macos")]
+        return inner.metal.draw_info(&inner.settings);
+        #[cfg(not(target_os = "macos"))]
         inner
             .renderer
             .as_ref()
@@ -912,10 +883,8 @@ impl VideoPresenter {
         if let Some(p) = inner.renderer.as_mut() {
             p.renderer.set_settings(settings);
         }
-        #[cfg(wgpu)]
-        if let Some(w) = inner.wgpu.as_mut() {
-            w.set_settings(settings);
-        }
+        #[cfg(target_os = "macos")]
+        inner.metal.set_settings(settings);
     }
 
     pub fn settings(&self) -> VideoRenderSettings {
@@ -932,15 +901,6 @@ impl VideoPresenter {
         let mut inner = self.lock();
         if inner.renderer.is_some() {
             inner.warm_up = Some(transfer);
-        }
-        // One pipeline serves every transfer: build it before the first picture, on the interface's
-        // own thread. Not where a layer under the interface takes the pictures: should it refuse
-        // one, the pipeline is built then.
-        #[cfg(target_os = "macos")]
-        let layered = inner.mac.prefers_layer();
-        #[cfg(wgpu)]
-        if let Some(w) = inner.wgpu.as_mut().filter(|_| !layered) {
-            w.want_build();
         }
     }
 
@@ -968,10 +928,8 @@ impl VideoPresenter {
                 p.renderer.release_pictures();
                 inner.resting = true;
             }
-            #[cfg(wgpu)]
-            if let Some(w) = inner.wgpu.as_mut() {
-                w.clear();
-            }
+            #[cfg(target_os = "macos")]
+            inner.metal.clear();
             // The layer's picture goes too (its pixel buffer returns to the decoder).
             #[cfg(target_os = "macos")]
             let old = (inner.mac.reset(), inner.frame.take());
@@ -1044,12 +1002,8 @@ impl VideoPresenter {
             return true;
         }
         let inner = self.lock();
-        #[cfg(wgpu)]
-        if inner
-            .wgpu
-            .as_ref()
-            .is_some_and(wgpu_path::WgpuVideo::has_picture)
-        {
+        #[cfg(target_os = "macos")]
+        if inner.metal.has_picture() {
             return true;
         }
         inner.frame.is_some()
@@ -1117,7 +1071,7 @@ impl VideoPresenter {
                     }
                     mac_path::Offer::Gpu(_) => None,
                 };
-                let takes_buffers = inner.wgpu.as_ref().is_some_and(|w| w.takes_buffers());
+                let takes_buffers = inner.metal.takes_buffers();
                 (offer, stale, !takes_buffers)
             };
             drop(stale);
@@ -1165,7 +1119,7 @@ impl VideoPresenter {
         wake
     }
 
-    /// The paint callback that draws the held picture. egui_glow runs it
+    /// The paint callback that draws the held picture. The interface's painter runs it
     /// on the GL thread; the renderer draws over the **whole framebuffer**
     /// (it sets its own viewport at the origin and paints letterbox bars
     /// black), so `rect` should be the full screen rect and the callback
@@ -1177,14 +1131,17 @@ impl VideoPresenter {
         fit: FitMode,
         paused: bool,
     ) -> Option<egui::PaintCallback> {
-        if !self.has_renderer || self.wgpu_failed() {
+        if !self.has_renderer || self.metal_failed() {
             return None;
         }
-        #[cfg(wgpu)]
-        if self.lock().wgpu.is_some() {
-            return Some(wgpu_path::paint_callback(self.inner.clone(), rect, fit));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = paused;
+            Some(metal_path::paint_callback(self.inner.clone(), rect, fit))
         }
+        #[cfg(not(target_os = "macos"))]
         let inner = self.inner.clone();
+        #[cfg(not(target_os = "macos"))]
         Some(crate::shell::drawn(rect, move |info, _| {
             let [w, h] = info.screen_size_px;
             inner
@@ -1201,11 +1158,11 @@ impl VideoPresenter {
     pub fn take_fallback_rgba(&self, max_width: u32) -> Option<FallbackPicture> {
         let frame = {
             let mut inner = self.lock();
-            #[cfg(wgpu)]
-            let wgpu_draws = inner.wgpu.as_ref().is_some_and(|w| !w.failed);
-            #[cfg(not(wgpu))]
-            let wgpu_draws = false;
-            if inner.renderer.is_some() || wgpu_draws || !inner.fresh {
+            #[cfg(target_os = "macos")]
+            let metal_draws = self.has_renderer && !inner.metal.failed;
+            #[cfg(not(target_os = "macos"))]
+            let metal_draws = false;
+            if inner.renderer.is_some() || metal_draws || !inner.fresh {
                 return None;
             }
             inner.fresh = false;
@@ -1258,7 +1215,7 @@ impl VideoPresenter {
     }
 
     /// Drops the GL renderer on the GL thread while its context is current
-    /// (eframe's `App::on_exit`). Elsewhere, or never called, the renderer
+    /// (`App::on_exit`). Elsewhere, or never called, the renderer
     /// is leaked rather than freed without its context.
     pub fn destroy_gl(&self) {
         #[cfg(windows)]
@@ -1272,10 +1229,8 @@ impl VideoPresenter {
         {
             inner.mac = mac_path::MacOutput::none();
         }
-        #[cfg(wgpu)]
-        if let Some(w) = inner.wgpu.as_mut() {
-            w.destroy();
-        }
+        #[cfg(target_os = "macos")]
+        inner.metal.destroy();
         let on_thread = inner
             .renderer
             .as_ref()
@@ -1290,17 +1245,14 @@ impl VideoPresenter {
 }
 
 /// Attaches the EGL renderer to the GL context current on this thread, or says why not.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn attach_current() -> Result<Renderer, String> {
-    // SAFETY: eframe's context is current on this thread now; every later
+    // SAFETY: the window's context is current on this thread now; every later
     // GL call is confined to this thread (`Pinned`), and the renderer is
     // only dropped here with the context current (`destroy_gl`) or leaked.
-    let attached = unsafe { EglDmaBufRenderer::new_in_current_gl_context(std::ptr::null_mut()) };
-    #[cfg(target_os = "macos")]
-    let attached = attached.or_else(|_| unsafe { EglDmaBufRenderer::new_in_current_cgl_context() });
-    match attached {
+    match unsafe { EglDmaBufRenderer::new_in_current_gl_context(std::ptr::null_mut()) } {
         Ok(mut renderer) => {
-            // Shared: egui_glow's own GL state is saved and restored around
+            // Shared: the interface's own GL state is saved and restored around
             // every draw.
             renderer.set_exclusive_context(false);
             Ok(renderer)

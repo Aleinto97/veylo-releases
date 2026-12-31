@@ -119,6 +119,11 @@ impl Input {
             modifiers: self.modifiers,
         });
     }
+    /// Two fingers went apart (more than one) or together.
+    #[cfg(target_os = "macos")]
+    pub fn zoom(&mut self, by: f32) {
+        self.events.push(Event::Zoom(by));
+    }
     /// A finger on the screen, by its number. The first one is the pointer, too, until it goes.
     pub fn touch(&mut self, finger: u64, phase: TouchPhase, at: [f32; 2], force: Option<f32>) {
         self.events.push(Event::Touch {

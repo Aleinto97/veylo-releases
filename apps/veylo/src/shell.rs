@@ -1,67 +1,21 @@
-//! Where the app and its window meet: our own (`crates/window`), on a Mac eframe's.
+//! Where the app and its window (`crates/window`) meet.
 
 use std::sync::Arc;
 
-#[cfg(eframe)]
-mod own {
-    use egui_glow::glow::{self, HasContext};
+#[cfg(not(any(windows, target_os = "macos")))]
+use veylo_window::gl::is;
+use veylo_window::paint::Callback;
+pub use veylo_window::{gl::Gl, App, CreationContext, Frame};
 
-    pub use eframe::{App, CreationContext, Frame};
-    pub type Gl = glow::Context;
-
-    pub fn callback(
-        draw: impl Fn(egui::PaintCallbackInfo, &Gl) + Send + Sync + 'static,
-    ) -> egui_glow::CallbackFn {
-        egui_glow::CallbackFn::new(move |info, painter| draw(info, painter.gl()))
-    }
-    /// # Safety
-    /// The context is current.
-    pub unsafe fn names(gl: &Gl) -> [String; 2] {
-        // SAFETY: the caller's.
-        [glow::VENDOR, glow::RENDERER].map(|what| unsafe { gl.get_parameter_string(what) })
-    }
-}
-#[cfg(not(eframe))]
-mod own {
-    #[cfg(not(windows))]
-    use veylo_window::gl::is;
-    use veylo_window::paint::Callback;
-
-    pub use veylo_window::{gl::Gl, App, CreationContext, Frame};
-
-    pub fn callback(
-        draw: impl Fn(egui::PaintCallbackInfo, &Gl) + Send + Sync + 'static,
-    ) -> Callback {
-        Callback::new(move |info, painter| draw(info, painter.gl()))
-    }
-    /// # Safety
-    /// The context is current.
-    #[cfg(not(windows))]
-    pub unsafe fn names(gl: &Gl) -> [String; 2] {
-        // SAFETY: the caller's.
-        [is::VENDOR, is::RENDERER].map(|what| unsafe { gl.text(what) })
-    }
-    /// # Safety
-    /// The context is current.
-    #[cfg(any(target_os = "android", feature = "webos"))]
-    pub unsafe fn empty(gl: &Gl, at: egui::epaint::ViewportInPixels) {
-        // SAFETY: the caller's.
-        unsafe {
-            gl.enable(is::SCISSOR_TEST);
-            gl.scissor(at.left_px, at.from_bottom_px, at.width_px, at.height_px);
-            gl.color_mask(1, 1, 1, 1);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(is::COLOR_BUFFER_BIT);
-        }
-    }
-}
 /// Who made the graphics of this context, and what they are called.
 ///
 /// # Safety
 /// The context is current.
-#[cfg(not(windows))]
-pub use own::names;
-pub use own::{App, CreationContext, Frame, Gl};
+#[cfg(not(any(windows, target_os = "macos")))]
+pub unsafe fn names(gl: &Gl) -> [String; 2] {
+    // SAFETY: the caller's.
+    [is::VENDOR, is::RENDERER].map(|what| unsafe { gl.text(what) })
+}
 
 /// Something drawn with OpenGL in the midst of the interface, whose context is current then, and which sets its own
 /// ways again afterwards.
@@ -71,7 +25,7 @@ pub fn drawn(
 ) -> egui::PaintCallback {
     egui::PaintCallback {
         rect,
-        callback: Arc::new(own::callback(draw)),
+        callback: Arc::new(Callback::new(move |info, painter| draw(info, painter.gl()))),
     }
 }
 /// A hole in the window (in points, inside of it): what lies under it is seen there. (No shape can do this: they only
@@ -82,7 +36,13 @@ pub fn hole(rect: egui::Rect) -> egui::PaintCallback {
         let at = info.viewport_in_pixels();
         if at.width_px > 0 && at.height_px > 0 {
             // SAFETY: the interface's context is current while it is painted.
-            unsafe { own::empty(gl, at) };
+            unsafe {
+                gl.enable(is::SCISSOR_TEST);
+                gl.scissor(at.left_px, at.from_bottom_px, at.width_px, at.height_px);
+                gl.color_mask(1, 1, 1, 1);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(is::COLOR_BUFFER_BIT);
+            }
         }
     })
 }
