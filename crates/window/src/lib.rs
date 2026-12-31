@@ -1,6 +1,8 @@
 //! Veylo's windows: what the app and its window ask of each other, the same on every system, and what draws the
 //! interface in it.
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod due;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod egl;
@@ -82,5 +84,7 @@ impl From<&str> for Failed {
     }
 }
 
+#[cfg(target_os = "android")]
+pub use android::run;
 #[cfg(all(target_os = "linux", not(target_abi = "eabi")))]
 pub use linux::run;

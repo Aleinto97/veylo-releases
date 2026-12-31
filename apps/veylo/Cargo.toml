@@ -41,35 +41,25 @@ libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.
 veylo-picture-check = { path = "../../crates/picture-check" }
 
-# Linux and LG's televisions: our own windows and what draws the interface in them (`shell.rs`).
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux, LG's televisions and Android: our own windows and what draws the interface in them (`shell.rs`).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 veylo-window = { path = "../../crates/window" }
 # Characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
 # in provider titles and searches) come from the system's own fonts, found on demand through its font
-# fallback (fontconfig; DirectWrite, Core Text and Android's fonts.xml by eframe's `system_fonts`).
+# fallback (fontconfig, Android's fonts.xml; DirectWrite and Core Text by eframe's `system_fonts`).
 egui_system_font_provider = "0.38.1"
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "android-native-activity"] }
-egui_glow = "0.38.1"
 
 # The second renderer for the UI and the video (src/gpu.rs): eframe's wgpu painter (Direct3D 12 on
 # Windows, Metal on macOS) and the player's wgpu colour pipeline for the picture.
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # `clipboard`: the system's, for Copy (the Recovery Key, a sign-in link, diagnostics) and Ctrl/Cmd+V:
-# without it eframe copies to itself only. Android has its own (src/android.rs).
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "clipboard"] }
+# without it eframe copies to itself only.
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "wgpu", "clipboard"] }
+egui_glow = "0.38.1"
 veylo-player = { path = "../../crates/veylo-player", default-features = false, features = ["wgpu-render"] }
 # The same wgpu eframe 0.38 is built on; named here for its backends (wgpu always builds Vulkan
 # and GLES on Windows).
 wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "wgsl"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-winit = { version = "0.30", features = ["android-native-activity"] }
-# Reads the window's system bar insets (edge to edge since Android 15).
-jni = "0.22"
-# What Android tells its activity (see `Veylo_onCreate`): the version android-activity is built on.
-ndk-sys = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }

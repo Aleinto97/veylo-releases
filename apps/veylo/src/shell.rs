@@ -20,19 +20,6 @@ mod own {
         // SAFETY: the caller's.
         [glow::VENDOR, glow::RENDERER].map(|what| unsafe { gl.get_parameter_string(what) })
     }
-    /// # Safety
-    /// The context is current.
-    #[cfg(target_os = "android")]
-    pub unsafe fn empty(gl: &Gl, at: egui::epaint::ViewportInPixels) {
-        // SAFETY: the caller's.
-        unsafe {
-            gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(at.left_px, at.from_bottom_px, at.width_px, at.height_px);
-            gl.color_mask(true, true, true, true);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-        }
-    }
 }
 #[cfg(not(eframe))]
 mod own {
@@ -53,7 +40,7 @@ mod own {
     }
     /// # Safety
     /// The context is current.
-    #[cfg(feature = "webos")]
+    #[cfg(any(target_os = "android", feature = "webos"))]
     pub unsafe fn empty(gl: &Gl, at: egui::epaint::ViewportInPixels) {
         // SAFETY: the caller's.
         unsafe {

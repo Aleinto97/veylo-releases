@@ -188,13 +188,15 @@ pub struct Egl {
 pub struct Lost(pub String);
 
 impl Egl {
-    /// `fits`: which pictures (by the number the system knows them by) the window can have, the better the higher.
+    /// `is_clear`: what lies under the window is seen where nothing is drawn. `fits`: which pictures (by the number
+    /// the system knows them by) the window can have, the better the higher.
     ///
     /// # Safety
     /// `native` is a display of that platform, and outlives this.
     pub unsafe fn open(
         platform: Option<u32>,
         native: *mut c_void,
+        is_clear: bool,
         fits: &dyn Fn(i32) -> Option<u32>,
     ) -> Result<Self, String> {
         let api = Api::get()?;
@@ -220,7 +222,7 @@ impl Egl {
                 why = api.failed("no such OpenGL");
                 continue;
             }
-            for (config, visual, has_alpha) in configs(api, display, *can, fits) {
+            for (config, visual, has_alpha) in configs(api, display, *can, is_clear, fits) {
                 // SAFETY: a config of this display, and wishes that end as they should.
                 let context =
                     unsafe { (api.new_context)(display, config, null_mut(), wishes.as_ptr()) };
@@ -327,6 +329,7 @@ fn configs(
     api: &Api,
     display: Handle,
     can: c_int,
+    is_clear: bool,
     fits: &dyn Fn(i32) -> Option<u32>,
 ) -> Vec<(Handle, i32, bool)> {
     let wishes = [
@@ -368,7 +371,13 @@ fn configs(
                 of(*config, is::DEPTH) + of(*config, is::STENCIL) + of(*config, is::SAMPLES);
             let is_slow = of(*config, is::CAVEAT) == is::SLOW;
             let worth = fits(visual)?;
-            let order = (is_slow, u32::MAX - worth, alpha > 0, extra, place);
+            let order = (
+                is_slow,
+                u32::MAX - worth,
+                (alpha > 0) != is_clear,
+                extra,
+                place,
+            );
             Some((order, (*config, visual, alpha > 0)))
         })
         .collect();

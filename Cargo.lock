@@ -2721,9 +2721,7 @@ dependencies = [
  "egui_glow",
  "egui_system_font_provider",
  "embed-resource",
- "jni",
  "libc",
- "ndk-sys",
  "ring",
  "rustmedia-core",
  "rustmedia-media-proxy",
@@ -2736,7 +2734,6 @@ dependencies = [
  "veylo-window",
  "wgpu",
  "windows",
- "winit",
 ]
 
 [[package]]
