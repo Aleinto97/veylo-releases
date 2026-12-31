@@ -13574,9 +13574,8 @@ Style: Sign,Arial,20,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,10
     #[test]
     fn finishing_a_session_leaves_the_plane_pool_alone() {
         let mut b = playing_worker(1.0);
-        let _serial = crate::pool::test_serial();
-        // A large plane parked by another (newer) session; an odd size no
-        // other test asks for.
+        crate::pool::own_pool();
+        // A large plane parked by another (newer) session.
         const LEN: usize = 3_333_333;
         let plane = vec![0u8; LEN];
         let ptr = plane.as_ptr();
