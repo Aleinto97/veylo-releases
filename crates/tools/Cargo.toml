@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 ring = "0.17"
 veylo-base = { path = "../base" }
+veylo-http = { path = "../http" }

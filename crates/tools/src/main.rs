@@ -4,14 +4,18 @@
 
 mod android_names;
 mod bytes;
+mod icons;
 mod ipk;
+mod letters;
 mod look;
 mod pack;
 mod package;
 mod parts;
+mod rules;
 mod serve;
 mod sources;
 mod version;
+mod web;
 mod zip;
 
 use std::path::PathBuf;
@@ -29,6 +33,9 @@ const ALL: &[(&str, &str, Does)] = &[
     ("look", look::HOW, look::look),
     ("sources", sources::HOW, sources::check),
     ("bump", version::HOW, version::bump),
+    ("icons", icons::HOW, icons::write),
+    ("letters", letters::HOW, letters::fetch),
+    ("rules", rules::HOW, rules::test),
     ("fake-release", serve::RELEASE, serve::release),
     ("endless-film", serve::FILM, serve::film),
     (

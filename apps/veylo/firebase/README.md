@@ -2,12 +2,12 @@
 
 Sign-in and sync between a person's devices (`src/backend/account.rs`, Settings → Account) use a
 Firebase project: Authentication (email/password, Google, anonymous for a computer waiting on its
-QR code) and Firestore (`firestore.rules` here). Before the rules are published, `test_rules.py`
+QR code) and Firestore (`firestore.rules` here). Before the rules are published, `tools/do.sh rules`
 asks the service itself what they allow, without publishing anything:
 
 ```sh
 set -a && source ~/.config/veylo/firebase.env && set +a
-python3 test_rules.py && firebase deploy --only firestore:rules --project "${VEYLO_FIREBASE_PROJECT}"
+../../../tools/do.sh rules && firebase deploy --only firestore:rules --project "${VEYLO_FIREBASE_PROJECT}"
 ```
 
 They go by what the released versions write: installed copies keep syncing until they are updated.

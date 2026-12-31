@@ -1,5 +1,5 @@
 // GENERATED CODE - DO NOT MODIFY BY HAND.
-// Generated from apps/veylo/tools/lucide_icons.txt by apps/veylo/tools/gen_icons.py.
+// Generated from apps/veylo/tools/lucide_icons.txt by `tools/do.sh icons`.
 
 pub const SEARCH: Icon = Icon { prims: &[Prim::Path("m21 21l-4.34-4.34"), Prim::Circle(11.0, 11.0, 8.0)], fillable: false };
 pub const CLOSE: Icon = Icon { prims: &[Prim::Path("M18 6L6 18M6 6l12 12")], fillable: false };

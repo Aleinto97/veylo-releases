@@ -1,5 +1,5 @@
 // Lucide 24 px stroke icons (ISC License): one line per icon, its name and its SVG elements.
-// Not compiled. tools/gen_icons.py reads the lines and writes src/icons_data.rs.
+// Not compiled. `tools/do.sh icons` reads the lines and writes src/icons_data.rs.
 
 #[component] pub fn Search() -> Element { rsx! { Glyph { path { d: "m21 21l-4.34-4.34" } circle { cx: "11", cy: "11", r: "8" } } } }
 #[component] pub fn Close() -> Element { rsx! { Glyph { path { d: "M18 6L6 18M6 6l12 12" } } } }

@@ -2,7 +2,7 @@
 //!
 //!   cargo run -p veylo-base --example letters -- <folder>
 //!
-//! The folder is what `tools/letters/fetch.py` got: `UnicodeData.txt`, `DerivedBidiClass.txt` and
+//! The folder is what `tools/do.sh letters` got: `UnicodeData.txt`, `DerivedBidiClass.txt` and
 //! `BidiBrackets.txt`, and the `index-*.txt` of https://encoding.spec.whatwg.org/. How each table is laid out is
 //! said where it is read.
 use std::collections::BTreeMap;

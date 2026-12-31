@@ -3,7 +3,7 @@
 //!   cargo run --release -p veylo-base --example tongues -- <folder> <UnicodeData.txt>
 //!
 //! The folder holds a text in each language, `cs.txt` and so on, a hundred kilobytes or more: the beginnings of
-//! articles of its Wikipedia, as `tools/letters/fetch.py` gets them. Only how often letters stand side by side
+//! articles of its Wikipedia, as `tools/do.sh letters` gets them. Only how often letters stand side by side
 //! comes from them.
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
