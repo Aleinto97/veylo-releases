@@ -15,7 +15,7 @@ pub(super) struct Place {
     pub texture: usize,
     pub slice: u32,
     /// Its size and format.
-    pub shape: (u32, u32, i32),
+    pub shape: (u32, u32, u32),
     /// One of many slices: a decoder's pool. Otherwise a texture of its own.
     pub pooled: bool,
 }
