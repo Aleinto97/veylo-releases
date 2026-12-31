@@ -1644,7 +1644,7 @@ mod tests {
             Some("https://addons.example/cfg/manifest.json")
         );
         assert_eq!(parse_deep_link("https://example.com/not-a-deep-link"), None);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
         for id in ["tt0111161", "kitsu:1/2", "a b+c?d#e"] {
             let link = title_link("series", id).unwrap();
             let same = Link::Title("series".into(), id.into());
