@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Veylo app (apps/veylo: native Rust, egui) and publish it as a release of the public repo,
+# Build the Veylo app (apps/veylo: native Rust) and publish it as a release of the public repo,
 # where people install it (install.sh / install.ps1) and every installed copy (this app, the Flutter
 # app 0.14.x and the older Dioxus app) finds its update.
 #

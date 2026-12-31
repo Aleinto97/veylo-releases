@@ -1,4 +1,4 @@
-# CI for the native Rust app (apps/veylo, egui; playback through crates/veylo-player) and the core
+# CI for the native Rust app (apps/veylo; playback through crates/veylo-player) and the core
 # (crates/core, crates/media-proxy, crates/http, crates/lang). Two goals: a FAST first signal, and CATCHING BUGS before a
 # release. Every job starts as soon as `changes` has decided what a commit needs; nothing waits on
 # another platform. release.yml calls this file (`release: true`) and publishes only if it passes.
@@ -169,6 +169,8 @@ jobs:
       - run: cargo test -p veylo-http --all-features --locked
       - run: cargo clippy -p veylo-lang -p veylo-gist --all-targets --locked -- -D warnings
       - run: cargo test -p veylo-lang -p veylo-gist --locked
+      - run: cargo clippy -p veylo-base -p veylo-type -p veylo-ui -p veylo-window --all-targets --locked -- -D warnings
+      - run: cargo test -p veylo-base -p veylo-type -p veylo-ui -p veylo-window --locked
 
   test-player:
     needs: changes
@@ -223,7 +225,7 @@ jobs:
           shared-key: ci-32bit
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Core crates
-        run: cargo test --locked --target "$TARGET" -p rustmedia-core -p rustmedia-media-proxy -p veylo-http -p veylo-gist
+        run: cargo test --locked --target "$TARGET" -p rustmedia-core -p rustmedia-media-proxy -p veylo-http -p veylo-gist -p veylo-base -p veylo-type -p veylo-ui
       - name: Player (no default features, as the app builds it)
         run: cargo test --locked --target "$TARGET" -p veylo-player --lib
 
@@ -290,11 +292,12 @@ jobs:
         run: |
           cargo clippy -p rustmedia-core --locked --all-targets -- -D warnings
           cargo test -p rustmedia-core --locked
-      # On Windows a real one is opened: drawn in, read back, and told keys, letters, the mouse and new sizes.
-      - name: Window clippy + tests
+      # On Windows a real one is opened: drawn in, read back, and told keys, letters, the mouse and new sizes. And each
+      # system has typefaces of its own, found its own way.
+      - name: Window, controls and typefaces, clippy + tests
         run: |
-          cargo clippy -p veylo-window --locked --all-targets -- -D warnings
-          cargo test -p veylo-window --locked
+          cargo clippy -p veylo-window -p veylo-type -p veylo-ui --locked --all-targets -- -D warnings
+          cargo test -p veylo-window -p veylo-type -p veylo-ui --locked
       - name: App clippy (all targets)
         run: cargo clippy --manifest-path apps/veylo/Cargo.toml --locked --all-targets -- -D warnings
       - name: App tests

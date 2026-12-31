@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""egui's context has one lock, and `ctx.input(|i| ...)` and its like hold it while their closure runs:
+"""The context of crates/ui has one lock, and `ctx.input(|i| ...)` and its like hold it while their closure runs:
 a closure that asks the context anything itself waits for ever, and the window with it. Finds such
 closures in the app (no compiler does)."""
 

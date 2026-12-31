@@ -17,9 +17,6 @@ accepted = [
     "Unlicense",
     "OpenSSL",
     "CDLA-Permissive-2.0",
-    # egui's built-in fallback fonts (epaint_default_fonts): Noto Emoji and Ubuntu-Light.
-    "OFL-1.1",
-    "Ubuntu-font-1.0",
 ]
 # Every platform a release ships the app for.
 targets = [
