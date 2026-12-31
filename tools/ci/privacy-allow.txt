@@ -1,4 +1,4 @@
-# Exceptions for tools/ci/privacy-gate.py: `<path glob> <regex matching the found text>`.
+# Exceptions for `tools/do.sh sources private`: `<path glob> <regex matching the found text>`.
 # Keep each one narrow (one file, the exact values) and say why.
 
 # Unit-test fixtures for the app's own "is this a LAN address?" and redaction checks: made-up,
@@ -8,6 +8,7 @@ apps/veylo/src/backend/mod.rs ^(192\.168\.1\.5|10\.0\.0\.1|192\.168\.300\.2|100\
 apps/veylo/src/playback/fallback.rs ^10\.0\.0\.2$
 crates/media-proxy/src/lib.rs ^10\.0\.0\.1$
 # The release privacy check's own tests (crates/tools) feed it made-up LAN addresses and folders.
+crates/tools/src/sources/private.rs ^10\.0\.0\.11?$
 crates/tools/src/package/secrets.rs ^(192\.168\.1\.2|10\.11\.12\.13|172\.16\.31\.32|10\.1\.2\.3|10\.0\.0\.1|192\.168\.300\.2|/home/someone/|C:\\\\Users\\\\someone\\)$
 # Crate authors' contact addresses inside the generated licence notices (cargo-about).
 licenses/THIRD_PARTY_RUST.html @

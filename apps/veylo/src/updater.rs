@@ -206,7 +206,7 @@ pub fn newer(latest: &str, current: &str) -> bool {
 
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// CI's stand-in for GitHub (`VEYLO_UPDATE_FEED`, see `tools/ci/fake-release.py`): honoured only
+/// CI's stand-in for GitHub (`VEYLO_UPDATE_FEED`, see `tools/do.sh fake-release`): honoured only
 /// as an http(s) URL on this machine's loopback, so it can never send an update elsewhere.
 fn feed() -> Option<&'static str> {
     static FEED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

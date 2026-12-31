@@ -5,9 +5,13 @@
 mod android_names;
 mod bytes;
 mod ipk;
+mod look;
 mod pack;
 mod package;
 mod parts;
+mod serve;
+mod sources;
+mod version;
 mod zip;
 
 use std::path::PathBuf;
@@ -22,6 +26,11 @@ const ALL: &[(&str, &str, Does)] = &[
     ("check", package::HOW, package::check),
     ("ipk", ipk::HOW, ipk::make),
     ("part", parts::HOW, parts::run),
+    ("look", look::HOW, look::look),
+    ("sources", sources::HOW, sources::check),
+    ("bump", version::HOW, version::bump),
+    ("fake-release", serve::RELEASE, serve::release),
+    ("endless-film", serve::FILM, serve::film),
     (
         "android-names",
         "<api-versions.xml> <folder>…   every part of Android the sources name is there, and since when they say",

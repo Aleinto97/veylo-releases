@@ -58,19 +58,19 @@ case "$(uname -s)" in
         fi ;;
 esac
 echo "Veylo ran for ${seconds}s; screenshot: $shot"
-# Judge a smaller copy: the stats script is plain Python and a Retina capture is large.
+# A smaller copy is judged: a Retina capture is large.
 small="$data/small.png"
 if command -v sips >/dev/null; then sips -Z 960 "$shot" --out "$small" >/dev/null
 elif command -v magick >/dev/null; then magick "$shot" -resize 960x960 PNG24:"$small"
 elif command -v convert >/dev/null; then convert "$shot" -resize 960x960 PNG24:"$small"
 else cp "$shot" "$small"; fi
 # Without network Home is a dark page with text and no artwork: that is still the app drawing.
-if ! python3 "$here/image-stats.py" "$small" --require-picture; then
-    python3 "$here/image-stats.py" "$small" --require-ui >/dev/null || fail "The screenshot shows no picture"
+if ! bash "$here/../do.sh" look "$small" --require-picture; then
+    bash "$here/../do.sh" look "$small" --require-ui >/dev/null || fail "The screenshot shows no picture"
     echo "::notice::The screenshot shows the interface without artwork (no network at that moment?)"
 fi
 if [ "${VEYLO_REQUIRE_VIDEO:-0}" = 1 ]; then
     # The window need not fill the screen: 5 % of it strongly coloured (the player without video
     # is near 0 %; a 1280x800 window of bars on a 4K screen measured 11 %).
-    python3 "$here/image-stats.py" "$small" --require-video --min-saturated 0.05 || fail "The screenshot shows no video picture (colour bars)"
+    bash "$here/../do.sh" look "$small" --require-video --min-saturated 0.05 || fail "The screenshot shows no video picture (colour bars)"
 fi

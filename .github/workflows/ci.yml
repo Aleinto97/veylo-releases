@@ -138,11 +138,9 @@ jobs:
           status=0
           cargo fmt --all --check || status=1
           exit $status
-      - name: Privacy gate, script syntax, pinned actions, licence set, tools' own tests
+      - name: Privacy gate, script syntax, pinned actions, licence set
         if: "!cancelled()"
-        run: |
-          python3 -m pip install --quiet --disable-pip-version-check pyyaml 2>/dev/null || true
-          tools/ci/static-checks.sh
+        run: tools/ci/static-checks.sh
 
   test-root:
     needs: changes
@@ -581,6 +579,8 @@ jobs:
       # Last: it replaces the installed copy.
       - name: Updater end to end (local fake releases, one that starts and one that does not)
         shell: pwsh
+        env:
+          VEYLO_TOOLS: ${{ github.workspace }}\target\tools\veylo-tools.exe
         run: ./tools/ci/update-e2e.ps1 -Exe $env:VEYLO_EXE -Zip dist/veylo-windows-x64.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -752,14 +752,10 @@ jobs:
           export CC_x86_64_linux_android="$bin/x86_64-linux-android26-clang" AR_x86_64_linux_android="$bin/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
           tests=$(cargo test --locked --no-run --target x86_64-linux-android -p veylo-player --lib \
-            --message-format=json | python3 -c '
-          import json, sys
-          for line in sys.stdin:
-              told = json.loads(line)
-              if told.get("reason") == "compiler-artifact" and told["profile"]["test"] and told.get("executable"):
-                  print(told["executable"])
-          ')
+            --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test).executable // empty')
           "$bin/llvm-strip" -o apk-out/player-tests "$tests"
+          # What looks at the screenshots, and the made-up release.
+          cp target/tools/veylo-tools apk-out/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: matrix.abi == 'x86_64-test'
         with:
@@ -869,13 +865,8 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS" | python3 -c '
-          import json, sys
-          needs = json.load(sys.stdin)
-          bad = {name: job["result"] for name, job in needs.items() if job["result"] not in ("success", "skipped")}
-          for name, job in sorted(needs.items()):
-              print(name + ": " + job["result"])
-          if bad or needs["changes"]["result"] != "success":
-              print("::error::Failed or cancelled: " + ", ".join(sorted(bad)))
-              sys.exit(1)
-          '
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
+          bad=$(jq -r '[to_entries[] | select(.value.result | IN("success", "skipped") | not).key] | join(", ")' <<<"$RESULTS")
+          if [ -n "$bad" ] || [ "$(jq -r .changes.result <<<"$RESULTS")" != success ]; then
+            echo "::error::Failed or cancelled: $bad"; exit 1
+          fi

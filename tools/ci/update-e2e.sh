@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The updater, end to end, on the INSTALLED Linux or macOS copy: local fake "latest releases" served
-# by tools/ci/fake-release.py, which `veylo --update-now` finds, downloads, checks (signature and
+# by a made-up release (tools/do.sh fake-release), which `veylo --update-now` finds, downloads, checks (signature and
 # SHA-256) and puts in place the way the Update button does. Two of them:
 #
 #   1. the same package one patch version up: it must be in place, running, and the old copy gone;
@@ -70,7 +70,7 @@ make_package() {
 # Serves version $1 and has the installed copy update itself to it.
 update_to() {
     : >"$work/server.out"
-    python3 "$here/fake-release.py" --tag "v$1" "$work/serve-$1/$name" >"$work/server.out" 2>"$work/server.log" &
+    bash "$here/../do.sh" fake-release --tag "v$1" "$work/serve-$1/$name" >"$work/server.out" 2>"$work/server.log" &
     server=$!
     for _ in $(seq 1 100); do grep -q '^port=' "$work/server.out" 2>/dev/null && break; sleep 0.1; done
     local port key code=0 upid
