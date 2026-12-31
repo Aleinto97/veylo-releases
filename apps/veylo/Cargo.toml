@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.40.0"
+version = "0.41.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -17,21 +17,14 @@ crate-type = ["rlib"]
 [features]
 # LG televisions (webOS): the television's own SDL2 window and media pipeline, opened at run time
 # (src/webos.rs). Runs on a computer with SDL2 too, without the video layer.
-webos = ["veylo-player/webos", "dep:egui_system_font_provider"]
+webos = ["veylo-player/webos"]
 
 # Test builds of it only: a folder on the television takes key presses and gives screenshots.
 webos-dev = ["webos"]
 
 [dependencies]
-# What eframe adds to its own window for `system_fonts`.
-egui_system_font_provider = { version = "0.38.1", optional = true }
-# `system_fonts`: characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew,
-# Thai, Devanagari... in provider titles and searches) come from the system's own fonts, found on
-# demand through its font fallback (fontconfig, DirectWrite, Core Text, Android's fonts.xml).
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "x11", "wayland", "android-native-activity"] }
 # Emoji glyphs (the add-ons' language flags, ★, 💾) are no longer among egui's default fonts.
 egui = { version = "0.38.1", features = ["monochrome_emoji_fonts"] }
-egui_glow = "0.38.1"
 veylo-player = { path = "../../crates/veylo-player", default-features = false }
 rustmedia-core = { path = "../../crates/core" }
 # The same one-byte source check the Android app uses before Play (debrid clips, header scoping).
@@ -47,21 +40,30 @@ ring = "0.17"
 libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.
 veylo-picture-check = { path = "../../crates/picture-check" }
+
+# Linux and LG's televisions: our own windows and what draws the interface in them (`shell.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+veylo-window = { path = "../../crates/window" }
+# Characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
+# in provider titles and searches) come from the system's own fonts, found on demand through its font
+# fallback (fontconfig; DirectWrite, Core Text and Android's fonts.xml by eframe's `system_fonts`).
+egui_system_font_provider = "0.38.1"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "android-native-activity"] }
+egui_glow = "0.38.1"
+
 # The second renderer for the UI and the video (src/gpu.rs): eframe's wgpu painter (Direct3D 12 on
-# Windows, Vulkan on Linux X11, Metal on macOS) and the player's wgpu colour pipeline for the
-# picture. Android keeps the GLES / EGL zero-copy path only, so its library carries no wgpu.
-[target.'cfg(not(target_os = "android"))'.dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu"] }
+# Windows, Metal on macOS) and the player's wgpu colour pipeline for the picture.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# `clipboard`: the system's, for Copy (the Recovery Key, a sign-in link, diagnostics) and Ctrl/Cmd+V:
+# without it eframe copies to itself only. Android has its own (src/android.rs).
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "clipboard"] }
 veylo-player = { path = "../../crates/veylo-player", default-features = false, features = ["wgpu-render"] }
 # The same wgpu eframe 0.38 is built on; named here for its backends (wgpu always builds Vulkan
-# and GLES on Linux and Windows).
+# and GLES on Windows).
 wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "wgsl"] }
-# The system's clipboard, for Copy (the Recovery Key, a sign-in link, diagnostics) and Ctrl/Cmd+V:
-# without it eframe copies to itself only. Android has its own (src/android.rs), a television none.
-[target.'cfg(not(any(target_os = "android", all(target_os = "linux", target_abi = "eabi"))))'.dependencies.eframe]
-version = "0.38.1"
-default-features = false
-features = ["clipboard"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "0.30", features = ["android-native-activity"] }
 # Reads the window's system bar insets (edge to edge since Android 15).

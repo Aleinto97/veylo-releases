@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 
-use eframe::egui;
 use veylo_player::audio::AudioDspSettings;
 use veylo_player::demux::StreamHints;
 use veylo_player::engine::EngineConfig;

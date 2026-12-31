@@ -16,7 +16,7 @@ Open a local film by dropping it onto the window, entering its path in Settings,
 cargo run --release --locked -- assets/colour-bars.mp4
 ```
 
-On Linux it needs a working X11 or Wayland session. The renderer needs a graphics driver with Vulkan, Direct3D 12, Metal or OpenGL 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. No codec library is needed: where the hardware does not decode MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), VC-1 (Windows Media Video 9), H.264, HEVC, VP8, VP9 or AV1, Veylo does it itself. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
+On Linux it needs a working X11 or Wayland session. The renderer needs a graphics driver with Direct3D 12, Metal or OpenGL 3.3 / ES 3 (see Rendering). On Linux, VA-API and an accessible render node enable hardware decoding. No codec library is needed: where the hardware does not decode MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), VC-1 (Windows Media Video 9), H.264, HEVC, VP8, VP9 or AV1, Veylo does it itself. The application keeps the earlier clients' data format and location (the `veylo-dx` folders). Set VEYLO_DX_DATA to a new directory before launch for a separate library.
 
 ## Find a film
 
@@ -35,18 +35,17 @@ Hardware decoding is enabled by default. The player requests VA-API on Linux, Me
 
 ## Rendering
 
-The interface and the picture are drawn by the GPU on every platform, by one of two renderers (`src/gpu.rs`):
+The interface and the picture are drawn by the GPU on every platform. On Linux and LG televisions the window is Veylo's own (`crates/window`); elsewhere it is eframe's, with one of two renderers (`src/gpu.rs`):
 
 | Platform | Default | Picture path |
 | --- | --- | --- |
 | Windows | wgpu on Direct3D 12 | a Direct3D 11 layer of its own under the interface: the decoder's textures drawn in place, HDR10 when the display is in HDR; else planes uploaded to GPU textures |
-| Linux, X11 | wgpu on Vulkan | decoded planes uploaded to GPU textures |
-| Linux, Wayland | OpenGL (EGL) | VA-API pictures imported in place (DMA-BUF, no copy) |
+| Linux, Wayland and X11 | OpenGL (EGL) | VA-API pictures imported in place (DMA-BUF, no copy) |
 | macOS | wgpu on Metal | a system video layer under the interface shows VideoToolbox's pixel buffers, HDR where the screen has headroom; what it cannot take is drawn on Metal from the same memory. OpenGL as the fallback |
 | Android, Android TV | OpenGL ES (EGL) | the display's own video layer under the interface, or MediaCodec pictures imported in place (hardware buffers, no copy) |
 | LG televisions | OpenGL ES (SDL2) | the television's media pipeline decodes and shows the film under the interface |
 
-If the default renderer cannot start, the other one opens in the same process. Only when the GPU refuses the video pipeline are pictures converted on the CPU (at most 1920 pixels wide); the app says so on stderr. `VEYLO_RENDERER=wgpu|gl|auto` forces a renderer, and wgpu's own `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` work as documented by wgpu. `VEYLO_PROFILE=1` prints the adapter in use and how many times the interface was redrawn (an idle window is not redrawn).
+On Windows and macOS the other renderer opens in the same process if the default one cannot start. Only when the GPU refuses the video pipeline are pictures converted on the CPU (at most 1920 pixels wide); the app says so on stderr. There `VEYLO_RENDERER=wgpu|gl|auto` forces a renderer, and wgpu's own `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` work as documented by wgpu. `VEYLO_PROFILE=1` prints the adapter in use and how many times the interface was redrawn (an idle window is not redrawn). `VEYLO_OWN_FRAME=1` shows Veylo's own title bar on a Wayland desktop that would draw one (GNOME's does not).
 
 `VEYLO_PICTURE_TEST=<out.png>` with the colour-bar clip has the renderer read back its own frame, measures the six bars and exits 0 when the colours are right; CI runs it on every desktop platform (`tools/ci/picture-test.sh`).
 

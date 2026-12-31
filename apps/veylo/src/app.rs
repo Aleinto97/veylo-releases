@@ -883,7 +883,7 @@ pub struct App {
 }
 impl App {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        cc: &crate::shell::CreationContext<'_>,
         presenter: crate::presenter::VideoPresenter,
     ) -> Self {
         #[cfg(any(windows, target_os = "linux"))]
@@ -3301,7 +3301,7 @@ impl App {
         }
     }
 }
-impl eframe::App for App {
+impl crate::shell::App for App {
     /// Windows and macOS: the interface's surface is composed with alpha over the picture's own
     /// layer (a Direct3D 11 swap chain, the system video layer), so the window clears to nothing
     /// while that layer shows a picture and to opaque black otherwise (eframe's default is
@@ -3408,8 +3408,8 @@ impl eframe::App for App {
         }
     }
     /// Also called while the window is hidden, unlike `ui`.
-    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        #[cfg(not(target_os = "android"))]
+    fn logic(&mut self, ctx: &Context, _frame: &mut crate::shell::Frame) {
+        #[cfg(wgpu)]
         if crate::gpu::device_lost() {
             return self.start_anew();
         }
@@ -3441,7 +3441,7 @@ impl eframe::App for App {
             self.player_action(action);
         }
     }
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut crate::shell::Frame) {
         let ctx = &root.ctx().clone();
         let start = self.profile.as_ref().map(|_| Instant::now());
         // The video layer under the UI follows the window and the screen before anything is
@@ -3589,7 +3589,11 @@ impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0., 0., 0., 1.]
     }
-    fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+    #[cfg(not(any(eframe, feature = "webos")))]
+    fn lost(&mut self) {
+        self.start_anew();
+    }
+    fn on_exit(&mut self, _gl: Option<&crate::shell::Gl>) {
         self.leave();
         #[cfg(not(target_os = "android"))]
         if let Some(ready) = self.update_ready.take() {
@@ -3602,7 +3606,7 @@ impl eframe::App for App {
 impl App {
     /// The graphics driver was replaced or fell over: Veylo starts anew, on the page of the film
     /// that was on.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", feature = "webos")))]
     fn start_anew(&mut self) {
         let on = self.launch.take().filter(|_| self.player.is_some());
         let (mut link, mut file) = (None, None);

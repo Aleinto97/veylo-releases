@@ -1,0 +1,18 @@
+[package]
+name = "veylo-window"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Veylo's windows: what the app and a window ask of each other, and what draws the interface"
+
+[lints]
+workspace = true
+
+[dependencies]
+egui = { version = "0.38.1", default-features = false }
+veylo-base = { path = "../base" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

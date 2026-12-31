@@ -30,9 +30,7 @@ mod playback;
 mod player;
 mod player_log;
 mod presenter;
-/// Android and LG televisions: the interface's window onto the video layer under it.
-#[cfg(any(target_os = "android", feature = "webos"))]
-mod presenter_android;
+mod shell;
 mod tracks;
 mod updater;
 /// The video layer under the interface (direct-to-display output): geometry and pacing.
@@ -252,7 +250,10 @@ pub fn run() {
         }
         links_macos::listen();
     }
+    #[cfg(eframe)]
     launch(Default::default());
+    #[cfg(not(eframe))]
+    launch();
 }
 #[cfg(not(target_os = "android"))]
 fn keep_launch_link(link: addons::Link) {
@@ -265,7 +266,7 @@ fn keep_launch_link(link: addons::Link) {
 const LINK_KEPT: &str = "VEYLO_LINK";
 /// Starts Veylo anew in this one's place, with a link or a file to open: the graphics device it
 /// drew with is gone, and no window can be opened again in this process.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", feature = "webos")))]
 pub(crate) fn start_anew(link: Option<String>, file: Option<std::path::PathBuf>) {
     /// So often in a row already.
     const TIMES: &str = "VEYLO_ANEW";
@@ -358,42 +359,100 @@ thread_local! {
     /// The test on this thread runs as a television.
     pub(crate) static TEST_TV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-#[cfg_attr(
-    feature = "webos",
-    allow(unused_mut, unused_variables, unused_assignments)
-)]
-fn launch(mut opts: eframe::NativeOptions) {
+/// What every start begins with. False: there is nothing to start.
+fn ready() -> bool {
     player_log::listen();
     if backend::init().is_err() {
         eprintln!("Could not open the Veylo store");
         start_failed(tr!("Veylo could not open its data folder."), None);
+        return false;
+    }
+    true
+}
+/// Veylo's own picture, for its window.
+#[cfg(not(feature = "webos"))]
+fn icon() -> Option<veylo_player::pictures::Picture> {
+    let icon = include_bytes!("../../../branding/veylo-icon.png");
+    veylo_player::pictures::read(icon, |size, _| size)
+}
+/// Why there is no window.
+#[cfg(not(feature = "webos"))]
+fn no_window() -> &'static str {
+    tr!(
+        "Veylo could not open its window: this computer's graphics driver could not start \
+         the graphics Veylo draws with. Installing the latest graphics driver from the \
+         maker of the graphics card (Intel, AMD or NVIDIA) usually fixes this."
+    )
+}
+#[cfg(not(eframe))]
+fn launch() {
+    if !ready() {
+        return;
+    }
+    let create: veylo_window::Create<'_> = Box::new(|cc| {
+        gpu::on_gl(&cc.egui_ctx);
+        // (Letters that the app's own typefaces lack are the system's.)
+        let others = egui_system_font_provider::SystemFontProvider::new();
+        cc.egui_ctx.add_font_provider(std::sync::Arc::new(others));
+        let presenter = presenter::VideoPresenter::init(cc);
+        Ok(picture_test::wrap(app::App::new(cc, presenter)))
+    });
+    #[cfg(feature = "webos")]
+    if let Err(e) = webos::run(create) {
+        start_failed(tr!("Veylo could not open its window."), Some(&e));
+    }
+    #[cfg(not(feature = "webos"))]
+    {
+        let icon = icon().map(|icon| veylo_window::Icon {
+            wide: icon.wide as u32,
+            high: icon.high as u32,
+            points: icon.with_four().bytes,
+        });
+        let look = veylo_window::Look {
+            title: "Veylo".into(),
+            // The Wayland app id and X11 class: install.sh's desktop file says StartupWMClass=veylo.
+            id: "veylo".into(),
+            size: SIZE,
+            least: LEAST,
+            icon,
+        };
+        gpu::started();
+        match veylo_window::run(&look, create) {
+            Ok(()) => picture_test::exit_if_done(),
+            Err(veylo_window::Failed::None(why)) => {
+                eprintln!("Could not create the native GPU window");
+                start_failed(no_window(), Some(&why));
+            }
+            // (The app has seen to it already. Or: logged out, or the desktop fell over, and there is nobody to
+            // say anything to.)
+            Err(veylo_window::Failed::Lost(why) | veylo_window::Failed::Gone(why)) => {
+                eprintln!("veylo: {why}");
+            }
+        }
+    }
+}
+/// How large the window is when it opens, and the least it can be, in points.
+#[cfg(not(feature = "webos"))]
+const SIZE: [f32; 2] = [1280., 820.];
+#[cfg(not(feature = "webos"))]
+const LEAST: [f32; 2] = [320., 400.];
+#[cfg(eframe)]
+fn launch(mut opts: eframe::NativeOptions) {
+    if !ready() {
         return;
     }
     opts.viewport = egui::ViewportBuilder::default()
         .with_title("Veylo")
-        // The Wayland app id and X11 class: install.sh's desktop file says StartupWMClass=veylo.
         .with_app_id("veylo")
-        .with_inner_size([1280., 820.])
-        .with_min_inner_size([320., 400.]);
-    let icon = include_bytes!("../../../branding/veylo-icon.png");
-    if let Some(icon) = veylo_player::pictures::read(icon, |size, _| size) {
+        .with_inner_size(SIZE)
+        .with_min_inner_size(LEAST);
+    if let Some(icon) = icon() {
         opts.viewport = opts.viewport.with_icon(egui::IconData {
             width: icon.wide as u32,
             height: icon.high as u32,
             rgba: icon.with_four().bytes,
         });
     }
-    #[cfg(feature = "webos")]
-    if let Err(e) =
-        webos::run(|cc| picture_test::wrap(app::App::new(cc, presenter::VideoPresenter::init(cc))))
-    {
-        start_failed(tr!("Veylo could not open its window."), Some(&e));
-    }
-    #[cfg(not(feature = "webos"))]
-    launch_eframe(opts);
-}
-#[cfg(not(feature = "webos"))]
-fn launch_eframe(mut opts: eframe::NativeOptions) {
     // The starting point only: gpu::run_native picks the renderer for this platform
     // (VEYLO_RENDERER overrides it) and falls back to the other one when the first cannot start.
     opts.renderer = eframe::Renderer::Glow;
@@ -410,14 +469,7 @@ fn launch_eframe(mut opts: eframe::NativeOptions) {
         }),
     ) {
         eprintln!("Could not create the native GPU window");
-        start_failed(
-            tr!(
-                "Veylo could not open its window: this computer's graphics driver could not start \
-                 the graphics Veylo draws with. Installing the latest graphics driver from the \
-                 maker of the graphics card (Intel, AMD or NVIDIA) usually fixes this."
-            ),
-            Some(&e.to_string()),
-        );
+        start_failed(no_window(), Some(&e.to_string()));
     }
 }
 /// Veylo cannot start: say why on stderr (and logcat), and where whoever started it from an icon sees

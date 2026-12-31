@@ -57,7 +57,7 @@ const SCREEN_TRIES: u32 = 10;
 static RESULT: AtomicI32 = AtomicI32::new(-1);
 
 /// The app, wrapped when `VEYLO_PICTURE_TEST` is set.
-pub fn wrap(app: crate::app::App) -> Box<dyn eframe::App> {
+pub fn wrap(app: crate::app::App) -> Box<dyn crate::shell::App> {
     match std::env::var_os("VEYLO_PICTURE_TEST") {
         Some(path) if !path.is_empty() => Box::new(PictureTest {
             app,
@@ -109,12 +109,12 @@ struct PictureTest {
     tolerance: u8,
 }
 
-impl eframe::App for PictureTest {
+impl crate::shell::App for PictureTest {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.app.raw_input_hook(ctx, raw_input);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut crate::shell::Frame) {
         self.app.ui(ui, frame);
         let ctx = &ui.ctx().clone();
         let shot = self.shot.lock().unwrap().take();
@@ -182,7 +182,7 @@ impl eframe::App for PictureTest {
         }
     }
 
-    fn on_exit(&mut self, gl: Option<&egui_glow::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&crate::shell::Gl>) {
         self.app.on_exit(gl);
     }
 }

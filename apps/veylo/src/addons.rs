@@ -770,7 +770,7 @@ pub fn parse_deep_link(raw: &str) -> Option<Link> {
 }
 
 /// The link to a title's page, as [`parse_deep_link`] takes it.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", feature = "webos")))]
 pub fn title_link(kind: &str, id: &str) -> Option<String> {
     let mut page = veylo_base::url::Url::parse("https://page.invalid").ok()?;
     page.push_steps(["detail", kind, id]);
@@ -1644,7 +1644,7 @@ mod tests {
             Some("https://addons.example/cfg/manifest.json")
         );
         assert_eq!(parse_deep_link("https://example.com/not-a-deep-link"), None);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", feature = "webos")))]
         for id in ["tt0111161", "kitsu:1/2", "a b+c?d#e"] {
             let link = title_link("series", id).unwrap();
             let same = Link::Title("series".into(), id.into());

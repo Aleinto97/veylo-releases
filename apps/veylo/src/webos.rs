@@ -1,9 +1,9 @@
 //! LG televisions (webOS): the window, the remote and the event loop.
 //!
-//! winit speaks a Wayland shell webOS does not have, so eframe cannot open a window there. The
+//! webOS has a Wayland shell of its own, which nobody else speaks. The
 //! television's own SDL2 can, and knows the rest too: the Magic Remote, the on-screen keyboard and
 //! the hole in the window behind which the video plays. It is opened at run time; the app itself is
-//! the same `eframe::App` as everywhere, driven from here.
+//! the same as everywhere, driven from here.
 //!
 //! On a computer with SDL2 the same loop runs in a plain window (feature `webos`), without the
 //! television's video layer.
@@ -12,14 +12,14 @@ pub mod awake;
 pub mod luna;
 pub mod set;
 
-use egui_glow::glow::{self, HasContext};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use veylo_base::library::Library;
 use veylo_player::hwdec::starfish;
+use veylo_window::{due::Due, gl::is, gl::Gl, stage::Stage, Create};
 
 // ---------------------------------------------------------------------------
 // SDL2, as far as it is needed
@@ -422,44 +422,22 @@ fn modifiers(bits: u16) -> egui::Modifiers {
 // ---------------------------------------------------------------------------
 // When to draw
 
-/// When the next frame is due, told from any thread.
+/// Rung by whoever wants a frame sooner than the loop knows. (SDL has no way to be woken.)
 #[derive(Default)]
-struct Due {
-    at: Mutex<Option<Instant>>,
-    changed: Condvar,
+struct Bell {
+    rings: Mutex<bool>,
+    rung: Condvar,
 }
-
-impl Due {
-    fn after(&self, delay: Duration) {
-        let Some(at) = Instant::now().checked_add(delay) else {
-            return;
-        };
-        let mut due = self.at.lock().unwrap_or_else(|p| p.into_inner());
-        if due.is_none_or(|d| at < d) {
-            *due = Some(at);
-            self.changed.notify_one();
-        }
+impl Bell {
+    fn ring(&self) {
+        *self.rings.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.rung.notify_one();
     }
-
-    /// Whether a frame is due; it is taken then, and what asks from now on is for the next one.
-    fn take(&self) -> bool {
-        let mut due = self.at.lock().unwrap_or_else(|p| p.into_inner());
-        let now = due.is_some_and(|d| d <= Instant::now());
-        if now {
-            *due = None;
-        }
-        now
-    }
-
-    /// Waits for the next frame's time, at most `limit` (events are only seen by asking).
-    fn wait(&self, limit: Duration) {
-        let due = self.at.lock().unwrap_or_else(|p| p.into_inner());
-        let left = due.map_or(limit, |d| {
-            d.saturating_duration_since(Instant::now()).min(limit)
-        });
-        if !left.is_zero() {
-            let _ = self.changed.wait_timeout(due, left);
-        }
+    /// Waits for it, at most so long.
+    fn wait(&self, time: Duration) {
+        let rings = self.rings.lock().unwrap_or_else(|p| p.into_inner());
+        let waited = self.rung.wait_timeout_while(rings, time, |rings| !*rings);
+        *waited.unwrap_or_else(|p| p.into_inner()).0 = false;
     }
 }
 
@@ -826,53 +804,33 @@ impl Input {
 }
 
 /// Opens the window and runs the app until it is left. An error means no window.
-pub fn run(
-    create: impl FnOnce(&eframe::CreationContext<'_>) -> Box<dyn eframe::App>,
-) -> Result<(), String> {
+pub fn run(create: Create<'_>) -> Result<(), String> {
     let window = Window::open()?;
     let sdl = Arc::clone(&window.sdl);
-    // SAFETY: the context is current on this thread and outlives `gl` and all that hold it.
-    let gl = Arc::new(unsafe {
-        glow::Context::from_loader_function(|name| {
-            CString::new(name).map_or(std::ptr::null(), |n| (sdl.proc_address)(n.as_ptr()).cast())
-        })
-    });
-    // SAFETY: plain queries on the current context.
-    let (version, renderer) = unsafe {
-        (
-            gl.get_parameter_string(glow::VERSION),
-            gl.get_parameter_string(glow::RENDERER),
-        )
-    };
+    // SAFETY: the context is current on this thread and outlives `gl` and all that hold it, and SDL
+    // finds its functions.
+    let gl = unsafe { Gl::find(&|name| (sdl.proc_address)(name.as_ptr()).cast()) };
+    let gl = Arc::new(gl?);
+    // SAFETY: the context is current.
+    let [version, renderer] = [is::VERSION, is::RENDERER].map(|what| unsafe { gl.text(what) });
     let (size, logical) = window.size();
     log_line(&format!(
         "window {size:?} ({logical:?}), {version} on {renderer}"
     ));
     open_video_window(&sdl);
     set::ask();
-    let mut painter =
-        egui_glow::Painter::new(Arc::clone(&gl), "", None, false).map_err(|e| e.to_string())?;
-
-    let ctx = egui::Context::default();
-    ctx.add_font_provider(Arc::new(
-        egui_system_font_provider::SystemFontProvider::new(),
-    ));
-    static DUE: OnceLock<Arc<Due>> = OnceLock::new();
-    let due = Arc::clone(DUE.get_or_init(Default::default));
-    let asked = Arc::clone(&due);
-    ctx.set_request_repaint_callback(move |info| asked.after(info.delay));
-    let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
-    cc.gl = Some(Arc::clone(&gl));
-    crate::gpu::on_gl(&ctx);
-    let mut app = create(&cc);
-    let mut frame = eframe::Frame::_new_kittest();
+    let bell = Arc::new(Bell::default());
+    let rings = Arc::clone(&bell);
+    let due = Arc::new(Due::new(move || rings.ring()));
+    // SAFETY: as above; it is asked for nothing on any other thread.
+    let mut stage = unsafe { Stage::new(&gl, Arc::clone(&due), false, create)? };
+    let ctx = stage.ctx().clone();
 
     let began = Instant::now();
     let mut input = Input::default();
     let mut typing = false;
     let mut focused = true;
     let mut first = true;
-    due.after(Duration::ZERO);
     // One frame after the other, until Veylo is closed.
     let mut run = || 'app: loop {
         let (size, logical) = window.size();
@@ -898,7 +856,7 @@ pub fn run(
                 Seen::Foreground if away() => {
                     log_line("back on the screen");
                     AWAY.store(false, Ordering::Relaxed);
-                    due.after(Duration::ZERO);
+                    due.now();
                 }
                 Seen::Focus(on) => focused = on,
                 _ => {}
@@ -906,12 +864,12 @@ pub fn run(
             let ppp = ctx.pixels_per_point();
             input.take(&seen, size[0] as f32 / logical[0] as f32 / ppp);
             if !input.events.is_empty() {
-                due.after(Duration::ZERO);
+                due.now();
             }
         }
         #[cfg(feature = "webos-dev")]
         if dev::commands(&mut input, &ctx) {
-            due.after(Duration::ZERO);
+            due.now();
         }
         if away() && !leaving {
             input.events.clear();
@@ -920,14 +878,14 @@ pub fn run(
             continue;
         }
         if !leaving && !due.take() {
-            due.wait(EVENTS_EVERY);
+            let left = due.left().unwrap_or(EVENTS_EVERY);
+            bell.wait(left.min(EVENTS_EVERY));
             continue;
         }
         let zoom = ctx.zoom_factor();
         let points = egui::vec2(size[0] as f32, size[1] as f32) / zoom;
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
-            max_texture_side: Some(painter.max_texture_side()),
             time: Some(began.elapsed().as_secs_f64()),
             events: std::mem::take(&mut input.events),
             focused,
@@ -938,19 +896,9 @@ pub fn run(
         viewport.fullscreen = Some(true);
         viewport.focused = Some(focused);
         viewport.inner_rect = raw.screen_rect;
-        app.raw_input_hook(&ctx, &mut raw);
-        let mut out = ctx.run_ui(raw, |ui| {
-            app.logic(ui.ctx(), &mut frame);
-            app.ui(ui, &mut frame);
-        });
-        app.output_hook(&ctx, &mut out);
-        let mut close = false;
-        for view in out.viewport_output.values() {
-            close |= view.commands.contains(&egui::ViewportCommand::Close);
-            due.after(view.repaint_delay);
-        }
+        let wishes = stage.show(raw, size);
         // The television's keyboard comes up for a text field and goes with it.
-        let wants_text = out.platform_output.ime.is_some();
+        let wants_text = wishes.output.ime.is_some();
         if wants_text != typing {
             typing = wants_text;
             // SAFETY: plain calls on the interface thread.
@@ -962,16 +910,8 @@ pub fn run(
                 }
             }
         }
-        let shapes = ctx.tessellate(out.shapes, out.pixels_per_point);
-        painter.clear(size, app.clear_color(&ctx.global_style().visuals));
-        painter.paint_and_update_textures(
-            size,
-            out.pixels_per_point,
-            &shapes,
-            &mut out.textures_delta,
-        );
         #[cfg(feature = "webos-dev")]
-        dev::screenshot(&painter, size);
+        dev::screenshot(stage.painter(), size);
         if leaving {
             // Nobody sees this frame, and a hidden window's swap may never come back.
             starfish::release_for_background();
@@ -985,7 +925,7 @@ pub fn run(
                 began.elapsed().as_millis()
             ));
         }
-        if close {
+        if wishes.closes() {
             break;
         }
     };
@@ -1002,7 +942,7 @@ pub fn run(
         // What is queued is written; the app itself is asked nothing any more.
         let _ = catch_unwind(|| crate::backend::save_before_the_end(Duration::from_secs(2)));
     } else {
-        app.on_exit(Some(&gl));
+        stage.close();
     }
     log_line("closed");
     leave(i32::from(fell_over))
@@ -1025,6 +965,7 @@ pub fn leave(status: i32) -> ! {
 #[cfg(feature = "webos-dev")]
 mod dev {
     use super::*;
+    use veylo_window::paint::Painter;
 
     pub const DIR: &str = "/media/developer/temp/veylo-dev";
     static SHOT: Mutex<Option<String>> = Mutex::new(None);
@@ -1100,11 +1041,12 @@ mod dev {
         OPEN.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
-    pub fn screenshot(painter: &egui_glow::Painter, size: [u32; 2]) {
+    pub fn screenshot(painter: &Painter, size: [u32; 2]) {
         let Some(name) = SHOT.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };
-        let picture = painter.read_screen_rgba(size);
+        // SAFETY: the window's context is current, and the frame was just drawn.
+        let picture = unsafe { painter.read(size) };
         let bytes: Vec<u8> = picture.pixels().iter().flat_map(|c| c.to_array()).collect();
         let path = std::path::Path::new(DIR).join(format!("{name}.png"));
         std::thread::spawn(move || {
@@ -1304,16 +1246,5 @@ mod tests {
         assert_eq!((from.x, from.y, from.w, from.h), (498, 0, 2844, 1600));
         assert_eq!(clipped((0, 0), [0, 0, 1920, 1080], screen), None);
         assert_eq!(clipped((1920, 1080), [2000, 0, 100, 100], screen), None);
-    }
-
-    #[test]
-    fn a_frame_is_due_once() {
-        let due = Due::default();
-        assert!(!due.take());
-        due.after(Duration::from_secs(60));
-        assert!(!due.take());
-        due.after(Duration::ZERO);
-        assert!(due.take());
-        assert!(!due.take(), "taken");
     }
 }

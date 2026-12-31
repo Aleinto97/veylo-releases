@@ -88,9 +88,6 @@ env:
   ANDROID_PLATFORM: android-36
   VEYLO_SIGN: "0"
   VEYLO_PUBLISH: "0"
-  # The app's switch to its other GPU backend, as NAME=value. On Linux X11 the default is wgpu
-  # (Vulkan), so the second launch check runs OpenGL.
-  ALT_BACKEND: VEYLO_RENDERER=gl
 jobs:
   changes:
     runs-on: ubuntu-24.04
@@ -398,13 +395,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build, launch and UI-walk dependencies
-        # To run it: Mesa's software GL/EGL and Vulkan, the X and Wayland client
-        # libraries winit/glutin open at run time, Xvfb, headless Weston, xdotool and ImageMagick.
+        # To run it: Mesa's software EGL, the X and Wayland client libraries that are opened at run
+        # time (crates/window), Xvfb, headless Weston, xdotool and ImageMagick.
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" pkg-config libarchive-tools \
             xvfb x11-utils xdotool imagemagick weston libgl1-mesa-dri libegl1 libegl-mesa0 libgles2 \
-            mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 \
-            libx11-xcb1 libwayland-client0 libwayland-egl1 libwayland-cursor0
+            libx11-6 libxcursor1 libxrandr2 libxi6 libxkbcommon0 libwayland-client0 libwayland-egl1 \
+            libwayland-cursor0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
         with:
           toolchain: stable
@@ -446,26 +443,19 @@ jobs:
             tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-bars.png" 20 -- \
             "$GITHUB_WORKSPACE/apps/veylo/assets/colour-bars.mp4"
       # The renderer reads back its own frame and measures the six bars (tools/ci/picture-test.sh):
-      # wgpu on Vulkan (lavapipe), OpenGL through GLX (no EGL there: the CPU fallback draws the
-      # picture), and OpenGL through EGL (Xvfb without GLX: the real GLES presenter).
-      - name: Renderer colour test (wgpu, OpenGL + CPU fallback, OpenGL on EGL)
+      # in a window of an X server (with GLX and without) and of a Wayland compositor.
+      - name: Renderer colour test (X11)
         run: |
           set -euo pipefail
           exe="$HOME/.local/bin/veylo"
-          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-default.png" auto 0
-          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-wgpu.png" wgpu 0
-          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-gl-cpu.png" gl 1
-          xvfb-run -a -s "-screen 0 1920x1080x24 -extension GLX" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-gl-egl.png" gl 0
-      - name: Launch under headless Weston (Wayland)
+          xvfb-run -a -s "-screen 0 1920x1080x24" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-x11.png" gl 0
+          xvfb-run -a -s "-screen 0 1920x1080x24 -extension GLX" tools/ci/picture-test.sh "$exe" "$OUT/linux-${{ matrix.arch }}-colour-x11-noglx.png" gl 0
+      - name: Launch and colour test under headless Weston (Wayland; it draws no frame, so Veylo does)
         run: |
           set -euo pipefail
           eval "$(tools/ci/weston-headless.sh)"
           tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-wayland.png" 30
-      - name: Launch with the other GPU backend
-        run: |
-          if [ -z "$ALT_BACKEND" ]; then echo "::notice::No second GPU backend to try yet."; exit 0; fi
-          env "$ALT_BACKEND" xvfb-run -a -s "-screen 0 1280x800x24" \
-            tools/ci/launch-check.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-alt-backend.png" 30
+          tools/ci/picture-test.sh "$HOME/.local/bin/veylo" "$OUT/linux-${{ matrix.arch }}-colour-wayland.png" gl 0
       - name: UI walk (every tab, a title, Search, Settings, the player; xdotool on Xvfb)
         if: matrix.walk
         run: |
