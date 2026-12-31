@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cuts the typefaces of the app out of the variable fonts they come from.
 
-egui cannot set the weight of a variable font, and the whole fonts are ten times as large as what
+Veylo does not set the weight of a variable font, and the whole fonts are ten times as large as what
 the app writes with them. What is kept: Latin with all its accents (also of the names and the
 subtitles of films), punctuation, and the arrows and signs the interface uses.
 

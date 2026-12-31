@@ -8,7 +8,7 @@
 //!
 //! Characters that only take part in matching provider text and are never drawn by the app are
 //! listed in `NOT_DRAWN`, each with the file that uses them and why.
-use egui::epaint::text::{FontData, FontDefinitions, FontFamily, FontId, Fonts};
+use egui::text::{FontData, FontDefinitions, FontFamily, FontId, Fonts};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -282,7 +282,7 @@ fn app_fonts() -> (Fonts, Vec<String>) {
     for (n, name) in names.iter().enumerate() {
         chain.insert(n, name.clone());
     }
-    (Fonts::new(Default::default(), defs), names)
+    (Fonts::new(2048, defs), names)
 }
 
 #[test]

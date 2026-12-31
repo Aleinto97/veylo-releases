@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use egui::{
     pos2, vec2, Event, ImeEvent, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton,
-    Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, Vec2, ViewportId, ViewportInfo,
+    Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, Vec2, ViewportInfo,
 };
 
 /// A key that went down or up.
@@ -270,10 +270,8 @@ impl Input {
             (points.x > 0.0 && points.y > 0.0).then(|| Rect::from_min_size(Pos2::ZERO, points));
         viewport.native_pixels_per_point = Some(own);
         viewport.focused = Some(self.is_focused);
-        viewport.inner_rect = viewport.inner_rect.or(screen);
         RawInput {
-            viewport_id: ViewportId::ROOT,
-            viewports: std::iter::once((ViewportId::ROOT, viewport)).collect(),
+            viewport,
             screen_rect: screen,
             time: Some(self.began.elapsed().as_secs_f64()),
             events: std::mem::take(&mut self.events),

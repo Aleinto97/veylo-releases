@@ -893,18 +893,19 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
         }
         let zoom = ctx.zoom_factor();
         let points = egui::vec2(size[0] as f32, size[1] as f32) / zoom;
-        let mut raw = egui::RawInput {
+        let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(began.elapsed().as_secs_f64()),
             events: std::mem::take(&mut input.events),
             focused,
+            viewport: egui::ViewportInfo {
+                native_pixels_per_point: Some(1.0),
+                fullscreen: Some(true),
+                focused: Some(focused),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
-        viewport.native_pixels_per_point = Some(1.0);
-        viewport.fullscreen = Some(true);
-        viewport.focused = Some(focused);
-        viewport.inner_rect = raw.screen_rect;
         let wishes = stage.show(raw, size);
         // The television's keyboard comes up for a text field and goes with it.
         let wants_text = wishes.output.ime.is_some();

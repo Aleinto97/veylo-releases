@@ -292,9 +292,8 @@ impl App {
     }
     /// Something over the page has the remote: a menu, the sources sheet, the trailer
     /// theatre, the shortcuts or an add-on link's dialog.
-    pub(in crate::app) fn tv_overlay(&self, ctx: &Context) -> bool {
-        egui::Popup::is_any_open(ctx)
-            || self.sources.is_some()
+    pub(in crate::app) fn tv_overlay(&self) -> bool {
+        self.sources.is_some()
             || self.tv.choice.is_some()
             || self.tv.menu.is_some()
             || self.tv.confirm.is_some()

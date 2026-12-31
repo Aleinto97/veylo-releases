@@ -438,7 +438,7 @@ impl App {
                 None => {}
             }
             let mut shift = 0;
-            if !crate::is_tv() && !self.covered(ui.ctx()) && !ui.memory(|m| m.focused().is_some()) {
+            if !crate::is_tv() && !self.covered() && !ui.memory(|m| m.focused().is_some()) {
                 ui.input_mut(|i| {
                     if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
                         shift = 1;
@@ -2439,7 +2439,7 @@ impl App {
             && self.duel.slot.is_none()
             && self.sources.is_none()
             && !self.shortcuts_open
-            && !(egui::Popup::is_any_open(ui.ctx()) || ui.memory(|m| m.focused().is_some()))
+            && ui.memory(|m| m.focused().is_none())
         {
             // One press, one vote: a key held down does not go on voting.
             ui.input_mut(|i| {

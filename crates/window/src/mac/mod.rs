@@ -508,20 +508,8 @@ impl Hand {
         let name = match icon {
             Icon::PointingHand => c"pointingHandCursor",
             Icon::Text => c"IBeamCursor",
-            Icon::VerticalText => c"IBeamCursorForVerticalLayout",
-            Icon::Crosshair | Icon::Cell => c"crosshairCursor",
-            Icon::Grab | Icon::Move | Icon::AllScroll => c"openHandCursor",
-            Icon::Grabbing => c"closedHandCursor",
-            Icon::NotAllowed | Icon::NoDrop => c"operationNotAllowedCursor",
-            Icon::Copy => c"dragCopyCursor",
-            Icon::Alias => c"dragLinkCursor",
-            Icon::ContextMenu => c"contextualMenuCursor",
-            Icon::ResizeHorizontal | Icon::ResizeColumn | Icon::ResizeEast | Icon::ResizeWest => {
-                c"resizeLeftRightCursor"
-            }
-            Icon::ResizeVertical | Icon::ResizeRow | Icon::ResizeNorth | Icon::ResizeSouth => {
-                c"resizeUpDownCursor"
-            }
+            Icon::ResizeEast | Icon::ResizeWest => c"resizeLeftRightCursor",
+            Icon::ResizeNorth | Icon::ResizeSouth => c"resizeUpDownCursor",
             _ => c"arrowCursor",
         };
         // SAFETY: one of the system's own.

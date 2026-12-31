@@ -63,8 +63,7 @@ pub(super) fn brand_mark(p: &Painter, rect: Rect, ink: C) {
     const STEPS: usize = 24;
     let (r_in, r_out) = (220.0 - 24.0, 220.0 + 24.0);
     let mut mesh = egui::Mesh::default();
-    mesh.reserve_vertices((STEPS + 1) * 2);
-    mesh.reserve_triangles(STEPS * 2);
+
     for i in 0..=STEPS {
         let a = std::f32::consts::PI * (i as f32 / STEPS as f32);
         let (ca, sa) = (a.cos(), a.sin());
@@ -364,8 +363,7 @@ fn room(room: &Room) -> egui::Mesh {
     let xs: Vec<f32> = (0..=cols).map(|i| i as f32 / cols as f32).collect();
     let ys: Vec<f32> = (0..=rows).map(|i| i as f32 / rows as f32).collect();
     let mut mesh = egui::Mesh::default();
-    mesh.reserve_vertices(xs.len() * ys.len());
-    mesh.reserve_triangles(cols * rows * 2);
+
     for &y in &ys {
         for &x in &xs {
             let p = at(x, y);
@@ -485,7 +483,7 @@ impl App {
             ui.interact(
                 nav.union(lead),
                 Id::unique("header-background"),
-                Sense::click().difference(Sense::focusable_noninteractive()),
+                Sense::CLICK,
             );
         }
         // Scrolled, nothing may read through behind the controls: there is no backdrop blur
@@ -705,10 +703,10 @@ impl App {
         let screen = ui.max_rect();
         // The status bar, cutout and gesture bar over an edge-to-edge window (zero on desktop).
         let bars = system_insets(&ctx);
-        let menu = egui::Popup::is_any_open(&ctx);
+
         // An add-on link's dialog answers Escape itself (see `addon_link`).
         let link_open = self.addon_link.is_some();
-        if !menu && !link_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if !link_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             if self.shortcuts_open {
                 self.shortcuts_open = false;
             } else if self.in_full.take().is_some() {
@@ -766,7 +764,7 @@ impl App {
         let typing = ctx.text_edit_focused();
         self.typed = typing;
         // `?` toggles the Shortcuts modal.
-        if (self.shortcuts_open || !self.covered(&ctx))
+        if (self.shortcuts_open || !self.covered())
             && !typing
             && ctx.input_mut(|i| {
                 let hit = i.consume_key(Modifiers::SHIFT, Key::Questionmark)
@@ -783,7 +781,7 @@ impl App {
         {
             self.shortcuts_open = !self.shortcuts_open;
         }
-        if !self.covered(&ctx) {
+        if !self.covered() {
             // Ctrl+1..4 switch top-level tabs directly.
             let tab_jump = ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::COMMAND, Key::Num1) {
@@ -802,7 +800,7 @@ impl App {
                 self.go(page);
             }
         }
-        if !self.covered(&ctx)
+        if !self.covered()
             && ctx.input_mut(|i| {
                 i.consume_key(Modifiers::COMMAND, Key::K)
                     || (!typing && i.consume_key(Modifiers::NONE, Key::Slash))
@@ -819,7 +817,7 @@ impl App {
         // Title Details single-letter shortcuts: P (Play/Resume), L (Like), D (Dislike),
         // S (Save), W (Watched), O (Choose source).
         if let Some(m) = self.detail.clone() {
-            if !self.covered(&ctx) && !typing && !self.opening {
+            if !self.covered() && !typing && !self.opening {
                 // (A key held down is one press: it would take its own mark back again.)
                 let key = ctx.input_mut(|i| {
                     let pressed = |i: &InputState, k: Key| {
@@ -1003,7 +1001,7 @@ impl App {
                 link(self.page)
             },
         ));
-        let covered = self.covered(&ctx) || crate::is_tv() && self.tv_overlay(&ctx);
+        let covered = self.covered() || crate::is_tv() && self.tv_overlay();
         if !covered && tvnav::step(&ctx, bar) == Some(tvnav::Step::Out) {
             self.tv.settings.leave(&ctx);
         }
@@ -1121,7 +1119,7 @@ impl App {
         // Library are the Channels screen (see `tv_home`, `tv_spine`).
         let tv = crate::is_tv();
         let unit = tv_home::unit(&ctx);
-        let overlay = self.tv_overlay(&ctx);
+        let overlay = self.tv_overlay();
         if tv {
             if !self.tv.hinted {
                 self.tv.hinted = true;
@@ -1272,9 +1270,8 @@ impl App {
         }
     }
     /// Something stands over the page and has the keys.
-    pub(super) fn covered(&self, ctx: &Context) -> bool {
-        egui::Popup::is_any_open(ctx)
-            || self.shortcuts_open
+    pub(super) fn covered(&self) -> bool {
+        self.shortcuts_open
             || self.in_full.is_some()
             || self.addon_link.is_some()
             || self.sources.is_some()
@@ -1334,7 +1331,7 @@ impl App {
             .show(&mut child, |ui| {
                 ui.set_width(ui.available_width());
                 tvnav::page_layer(&ctx, ui.layer_id());
-                if turn != 0. && !self.covered(&ctx) {
+                if turn != 0. && !self.covered() {
                     ui.scroll_with_delta(vec2(0., turn * body.height() * 0.85));
                 }
                 if !picture {

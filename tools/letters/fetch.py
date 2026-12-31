@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Gets what the tables of crates/base/src/letters/ are made from:
+"""Gets what the tables of crates/base/src/letters/ and of crates/type/src/signs.rs are made from:
 
-    python3 tools/letters/fetch.py FOLDER
+    python3 tools/letters/fetch.py FOLDER            (or, for the last line alone: FOLDER tables)
     cargo run --release -p veylo-base --example letters -- FOLDER
     cargo run --release -p veylo-base --example tongues -- FOLDER/texts FOLDER/UnicodeData.txt
+    cargo run --release -p veylo-type --example signs -- FOLDER
 
 Unicode's own tables, WHATWG's indexes, and in 33 languages the beginnings of articles of its Wikipedia, in which
 only pairs of letters are counted. Wikipedia lets nobody hurry: this takes an hour. What is there already stays."""
@@ -46,12 +47,15 @@ def texts(language):
 def main():
     folder = pathlib.Path(sys.argv[1])
     (folder / "texts").mkdir(parents=True, exist_ok=True)
-    files = {"UnicodeData.txt": "UnicodeData.txt", "BidiBrackets.txt": "BidiBrackets.txt",
-             "DerivedBidiClass.txt": "extracted/DerivedBidiClass.txt"}
-    for name, url in [(name, UNICODE + path) for name, path in files.items()] + [
+    files = """UnicodeData BidiBrackets BidiMirroring extracted/DerivedBidiClass Scripts ArabicShaping
+        IndicSyllabicCategory IndicPositionalCategory auxiliary/GraphemeBreakProperty emoji/emoji-data
+        DerivedCoreProperties CompositionExclusions PropertyValueAliases""".split()
+    for name, url in [(path.split("/")[-1] + ".txt", f"{UNICODE}{path}.txt") for path in files] + [
             (f"index-{page}.txt", f"{INDEXES}{page}.txt") for page in PAGES]:
         if not (folder / name).exists():
             (folder / name).write_bytes(get(url))
+    if sys.argv[2:] == ["tables"]:
+        return
     for language in LANGUAGES:
         path = folder / "texts" / f"{language}.txt"
         if not path.exists():

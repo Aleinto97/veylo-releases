@@ -2020,8 +2020,7 @@ impl App {
                 se: 0,
             })
             .inner_margin(Margin::ZERO);
-        let area =
-            Modal::default_area(Id::unique("sources")).anchor(Align2::CENTER_BOTTOM, Vec2::ZERO);
+
         // The sheet hangs from the screen's bottom edge: its last row keeps clear of a gesture bar.
         let foot = system_insets(ctx).bottom;
         let silence = self.silence();
@@ -2030,8 +2029,7 @@ impl App {
         let mut close = false;
         let mut ask_again = false;
         let mut chosen = None;
-        let modal = Modal::new(Id::unique("sources"))
-            .area(area)
+        let modal = Modal::new(Id::unique("sources"), Align2::CENTER_BOTTOM)
             .frame(frame)
             .backdrop_color(C::from_black_alpha(158))
             .show(ctx, |ui| {

@@ -369,6 +369,17 @@ fn icon() -> Option<veylo_player::pictures::Picture> {
     let icon = include_bytes!("../../../branding/veylo-icon.png");
     veylo_player::pictures::read(icon, |size, _| size)
 }
+/// The photograph of an emoji.
+fn photo(png: &[u8]) -> Option<(usize, usize, Vec<[u8; 4]>)> {
+    let its = veylo_player::pictures::read(png, |size, _| size)?;
+    let points = match its.parts {
+        4 => its.bytes.as_chunks::<4>().0.to_vec(),
+        _ => (its.bytes.as_chunks::<3>().0.iter())
+            .map(|[r, g, b]| [*r, *g, *b, 255])
+            .collect(),
+    };
+    Some((its.wide, its.high, points))
+}
 /// Why there is no window.
 #[cfg(not(feature = "webos"))]
 fn no_window() -> &'static str {
@@ -385,8 +396,12 @@ fn launch() {
     let create: veylo_window::Create<'_> = Box::new(|cc| {
         gpu::profile::install(&cc.egui_ctx);
         // (Letters that the app's own typefaces lack are the system's.)
-        let others = egui_system_font_provider::SystemFontProvider::new();
-        cc.egui_ctx.add_font_provider(std::sync::Arc::new(others));
+        cc.egui_ctx.set_other_fonts(egui::text::Others {
+            system: std::sync::Arc::new(veylo_type::system::System::new(
+                system::language().as_deref().unwrap_or("en"),
+            )),
+            read_png: photo,
+        });
         let presenter = presenter::VideoPresenter::init(cc);
         Ok(picture_test::wrap(app::App::new(cc, presenter)))
     });
@@ -524,17 +539,14 @@ fn message_box(text: &str) {
     }
 }
 
-/// One frame of a headless egui for the tests; the frame's texture changes, which no renderer
-/// takes here, are let go (egui asserts that every change is handled).
+/// One frame that nobody sees, for the tests.
 #[cfg(test)]
 pub(crate) fn run_headless(
     ctx: &egui::Context,
     input: egui::RawInput,
     ui: impl FnMut(&mut egui::Ui),
 ) -> egui::FullOutput {
-    let mut out = ctx.run_ui(input, ui);
-    out.textures_delta.clear();
-    out
+    ctx.run_ui(input, ui)
 }
 
 #[cfg(test)]

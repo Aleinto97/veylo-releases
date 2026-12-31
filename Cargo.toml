@@ -11,11 +11,13 @@ members = [
     "crates/lang",
     "crates/media-proxy",
     "crates/picture-check",
+    "crates/type",
+    "crates/ui",
     "crates/veylo-player",
     "crates/window",
 ]
 # The fuzz targets (cargo-fuzz, own workspace).
-exclude = ["crates/base/fuzz", "crates/core/fuzz", "crates/http/fuzz", "crates/veylo-player/fuzz"]
+exclude = ["crates/base/fuzz", "crates/core/fuzz", "crates/http/fuzz", "crates/type/fuzz", "crates/veylo-player/fuzz"]
 
 [workspace.package]
 license = "MIT"

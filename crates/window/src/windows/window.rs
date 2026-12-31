@@ -1074,17 +1074,11 @@ fn cursor(icon: CursorIcon) -> u16 {
     match icon {
         Icon::None => 0,
         Icon::PointingHand => 32649,
-        Icon::Text | Icon::VerticalText => 32513,
-        Icon::Wait => 32514,
-        Icon::Progress => 32650,
-        Icon::Crosshair | Icon::Cell => 32515,
-        Icon::Help => 32651,
-        Icon::Move | Icon::AllScroll | Icon::Grab | Icon::Grabbing => 32646,
-        Icon::NotAllowed | Icon::NoDrop => 32648,
-        Icon::ResizeHorizontal | Icon::ResizeColumn | Icon::ResizeEast | Icon::ResizeWest => 32644,
-        Icon::ResizeVertical | Icon::ResizeRow | Icon::ResizeNorth | Icon::ResizeSouth => 32645,
-        Icon::ResizeNeSw | Icon::ResizeNorthEast | Icon::ResizeSouthWest => 32643,
-        Icon::ResizeNwSe | Icon::ResizeNorthWest | Icon::ResizeSouthEast => 32642,
+        Icon::Text => 32513,
+        Icon::ResizeEast | Icon::ResizeWest => 32644,
+        Icon::ResizeNorth | Icon::ResizeSouth => 32645,
+        Icon::ResizeNorthEast | Icon::ResizeSouthWest => 32643,
+        Icon::ResizeNorthWest | Icon::ResizeSouthEast => 32642,
         _ => ARROW,
     }
 }

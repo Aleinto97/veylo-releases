@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use egui::{
     FullOutput, PlatformOutput, RawInput, ScreenshotCallback, TexturesDelta, ViewportCommand,
-    ViewportId,
 };
 
 use crate::due::Due;
@@ -98,7 +97,8 @@ impl Stage {
             textures_delta,
             shapes,
             pixels_per_point: scale,
-            viewport_output: mut windows,
+            mut commands,
+            ..
         } = output;
         self.textures.append(textures_delta);
         let shapes = self.ctx.tessellate(shapes, scale);
@@ -108,8 +108,6 @@ impl Stage {
             self.painter.clear(size, color);
             self.painter.paint(size, scale, &shapes, &mut self.textures);
         }
-        let window = windows.remove(&ViewportId::ROOT);
-        let mut commands = window.map(|window| window.commands).unwrap_or_default();
         self.keep_wanted(&mut commands);
         if !self.wanted.is_empty() {
             // SAFETY: as above.
@@ -126,8 +124,7 @@ impl Stage {
         let (app, frame) = (&mut self.app, &mut self.frame);
         let mut thought = self.ctx.run_logic(&input, |ctx| app.logic(ctx, frame));
         self.kept = input;
-        let commands = thought.viewport_commands.remove(&ViewportId::ROOT);
-        let mut commands = commands.unwrap_or_default();
+        let mut commands = std::mem::take(&mut thought.commands);
         self.keep_wanted(&mut commands);
         Wishes {
             output: thought.platform_output,

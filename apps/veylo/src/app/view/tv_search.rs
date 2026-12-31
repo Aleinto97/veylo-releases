@@ -387,8 +387,7 @@ fn leaves_the_words(ctx: &Context, words: &str) -> bool {
         return true;
     }
     let state = egui::text_edit::TextEditState::load(ctx, field_id());
-    let caret = state.and_then(|s| s.cursor.char_range());
-    let caret = caret.map_or(0, |c| usize::from(c.primary.index));
+    let caret = state.and_then(|s| s.chosen).map_or(0, |c| c.at.index);
     pressed(Key::ArrowLeft) && caret == 0
         || pressed(Key::ArrowRight) && caret >= words.chars().count()
 }

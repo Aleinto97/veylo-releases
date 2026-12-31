@@ -1,7 +1,7 @@
-Tables of letters (crates/base/src/letters/)
+Tables of letters (crates/base/src/letters/, crates/type/src/signs.bin)
 
-Which letters have a mark, which way each is read and which brackets belong together are taken from the
-Unicode Character Database, and the lines the order of words is tested with from its
+Which letters have a mark, which way each is read, which brackets belong together, and of which script and
+of what kind each letter is are taken from the Unicode Character Database, and the lines the order of words is tested with from its
 BidiCharacterTest.txt:
 
 UNICODE LICENSE V3

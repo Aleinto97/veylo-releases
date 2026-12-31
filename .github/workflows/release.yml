@@ -1,4 +1,4 @@
-# Builds the Veylo app (apps/veylo: native Rust, egui) for Android (arm64 phones/tablets + armv7
+# Builds the Veylo app (apps/veylo: native Rust) for Android (arm64 phones/tablets + armv7
 # 32-bit TVs), Windows x64, macOS arm64, Linux (x64 + arm64) and LG televisions IN PARALLEL and
 # publishes them as a release whenever a push to main raises [package] version in apps/veylo/Cargo.toml
 # (tools/bump-version.sh). The files keep the names every installed copy (this app, Flutter 0.14.x,

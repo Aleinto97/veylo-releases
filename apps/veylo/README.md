@@ -1,6 +1,6 @@
 # Veylo native
 
-The app uses Rust for the interface, input handling, recommendations, playback orchestration and GPU rendering. The interface (egui) and the video share one native window and one GPU renderer. There is no browser engine or external player process. This is the Veylo that is released for Android, Android TV, Windows, macOS and Linux; it replaced the earlier Flutter and Dioxus clients and keeps their data format and installed identity, so installed copies update in place.
+The app uses Rust for the interface, input handling, recommendations, playback orchestration and GPU rendering. The interface (`crates/ui`) and the video share one native window and one GPU renderer. There is no browser engine or external player process. This is the Veylo that is released for Android, Android TV, Windows, macOS and Linux; it replaced the earlier Flutter and Dioxus clients and keeps their data format and installed identity, so installed copies update in place.
 
 ## Run
 

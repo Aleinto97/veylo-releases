@@ -12,5 +12,5 @@ OPUS-BSD.txt
 LETTERS.txt
 Inter-OFL.txt
 Outfit-OFL.txt
-EGUI-FONTS.txt
+FALLBACK-FONTS.txt
 LUCIDE-ISC.txt

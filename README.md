@@ -109,8 +109,11 @@ Veylo checks the latest GitHub release at launch and every few hours while it is
 
 | Path | What |
 | --- | --- |
-| `apps/veylo/` | The app: the egui interface (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
+| `apps/veylo/` | The app: the screens (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, our own decoders of MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), H.264, HEVC, VP8, VP9 and AV1, the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
+| `crates/window/` | Our own windows on every system: Wayland and X11, Windows, macOS, Android |
+| `crates/ui/` | Our own controls, layout and drawing, which the screens are made of |
+| `crates/type/` | Our own typefaces: reading them, setting text of every script in them, drawing their letters, emoji |
 | `crates/base/` | What every part needs and the standard library does not have, all our own: JSON, errors, patterns, old encodings, packing, addresses, many things at once |
 | `crates/core/` | Stremio add-on protocol, the store of library, history and sync, recommendations, subtitle parser & cache |
 | `crates/media-proxy/` | Checks that a source delivers a film before Play opens it, without sending its secrets elsewhere |

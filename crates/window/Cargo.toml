@@ -11,10 +11,10 @@ description = "Veylo's windows: what the app and a window ask of each other, and
 workspace = true
 
 [dependencies]
-egui = { version = "0.38.1", default-features = false }
+egui = { package = "veylo-ui", path = "../ui" }
 veylo-base = { path = "../base" }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
 
 # Its own `main`: a Mac has windows on its main thread alone.
