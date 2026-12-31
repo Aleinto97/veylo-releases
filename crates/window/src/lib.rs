@@ -11,7 +11,11 @@ pub mod input;
 #[cfg(all(target_os = "linux", not(target_abi = "eabi")))]
 mod linux;
 pub mod paint;
+#[cfg(any(target_os = "linux", windows, test))]
+mod places;
 pub mod stage;
+#[cfg(windows)]
+mod windows;
 
 use std::sync::Arc;
 
@@ -40,6 +44,20 @@ pub struct Frame(());
 pub struct CreationContext<'a> {
     pub egui_ctx: egui::Context,
     pub gl: Option<&'a Arc<gl::Gl>>,
+    /// The window, and what draws in it.
+    #[cfg(windows)]
+    pub graphics: Option<&'a Graphics>,
+}
+/// What draws in a window of Windows'.
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub struct Graphics {
+    pub window: *mut std::ffi::c_void,
+    pub name: String,
+    /// The processor does it.
+    pub is_software: bool,
+    /// What lies under the interface is seen where that is clear.
+    pub is_clear: bool,
 }
 /// Makes the app, once there is a window.
 pub type Create<'a> = Box<dyn FnOnce(&CreationContext<'_>) -> Result<Box<dyn App>, String> + 'a>;
@@ -88,3 +106,5 @@ impl From<&str> for Failed {
 pub use android::run;
 #[cfg(all(target_os = "linux", not(target_abi = "eabi")))]
 pub use linux::run;
+#[cfg(windows)]
+pub use windows::run;

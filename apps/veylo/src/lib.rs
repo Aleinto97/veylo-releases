@@ -17,8 +17,6 @@ pub(crate) mod glass;
 /// Which renderer (gl or wgpu) draws the window and the video; `VEYLO_RENDERER`.
 #[cfg_attr(feature = "webos", allow(dead_code))]
 mod gpu;
-#[cfg(windows)]
-mod gpu_windows;
 #[cfg(target_os = "macos")]
 mod links_macos;
 mod picks_metadata;
@@ -390,7 +388,7 @@ fn launch() {
         return;
     }
     let create: veylo_window::Create<'_> = Box::new(|cc| {
-        gpu::on_gl(&cc.egui_ctx);
+        gpu::on_own(&cc.egui_ctx);
         // (Letters that the app's own typefaces lack are the system's.)
         let others = egui_system_font_provider::SystemFontProvider::new();
         cc.egui_ctx.add_font_provider(std::sync::Arc::new(others));

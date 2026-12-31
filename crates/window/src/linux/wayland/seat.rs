@@ -12,6 +12,7 @@ use super::protocol::*;
 use crate::input::{Input, Scrolled, Stroke};
 use crate::linux::keys;
 use crate::linux::xkb::Keyboard;
+use crate::places;
 
 /// Whose place it is, and what is at hand there.
 pub struct Seat {
@@ -377,7 +378,7 @@ impl Keys {
         let said = keyboard.say(code, is_down);
         let stroke = Stroke {
             key: keys::by_name(said.symbol),
-            place: keys::by_place(code),
+            place: places::by_place(code),
             is_down,
             text: said.text,
         };

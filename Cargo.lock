@@ -536,7 +536,6 @@ dependencies = [
  "type-map",
  "web-time",
  "wgpu",
- "windows",
  "winit",
 ]
 
@@ -2717,7 +2716,6 @@ version = "0.42.0"
 dependencies = [
  "eframe",
  "egui",
- "egui-wgpu",
  "egui_glow",
  "egui_system_font_provider",
  "embed-resource",

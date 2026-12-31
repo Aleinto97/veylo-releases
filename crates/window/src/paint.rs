@@ -14,6 +14,38 @@ use egui::{
 
 use crate::gl::{is, Gl};
 
+/// Whoever draws the interface, with whatever the system has for it.
+pub trait Paint {
+    /// The largest side a picture can have.
+    fn max_texture_side(&self) -> usize;
+    /// Has the whole window in one colour.
+    ///
+    /// # Safety
+    /// What it draws with is there, here and in all the others (OpenGL: its context is current).
+    unsafe fn clear(&mut self, size: [u32; 2], color: [f32; 4]);
+    /// Draws a frame over what is there: first the pictures that are new, then everything, and then those go that
+    /// nobody needs any more.
+    ///
+    /// # Safety
+    /// As above.
+    unsafe fn paint(
+        &mut self,
+        size: [u32; 2],
+        pixels_per_point: f32,
+        all: &[ClippedPrimitive],
+        pictures: &mut TexturesDelta,
+    );
+    /// What was drawn, from the top.
+    ///
+    /// # Safety
+    /// As above.
+    unsafe fn read(&self, size: [u32; 2]) -> ColorImage;
+    /// Gives back all that it made.
+    ///
+    /// # Safety
+    /// As above, and nothing is asked of it afterwards.
+    unsafe fn destroy(&mut self);
+}
 /// What is drawn in between by somebody else, with OpenGL as they like: the callback of a
 /// [`egui::PaintCallback`]. The part of the window that is theirs is set.
 pub struct Callback(Box<Draw>);
@@ -129,16 +161,12 @@ impl Painter {
     pub fn gl(&self) -> &Arc<Gl> {
         &self.gl
     }
-    /// The largest side a picture can have.
-    pub fn max_texture_side(&self) -> usize {
+}
+impl Paint for Painter {
+    fn max_texture_side(&self) -> usize {
         self.most
     }
-
-    /// Has the whole window in one colour.
-    ///
-    /// # Safety
-    /// The context is current.
-    pub unsafe fn clear(&self, [wide, high]: [u32; 2], [r, g, b, a]: [f32; 4]) {
+    unsafe fn clear(&mut self, [wide, high]: [u32; 2], [r, g, b, a]: [f32; 4]) {
         // SAFETY: as above.
         unsafe {
             self.gl.disable(is::SCISSOR_TEST);
@@ -148,12 +176,7 @@ impl Painter {
             self.gl.clear(is::COLOR_BUFFER_BIT);
         }
     }
-    /// Draws a frame over what is there: first the pictures that are new, then everything, and then those go that
-    /// nobody needs any more.
-    ///
-    /// # Safety
-    /// The context is current, with the window as what it draws to.
-    pub unsafe fn paint(
+    unsafe fn paint(
         &mut self,
         size: [u32; 2],
         pixels_per_point: f32,
@@ -215,7 +238,43 @@ impl Painter {
             }
         }
     }
-
+    unsafe fn read(&self, [wide, high]: [u32; 2]) -> ColorImage {
+        let line = wide as usize * 4;
+        let mut bytes = vec![0_u8; line * high as usize];
+        // SAFETY: a place for as many points, four bytes each.
+        unsafe {
+            let (what, kind) = (is::RGBA, is::UNSIGNED_BYTE);
+            self.gl.read_pixels(
+                0,
+                0,
+                wide as i32,
+                high as i32,
+                what,
+                kind,
+                bytes.as_mut_ptr().cast(),
+            );
+        }
+        // (It counts from below.)
+        let mut lines = Vec::with_capacity(bytes.len());
+        for line in bytes.chunks_exact(line.max(1)).rev() {
+            lines.extend_from_slice(line);
+        }
+        ColorImage::from_rgba_premultiplied([wide as usize, high as usize], &lines)
+    }
+    unsafe fn destroy(&mut self) {
+        // SAFETY: the caller's; everything was made here.
+        unsafe {
+            for (_, picture) in self.pictures.drain() {
+                self.gl.delete_textures(1, &picture);
+            }
+            self.gl.delete_program(self.program);
+            self.gl.delete_vertex_arrays(1, &self.array);
+            self.gl
+                .delete_buffers(2, [self.vertices, self.indices].as_ptr());
+        }
+    }
+}
+impl Painter {
     /// # Safety
     /// The context is current.
     unsafe fn begin(&self, [wide, high]: [u32; 2], pixels_per_point: f32) {
@@ -257,11 +316,7 @@ impl Painter {
     /// # Safety
     /// The context is current.
     unsafe fn cut(&self, [wide, high]: [u32; 2], pixels_per_point: f32, to: Rect) {
-        let pixel = |point: f32, most: u32| {
-            (point * pixels_per_point).round().clamp(0.0, most as f32) as i32
-        };
-        let (left, right) = (pixel(to.min.x, wide), pixel(to.max.x, wide));
-        let (top, bottom) = (pixel(to.min.y, high), pixel(to.max.y, high));
+        let [left, top, right, bottom] = cut([wide, high], pixels_per_point, to);
         // SAFETY: the caller's. (It counts from below.)
         unsafe {
             self.gl.scissor(
@@ -373,50 +428,17 @@ impl Painter {
             }
         }
     }
-
-    /// What was drawn, from the top.
-    ///
-    /// # Safety
-    /// The context is current, with what was drawn to.
-    pub unsafe fn read(&self, [wide, high]: [u32; 2]) -> ColorImage {
-        let line = wide as usize * 4;
-        let mut bytes = vec![0_u8; line * high as usize];
-        // SAFETY: a place for as many points, four bytes each.
-        unsafe {
-            let (what, kind) = (is::RGBA, is::UNSIGNED_BYTE);
-            self.gl.read_pixels(
-                0,
-                0,
-                wide as i32,
-                high as i32,
-                what,
-                kind,
-                bytes.as_mut_ptr().cast(),
-            );
-        }
-        // (It counts from below.)
-        let mut lines = Vec::with_capacity(bytes.len());
-        for line in bytes.chunks_exact(line.max(1)).rev() {
-            lines.extend_from_slice(line);
-        }
-        ColorImage::from_rgba_premultiplied([wide as usize, high as usize], &lines)
-    }
-    /// Gives back all that is the context's.
-    ///
-    /// # Safety
-    /// The context is current, and nothing is asked of this afterwards.
-    pub unsafe fn destroy(&mut self) {
-        // SAFETY: the caller's; everything was made here.
-        unsafe {
-            for (_, picture) in self.pictures.drain() {
-                self.gl.delete_textures(1, &picture);
-            }
-            self.gl.delete_program(self.program);
-            self.gl.delete_vertex_arrays(1, &self.array);
-            self.gl
-                .delete_buffers(2, [self.vertices, self.indices].as_ptr());
-        }
-    }
+}
+/// The part of the window that this is, in pixels: from the left, from the top, and up to where.
+pub fn cut([wide, high]: [u32; 2], pixels_per_point: f32, to: Rect) -> [i32; 4] {
+    let pixel =
+        |point: f32, most: u32| (point * pixels_per_point).round().clamp(0.0, most as f32) as i32;
+    [
+        pixel(to.min.x, wide),
+        pixel(to.min.y, high),
+        pixel(to.max.x, wide),
+        pixel(to.max.y, high),
+    ]
 }
 /// How a picture is looked at between its points, and beyond its edges.
 fn ways(options: &TextureOptions) -> [(u32, i32); 4] {

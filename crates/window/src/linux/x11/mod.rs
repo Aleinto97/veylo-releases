@@ -26,6 +26,8 @@ use crate::due::Due;
 use crate::egl::{self, Egl};
 use crate::gl::Gl;
 use crate::input::{Input, Stroke};
+use crate::paint::Painter;
+use crate::places;
 use crate::stage::{self, Stage};
 use crate::{Create, Failed, Look};
 
@@ -58,7 +60,10 @@ pub fn run(look: &Look, create: &mut Option<Create<'_>>) -> Result<(), Failed> {
     let gl = Arc::new(unsafe { Gl::find(&|name| egl.find(name))? });
     let create = create.take().ok_or("one window is enough")?;
     // SAFETY: as above.
-    let mut stage = unsafe { Stage::new(&gl, Arc::clone(&window.due), true, create)? };
+    let painter = unsafe { Painter::new(Arc::clone(&gl), true)? };
+    // SAFETY: as above.
+    let mut stage =
+        unsafe { Stage::new(Box::new(painter), Some(gl), Arc::clone(&window.due), create)? };
     let ended = window.play(&mut stage, &egl);
     window.share.leave(&window.server, window.window);
     if matches!(ended, Err(Failed::Lost(_))) {
@@ -585,7 +590,7 @@ impl Window {
         let stroke = Stroke {
             key: keys::by_name(symbol),
             // (X counts keys from eight.)
-            place: event.code.checked_sub(8).and_then(keys::by_place),
+            place: event.code.checked_sub(8).and_then(places::by_place),
             is_down,
             text,
         };

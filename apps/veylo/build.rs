@@ -14,7 +14,7 @@ fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
     // `eframe`: the window is eframe's, and not our own (crates/window). `wgpu`: there is a second renderer.
     println!("cargo::rustc-check-cfg=cfg(eframe, wgpu)");
-    if matches!(&target[..], "windows" | "macos") {
+    if target == "macos" {
         println!("cargo::rustc-cfg=eframe");
         println!("cargo::rustc-cfg=wgpu");
     }

@@ -1,4 +1,4 @@
-//! Where the app and its window meet: our own (`crates/window`) on the systems that have it, eframe's elsewhere.
+//! Where the app and its window meet: our own (`crates/window`), on a Mac eframe's.
 
 use std::sync::Arc;
 
@@ -23,7 +23,9 @@ mod own {
 }
 #[cfg(not(eframe))]
 mod own {
-    use veylo_window::{gl::is, paint::Callback};
+    #[cfg(not(windows))]
+    use veylo_window::gl::is;
+    use veylo_window::paint::Callback;
 
     pub use veylo_window::{gl::Gl, App, CreationContext, Frame};
 
@@ -34,6 +36,7 @@ mod own {
     }
     /// # Safety
     /// The context is current.
+    #[cfg(not(windows))]
     pub unsafe fn names(gl: &Gl) -> [String; 2] {
         // SAFETY: the caller's.
         [is::VENDOR, is::RENDERER].map(|what| unsafe { gl.text(what) })
@@ -56,6 +59,7 @@ mod own {
 ///
 /// # Safety
 /// The context is current.
+#[cfg(not(windows))]
 pub use own::names;
 pub use own::{App, CreationContext, Frame, Gl};
 

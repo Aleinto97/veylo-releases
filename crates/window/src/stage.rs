@@ -10,7 +10,7 @@ use egui::{
 
 use crate::due::Due;
 use crate::gl::Gl;
-use crate::paint::Painter;
+use crate::paint::Paint;
 use crate::{App, Create, CreationContext, Frame};
 
 /// The app, and all it needs to be seen.
@@ -18,7 +18,8 @@ pub struct Stage {
     ctx: egui::Context,
     app: Box<dyn App>,
     frame: Frame,
-    painter: Painter,
+    painter: Box<dyn Paint>,
+    gl: Option<Arc<Gl>>,
     /// What came in while nobody saw the window, for the first frame that is seen again.
     kept: RawInput,
     /// Changes of the pictures that were not painted yet.
@@ -39,30 +40,32 @@ impl Wishes {
 }
 
 impl Stage {
-    /// `prepare`: for whom there is something to be done before the app is made.
+    /// `gl`: what the painter draws with, if that is OpenGL.
     ///
     /// # Safety
-    /// The context of `gl` is current, here and whenever something is asked of this.
+    /// What the painter draws with is there (OpenGL: its context is current), here and whenever something is asked of
+    /// this.
     pub unsafe fn new(
-        gl: &Arc<Gl>,
+        painter: Box<dyn Paint>,
+        gl: Option<Arc<Gl>>,
         due: Arc<Due>,
-        hides_steps: bool,
         create: Create<'_>,
     ) -> Result<Self, String> {
-        // SAFETY: the caller's.
-        let painter = unsafe { Painter::new(Arc::clone(gl), hides_steps)? };
         let ctx = egui::Context::default();
         due.now();
         ctx.set_request_repaint_callback(move |asked| due.after(asked.delay));
         let app = create(&CreationContext {
             egui_ctx: ctx.clone(),
-            gl: Some(gl),
+            gl: gl.as_ref(),
+            #[cfg(windows)]
+            graphics: None,
         })?;
         Ok(Self {
             ctx,
             app,
             frame: Frame::default(),
             painter,
+            gl,
             kept: RawInput::default(),
             textures: TexturesDelta::default(),
             wanted: Vec::new(),
@@ -71,8 +74,8 @@ impl Stage {
     pub fn ctx(&self) -> &egui::Context {
         &self.ctx
     }
-    pub fn painter(&self) -> &Painter {
-        &self.painter
+    pub fn painter(&self) -> &dyn Paint {
+        &*self.painter
     }
     fn prepare(&mut self, input: RawInput) -> RawInput {
         let mut all = std::mem::take(&mut self.kept);
@@ -146,8 +149,7 @@ impl Stage {
     }
     /// The window goes.
     pub fn close(mut self) {
-        let gl = Arc::clone(self.painter.gl());
-        self.app.on_exit(Some(&gl));
+        self.app.on_exit(self.gl.as_deref());
         // (What the app holds of the context goes while that is there.)
         drop(self.app);
         // SAFETY: as above.
