@@ -14,8 +14,8 @@ members = [
     "crates/veylo-player",
     "crates/window",
 ]
-# Patched copies (see [patch.crates-io]) and the fuzz targets (cargo-fuzz, own workspace).
-exclude = ["apps/veylo/vendor", "crates/base/fuzz", "crates/core/fuzz", "crates/http/fuzz", "crates/veylo-player/fuzz"]
+# The fuzz targets (cargo-fuzz, own workspace).
+exclude = ["crates/base/fuzz", "crates/core/fuzz", "crates/http/fuzz", "crates/veylo-player/fuzz"]
 
 [workspace.package]
 license = "MIT"
@@ -45,8 +45,3 @@ codegen-units = 1
 debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
-
-# egui-winit 0.38.1 plus three key mappings (apps/veylo/vendor/egui-winit/VEYLO-PATCH.md): a TV
-# remote's channel keys, its Play key and Android's Menu key, which upstream drops.
-[patch.crates-io]
-egui-winit = { path = "apps/veylo/vendor/egui-winit" }

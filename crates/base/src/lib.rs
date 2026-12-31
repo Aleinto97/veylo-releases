@@ -13,6 +13,8 @@ pub mod json;
 pub mod letters;
 pub mod library;
 pub mod log;
+#[cfg(target_os = "macos")]
+pub mod objc;
 pub mod pattern;
 pub mod qr;
 pub mod task;

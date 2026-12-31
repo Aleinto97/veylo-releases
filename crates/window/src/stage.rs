@@ -57,7 +57,7 @@ impl Stage {
         let app = create(&CreationContext {
             egui_ctx: ctx.clone(),
             gl: gl.as_ref(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             graphics: None,
         })?;
         Ok(Self {

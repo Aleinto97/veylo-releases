@@ -1,6 +1,6 @@
 [package]
 name = "veylo"
-version = "0.43.0"
+version = "0.44.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -30,6 +30,12 @@ rustmedia-core = { path = "../../crates/core" }
 # The same one-byte source check the Android app uses before Play (debrid clips, header scoping).
 rustmedia-media-proxy = { path = "../../crates/media-proxy" }
 veylo-base = { path = "../../crates/base" }
+# Our own windows and what draws the interface in them (`shell.rs`).
+veylo-window = { path = "../../crates/window" }
+# Characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
+# in provider titles and searches) come from the system's own fonts, found on demand through its font
+# fallback (fontconfig, Android's fonts.xml, DirectWrite, Core Text).
+egui_system_font_provider = "0.38.1"
 veylo-http = { path = "../../crates/http" }
 # `tr!`: the interface's text in English and Italian, checked while the app is compiled.
 veylo-lang = { path = "../../crates/lang" }
@@ -40,25 +46,6 @@ ring = "0.17"
 libc = "0.2"
 # The colour-bar finder of the picture test (VEYLO_PICTURE_TEST, src/picture_test.rs); no dependencies.
 veylo-picture-check = { path = "../../crates/picture-check" }
-
-# Everywhere but on a Mac: our own windows and what draws the interface in them (`shell.rs`).
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-veylo-window = { path = "../../crates/window" }
-# Characters the bundled fonts lack (Japanese, Korean, Chinese, Arabic, Hebrew, Thai, Devanagari...
-# in provider titles and searches) come from the system's own fonts, found on demand through its font
-# fallback (fontconfig, Android's fonts.xml, DirectWrite; Core Text by eframe's `system_fonts`).
-egui_system_font_provider = "0.38.1"
-
-# The window on a Mac (src/gpu.rs): eframe's, with its wgpu painter on Metal and the player's wgpu colour pipeline for
-# the picture.
-[target.'cfg(target_os = "macos")'.dependencies]
-# `clipboard`: the system's, for Copy (the Recovery Key, a sign-in link, diagnostics) and Cmd+V:
-# without it eframe copies to itself only.
-eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "glow", "wgpu", "clipboard"] }
-egui_glow = "0.38.1"
-veylo-player = { path = "../../crates/veylo-player", default-features = false, features = ["wgpu-render"] }
-# The same wgpu eframe 0.38 is built on; named here for its backends.
-wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }

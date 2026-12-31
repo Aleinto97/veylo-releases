@@ -14,7 +14,7 @@ mod gist;
 pub(crate) mod glass;
 // The open path uses the core of it; prewarming, audio outputs, subtitle fetches and source
 // fallback are wired in by the screens that need them.
-/// Which renderer (gl or wgpu) draws the window and the video; `VEYLO_RENDERER`.
+/// What draws the window and the video.
 #[cfg_attr(feature = "webos", allow(dead_code))]
 mod gpu;
 #[cfg(target_os = "macos")]
@@ -248,9 +248,6 @@ pub fn run() {
         }
         links_macos::listen();
     }
-    #[cfg(eframe)]
-    launch(Default::default());
-    #[cfg(not(eframe))]
     launch();
 }
 #[cfg(not(target_os = "android"))]
@@ -335,8 +332,7 @@ fn profile_enabled() -> bool {
 }
 /// The remote's Play/Pause (and Play) key.
 pub(crate) const MEDIA_PLAY: egui::Key = egui::Key::MediaPlayPause;
-/// The remote's Menu key (Android's KEYCODE_MENU, mapped by the vendored egui-winit: see
-/// `vendor/egui-winit/VEYLO-PATCH.md`; a keyboard's context-menu key on a desktop).
+/// The remote's Menu key (Android's KEYCODE_MENU; a keyboard's context-menu key on a desktop).
 pub(crate) const MENU_KEY: egui::Key = egui::Key::Menu;
 /// Whether to lay the app out for a television and its remote (`VEYLO_TV` forces it anywhere).
 fn is_tv() -> bool {
@@ -382,13 +378,12 @@ fn no_window() -> &'static str {
          maker of the graphics card (Intel, AMD or NVIDIA) usually fixes this."
     )
 }
-#[cfg(not(eframe))]
 fn launch() {
     if !ready() {
         return;
     }
     let create: veylo_window::Create<'_> = Box::new(|cc| {
-        gpu::on_own(&cc.egui_ctx);
+        gpu::profile::install(&cc.egui_ctx);
         // (Letters that the app's own typefaces lack are the system's.)
         let others = egui_system_font_provider::SystemFontProvider::new();
         cc.egui_ctx.add_font_provider(std::sync::Arc::new(others));
@@ -413,6 +408,13 @@ fn launch() {
             size: SIZE,
             least: LEAST,
             icon,
+            menu: [
+                tr!("Hide Veylo"),
+                tr!("Hide Others"),
+                tr!("Show All"),
+                tr!("Quit Veylo"),
+            ]
+            .map(Into::into),
         };
         gpu::started();
         match veylo_window::run(&look, create) {
@@ -437,42 +439,6 @@ fn launch() {
 const SIZE: [f32; 2] = [1280., 820.];
 #[cfg(not(feature = "webos"))]
 const LEAST: [f32; 2] = [320., 400.];
-#[cfg(eframe)]
-fn launch(mut opts: eframe::NativeOptions) {
-    if !ready() {
-        return;
-    }
-    opts.viewport = egui::ViewportBuilder::default()
-        .with_title("Veylo")
-        .with_app_id("veylo")
-        .with_inner_size(SIZE)
-        .with_min_inner_size(LEAST);
-    if let Some(icon) = icon() {
-        opts.viewport = opts.viewport.with_icon(egui::IconData {
-            width: icon.wide as u32,
-            height: icon.high as u32,
-            rgba: icon.with_four().bytes,
-        });
-    }
-    // The starting point only: gpu::run_native picks the renderer for this platform
-    // (VEYLO_RENDERER overrides it) and falls back to the other one when the first cannot start.
-    opts.renderer = eframe::Renderer::Glow;
-    if let Err(e) = gpu::run_native(
-        "Veylo",
-        opts,
-        Box::new(|cc| {
-            // On eframe's GL context or its wgpu device, whichever renderer runs (`gpu.rs`).
-            let presenter = presenter::VideoPresenter::init(cc);
-            if gpu::reopens() {
-                return Ok(Box::new(gpu::Nothing));
-            }
-            Ok(picture_test::wrap(app::App::new(cc, presenter)))
-        }),
-    ) {
-        eprintln!("Could not create the native GPU window");
-        start_failed(no_window(), Some(&e.to_string()));
-    }
-}
 /// Veylo cannot start: say why on stderr (and logcat), and where whoever started it from an icon sees
 /// it; then exit with status 2. `VEYLO_NO_DIALOG` leaves the second out (CI checks).
 fn start_failed(why: &str, detail: Option<&str>) {

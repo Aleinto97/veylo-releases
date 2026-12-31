@@ -2462,8 +2462,8 @@ HDR videos are tone-mapped to SDR: {why}.
 = I video HDR vengono convertiti in SDR: {why}.
 HDR videos play in HDR, up to {:.1}x SDR white on this screen.
 = I video HDR vengono mostrati in HDR, fino a {:.1} volte il bianco SDR su questo schermo.
-the OpenGL renderer draws the picture itself
-= è il motore OpenGL a disegnare l’immagine
+there is no window
+= non c'è una finestra
 the window's surface is not see-through
 = la superficie della finestra non è trasparente
 the system video layer could not be made
@@ -2558,3 +2558,11 @@ That sign-in is another device's. Sign out, then sign in here with Google or you
 = Quell’accesso è di un altro dispositivo. Esci, poi accedi qui con Google o con la tua email e riprova.
 Sign in once more: then every other device is signed out.
 = Accedi ancora una volta: poi ogni altro dispositivo viene disconnesso.
+Hide Veylo
+= Nascondi Veylo
+Hide Others
+= Nascondi altre
+Show All
+= Mostra tutte
+Quit Veylo
+= Esci da Veylo

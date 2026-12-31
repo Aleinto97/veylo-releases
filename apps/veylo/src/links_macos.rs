@@ -1,7 +1,6 @@
 //! `stremio://` and `veylo://` links on macOS. The system does not start a program with the link,
 //! it sends one that runs the "get URL" Apple event, also right after starting it for that.
-//! Neither eframe nor winit takes it, and winit leaves the application's delegate to whoever
-//! wants one: an object of our own is made its receiver while the application finishes launching,
+//! An object of our own is made its receiver while the application finishes launching,
 //! which is before the first event is given out.
 //!
 //! Objective-C goes through the runtime by hand, as in the player's video layer.

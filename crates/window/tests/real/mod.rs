@@ -1,8 +1,3 @@
-//! A real window of Windows', on the desktop this runs on: what is drawn in it is read back, and what happens to it is
-//! told to the app.
-#![cfg(windows)]
-
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,22 +7,12 @@ use egui::{
 };
 use veylo_window::{run, App, Frame, Look};
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn PostMessageW(window: *mut c_void, what: u32, first: usize, second: isize) -> i32;
-    fn GetClientRect(window: *mut c_void, rect: *mut [i32; 4]) -> i32;
-    fn GetWindowRect(window: *mut c_void, rect: *mut [i32; 4]) -> i32;
-    fn GetSystemMetrics(which: i32) -> i32;
-    fn SetWindowPos(
-        window: *mut c_void,
-        after: *mut c_void,
-        x: i32,
-        y: i32,
-        wide: i32,
-        high: i32,
-        how: u32,
-    ) -> i32;
-}
+#[cfg(target_os = "macos")]
+#[path = "mac.rs"]
+mod hand;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod hand;
 
 type Told = Arc<Mutex<Vec<Event>>>;
 /// Red, green and blue beside each other, half of a white over them, and a picture of four points.
@@ -44,22 +29,6 @@ fn rect(points: [f32; 4]) -> Rect {
     Rect::from_min_size(pos2(points[0], points[1]), vec2(points[2], points[3]))
 }
 impl Test {
-    fn window(&self) -> *mut c_void {
-        std::ptr::without_provenance_mut(self.window)
-    }
-    fn post(&self, what: u32, first: usize, second: isize) {
-        // SAFETY: a message with nothing but numbers.
-        assert_ne!(
-            unsafe { PostMessageW(self.window(), what, first, second) },
-            0
-        );
-    }
-    fn inside(&self) -> [i32; 2] {
-        let mut rect = [0; 4];
-        // SAFETY: a place for it.
-        unsafe { GetClientRect(self.window(), &mut rect) };
-        [rect[2], rect[3]]
-    }
     fn wait_for(&mut self, is_so: bool, what: &str) {
         if is_so {
             self.step += 1;
@@ -115,22 +84,14 @@ impl App for Test {
                 let is_there = !self.pictures.lock().unwrap().is_empty();
                 self.wait_for(is_there, "no picture of the window");
                 if is_there {
-                    // A key and what it writes; one that comes in two halves; the pointer, its button, the wheel.
-                    self.post(0x100, 0x41, 0x001e_0001);
-                    self.post(0x102, 0x61, 0x001e_0001);
-                    self.post(0x101, 0x41, 0xc01e_0001_u32 as i32 as isize);
-                    self.post(0x102, 0xd83d, 0);
-                    self.post(0x102, 0xde00, 0);
-                    self.post(0x100, 0x25, 0x014b_0001);
-                    self.post(0x200, 0, 50 << 16 | 30);
-                    self.post(0x201, 1, 50 << 16 | 30);
-                    self.post(0x202, 0, 50 << 16 | 30);
-                    self.post(0x20a, 240 << 16, 0);
+                    hand::play(self.window);
                 }
             }
             2 => {
                 let is_told = has(&|event| matches!(event, Event::Text(text) if text == "a"))
-                    && has(&|event| matches!(event, Event::Text(text) if text == "😀"))
+                    && has(
+                        &|event| matches!(event, Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) if text == "😀"),
+                    )
                     && has(&|event| {
                         matches!(
                             event,
@@ -185,9 +146,7 @@ impl App for Test {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
             }
             4 => {
-                // SAFETY: a plain call.
-                let screen = [0, 1].map(|which| unsafe { GetSystemMetrics(which) });
-                let is_full = self.inside() == screen;
+                let is_full = hand::is_full(self.window);
                 let is_known = ctx.input(|i| i.viewport().fullscreen) == Some(true);
                 self.wait_for(is_full && is_known, "it does not fill the screen");
                 if is_full && is_known {
@@ -195,37 +154,27 @@ impl App for Test {
                 }
             }
             5 => {
-                // SAFETY: a plain call.
-                let screen = [0, 1].map(|which| unsafe { GetSystemMetrics(which) });
-                let is_back = self.inside() != screen
+                let is_back = !hand::is_full(self.window)
                     && ctx.input(|i| i.viewport().fullscreen) == Some(false);
                 self.wait_for(is_back, "it is not as it was");
                 if is_back {
-                    // SAFETY: a window of this process.
-                    unsafe {
-                        SetWindowPos(self.window(), std::ptr::null_mut(), 0, 0, 500, 450, 2 | 4)
-                    };
+                    hand::resize(self.window, [500, 450]);
                 }
             }
             6 => {
-                let mut outer = [0; 4];
-                // SAFETY: a place for it.
-                unsafe { GetWindowRect(self.window(), &mut outer) };
-                let [wide, high] = self.inside();
+                let [wide, high] = hand::inside(self.window);
                 let size = ctx.content_rect().size() * ctx.pixels_per_point();
-                let is_so = outer[2] - outer[0] == 500 && size == vec2(wide as f32, high as f32);
+                let is_so = hand::outside(self.window) == [500, 450]
+                    && size == vec2(wide as f32, high as f32);
                 self.wait_for(is_so, "it has another size than it was given");
                 if is_so {
                     // No smaller than it may be, whatever somebody asks for.
-                    // SAFETY: a window of this process.
-                    unsafe {
-                        SetWindowPos(self.window(), std::ptr::null_mut(), 0, 0, 50, 50, 2 | 4)
-                    };
+                    hand::resize(self.window, [50, 50]);
                 }
             }
             7 => {
                 let scale = ctx.pixels_per_point();
-                let [wide, high] = self.inside().map(|side| side as f32 / scale);
+                let [wide, high] = hand::inside(self.window).map(|side| side as f32 / scale);
                 let is_so = (wide - 200.0).abs() < 2.0 && (high - 150.0).abs() < 2.0;
                 self.wait_for(is_so, "it is smaller than it may be");
                 if is_so {
@@ -252,21 +201,20 @@ impl App for Test {
         if self.step == 9 && ctx.input(|i| i.viewport().minimized) == Some(true) {
             self.step = 10;
             // As somebody who presses the cross.
-            self.post(0x10, 0, 0);
+            hand::close(self.window);
         }
         ctx.request_repaint_after(Duration::from_millis(10));
     }
 }
 
-#[test]
-fn a_window_is_drawn_in_and_tells_what_happens_to_it() {
+pub fn a_window_is_drawn_in_and_tells_what_happens_to_it() {
     let (told, pictures, failed) = (Told::default(), Arc::default(), Arc::default());
     let look = Look {
         title: "Veylo's test".into(),
         id: "veylo-test".into(),
         size: [400.0, 300.0],
         least: [200.0, 150.0],
-        icon: None,
+        ..Look::default()
     };
     let of_app = (
         Arc::clone(&told),

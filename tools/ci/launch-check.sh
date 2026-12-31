@@ -43,7 +43,7 @@ if [ -n "${VEYLO_EXPECT_LOG:-}" ] && ! grep -qF "$VEYLO_EXPECT_LOG" "$log"; then
     fail "Veylo never logged \"$VEYLO_EXPECT_LOG\""
 fi
 grep -m1 '^veylo: drawing with' "$log" || echo "(the app did not say which renderer it draws with)"
-grep -m1 -E 'Veylo profile (GL|WGPU)' "$log" || echo "(no renderer line: VEYLO_PROFILE printed nothing)"
+grep -m1 -E 'Veylo profile (GL|METAL)' "$log" || echo "(no renderer line: VEYLO_PROFILE printed nothing)"
 grep -E 'CPU fallback \(|could not start|reopening on' "$log" || true
 
 case "$(uname -s)" in

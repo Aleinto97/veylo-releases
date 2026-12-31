@@ -1,7 +1,7 @@
 //! The presenter's macOS output (a child of `presenter.rs`): decoded pictures on a system video
 //! layer under the UI.
 //!
-//! On eframe's wgpu (Metal) renderer the window carries an `AVSampleBufferDisplayLayer` below
+//! The window carries an `AVSampleBufferDisplayLayer` below
 //! the UI's own layer ([`VideoLayer`]). The session asks the engine for zero-copy pictures
 //! (`prefer_dmabuf`), VideoToolbox hands its IOSurface-backed pixel buffers on as they are, and
 //! [`MacOutput::offer`] decides for each one (`video_output_macos::decide`):
@@ -36,8 +36,7 @@ use veylo_player::render::video_layer_macos::VideoLayer;
 use veylo_player::render::{display_size, DrawPath, HdrToneMapMode, SDR_REFERENCE_WHITE_NITS};
 use veylo_player::{ColorSpace, DmaBufExport, PixelFormat, ZeroCopyFrame};
 
-/// Why the OpenGL renderer has no layer: its window surface cannot be seen through.
-const ON_OPENGL: &str = word!("the OpenGL renderer draws the picture itself");
+const NO_WINDOW: &str = word!("there is no window");
 const SURFACE_OPAQUE: &str = word!("the window's surface is not see-through");
 const NO_LAYER: &str = word!("the system video layer could not be made");
 
@@ -134,7 +133,7 @@ pub(super) struct MacOutput {
     active: bool,
     /// The layer's last picture waits for the GPU's first one to cover it.
     leaving: bool,
-    /// The window is drawn by wgpu on Metal, which reads pixel buffers itself.
+    /// There is a window, and Metal, which reads pixel buffers itself.
     metal: bool,
     /// The layer shows the picture and the UI leaves its rectangle clear (as of the last
     /// [`Self::sync`]).
@@ -227,30 +226,22 @@ impl MacOutput {
         }
     }
 
-    /// No window (tests, the RGBA fallback alone) or the OpenGL renderer.
+    /// No window (tests, the RGBA fallback alone).
     pub(super) fn none() -> Self {
-        Self::without_layer(ON_OPENGL)
+        Self::without_layer(NO_WINDOW)
     }
 
-    /// The output of the window eframe just made on its wgpu renderer: a video layer under its
-    /// Metal layer when the surface was made see-through (`gpu.rs`). Main thread.
-    pub(super) fn on_wgpu(cc: &eframe::CreationContext<'_>) -> Self {
+    /// The output of the window that was just made: a video layer under its Metal layer. `view`: what is in the
+    /// window. Main thread.
+    pub(super) fn new(view: *mut std::ffi::c_void) -> Self {
         Self {
             metal: true,
-            ..Self::with_layer(cc)
+            ..Self::with_layer(view)
         }
     }
 
-    fn with_layer(cc: &eframe::CreationContext<'_>) -> Self {
-        use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-        if !crate::gpu::surface_is_clear() {
-            return Self::without_layer(SURFACE_OPAQUE);
-        }
-        let view = match cc.window_handle().map(|h| h.as_raw()) {
-            Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr(),
-            _ => std::ptr::null_mut(),
-        };
-        // SAFETY: eframe's window is alive and this is the main thread (`App::new`).
+    fn with_layer(view: *mut std::ffi::c_void) -> Self {
+        // SAFETY: the window is alive and this is the main thread (`App::new`).
         match unsafe { VideoLayer::attach(view) } {
             Ok(layer) => {
                 let mut out = Self::without_layer(NO_LAYER);
@@ -270,12 +261,6 @@ impl MacOutput {
     /// so does the GPU renderer beside it.
     pub(super) fn wants_buffers(&self) -> bool {
         self.metal
-    }
-
-    /// Whether the layer is the first choice for a picture.
-    pub(super) fn prefers_layer(&self) -> bool {
-        let gpu = veylo_player::hwdec::direct_output::VideoOutputPref::Gpu;
-        self.layer.is_some() && self.prefs().0 != gpu
     }
 
     /// A picture for the GPU path is in the presenter's slot: the layer's gives way to it.
@@ -673,7 +658,7 @@ mod tests {
     #[test]
     fn the_display_line_says_what_happens_to_hdr() {
         let edr = ScreenHeadroom::new(4.0, 1.0);
-        assert_eq!(summary_words(Some(ON_OPENGL), edr).0, "SDR");
+        assert_eq!(summary_words(Some(NO_WINDOW), edr).0, "SDR");
         assert_eq!(summary_words(None, ScreenHeadroom::SDR).0, "SDR");
         let (name, about) = summary_words(None, edr);
         assert_eq!(name, "HDR (EDR)");

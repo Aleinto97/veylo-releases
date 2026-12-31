@@ -7,13 +7,13 @@
 //!
 //! The app opens the clip in the player as usual. Once the renderer has drawn pictures for
 //! [`SETTLE`] (the controls have faded), it asks the renderer for a screenshot of the window
-//! (egui's `ViewportCommand::Screenshot`: the glow or wgpu painter reads back the frame it just
+//! (egui's `ViewportCommand::Screenshot`: the painter reads back the frame it just
 //! drew, video included), writes it to the PNG, finds the six colour bars of
 //! `crates/picture-check` on it and measures each bar's colour. It prints one line, writes the
 //! same line to `<out.png>.txt` and exits:
 //!
 //! ```text
-//! Veylo picture pass renderer=wgpu "wgpu · Vulkan · llvmpipe (...)" 1280x820 drawn=36 uploaded=6 fallback=0 first_picture_ms=900 bars=[...] max_error=1 at 1280x720+0+50
+//! Veylo picture pass renderer=gl "OpenGL · llvmpipe (...)" 1280x820 drawn=36 uploaded=6 fallback=0 first_picture_ms=900 bars=[...] max_error=1 at 1280x720+0+50
 //! ```
 //!
 //! exit 0 when the bars are found and every bar is within `VEYLO_PICTURE_TEST_TOLERANCE`
@@ -223,7 +223,7 @@ impl PictureTest {
         let label = presenter
             .as_ref()
             .map_or_else(String::new, |p| p.backend_label().to_owned());
-        let renderer = crate::gpu::running().map_or("none", crate::gpu::Backend::name);
+        let renderer = crate::gpu::BACKEND.name();
         // From the renderer's start (window, GPU, decoder) to the first video picture drawn.
         let first_ms = self.first_picture.map_or(-1, |t| {
             t.saturating_duration_since(crate::gpu::started())
