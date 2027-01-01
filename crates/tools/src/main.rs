@@ -4,6 +4,7 @@
 
 mod android_names;
 mod bytes;
+mod clips;
 mod icons;
 mod ipk;
 mod letters;
@@ -34,6 +35,7 @@ const ALL: &[(&str, &str, Does)] = &[
     ("sources", sources::HOW, sources::check),
     ("bump", version::HOW, version::bump),
     ("icons", icons::HOW, icons::write),
+    ("clips", clips::HOW, clips::make),
     ("letters", letters::HOW, letters::fetch),
     ("rules", rules::HOW, rules::test),
     ("fake-release", serve::RELEASE, serve::release),
