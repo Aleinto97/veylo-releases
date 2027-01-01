@@ -216,6 +216,12 @@ jobs:
           targets: i686-unknown-linux-gnu
       - name: 32-bit C compiler
         run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" gcc-multilib
+      # (What veylo-base asks of Java is tried in one. The machine's own has 64 bits.)
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: zulu
+          architecture: x86
+          java-version: "17"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: . -> target
