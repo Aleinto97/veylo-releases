@@ -2,6 +2,7 @@
 //! columns at a time.
 
 use super::super::bands::Sample;
+use super::super::kit::widest;
 use super::super::kit::{Eights, Kit};
 use super::super::lanes::{turned, I16x8, I32x4, Pair};
 use super::tables::{ODD16, ODD32, ODD8};
@@ -380,7 +381,18 @@ fn dimension<const N: usize>(
 }
 /// Two dimensions of 8 places or more.
 #[inline(never)]
-fn eight_at_once<const N: usize>(c: &mut Block<i16>, (columns, rows): (usize, usize), down: u32) {
+fn eight_at_once<const N: usize>(c: &mut Block<i16>, arg1: (usize, usize), down: u32) {
+    widest(
+        #[inline(always)]
+        || eight_at_once_made::<N>(c, arg1, down),
+    )
+}
+#[inline(always)]
+fn eight_at_once_made<const N: usize>(
+    c: &mut Block<i16>,
+    (columns, rows): (usize, usize),
+    down: u32,
+) {
     let mut turned = [[0; N]; N];
     let turned = turned.as_flattened_mut();
     dimension::<N>(c, turned, (columns, rows), 7);

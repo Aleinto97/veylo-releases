@@ -509,7 +509,17 @@ pub(super) fn columns_of(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
     });
     // Every step puts twice as many rows of half as many columns into each.
     let two = |i: usize| rows[i].mix_low_8(rows[i + 8]);
-    let two = [0, 1, 2, 3, 4, 5, 6, 7].map(two);
+    // (Written out: as a closure's work it became a function of its own.)
+    let two = [
+        two(0),
+        two(1),
+        two(2),
+        two(3),
+        two(4),
+        two(5),
+        two(6),
+        two(7),
+    ];
     let four = |i: usize| [two[i].mix_low_8(two[i + 4]), two[i].mix_high_8(two[i + 4])];
     let four = [0, 1, 2, 3].map(four);
     let pair = |h: usize| {
@@ -634,6 +644,30 @@ impl I32x4 {
     #[inline(always)]
     pub fn down(self, by: u32) -> Self {
         Self(imp::down_32(self.0, by))
+    }
+    /// Each times a number of its own.
+    #[inline(always)]
+    pub fn times(self, by: [i32; 4]) -> Self {
+        let mut all = imp::get_32(self.0);
+        for (v, by) in all.iter_mut().zip(by) {
+            *v = v.wrapping_mul(by);
+        }
+        Self(imp::of_32(all))
+    }
+    #[inline(always)]
+    pub fn of(v: [i32; 4]) -> Self {
+        Self(imp::of_32(v))
+    }
+    /// Rows for columns.
+    #[inline(always)]
+    pub fn turned([a, b, c, d]: [Self; 4]) -> [Self; 4] {
+        let [a, b, c, d] = imp::turned_32([a.0, b.0, c.0, d.0]);
+        [Self(a), Self(b), Self(c), Self(d)]
+    }
+    /// The sum of each.
+    #[inline(always)]
+    pub fn sums_of([a, b, c, d]: [Self; 4]) -> [i32; 4] {
+        imp::get_32(imp::sums_32([a.0, b.0, c.0, d.0]))
     }
     /// Two of them as numbers of 16 bits, or the nearest ones that fit.
     #[inline(always)]
@@ -1089,6 +1123,25 @@ mod imp {
             transmute::<uint8x16_t, I16x8>(vqtbl1q_u8(table, transmute::<I16x8, uint8x16_t>(bytes)))
         };
         all_32(v: i32) -> I32x4 = vdupq_n_s32(v);
+        of_32(v: [i32; 4]) -> I32x4 = transmute::<[i32; 4], I32x4>(v);
+        get_32(v: I32x4) -> [i32; 4] = transmute::<I32x4, [i32; 4]>(v);
+        sums_32(v: [I32x4; 4]) -> I32x4 = vpaddq_s32(vpaddq_s32(v[0], v[1]), vpaddq_s32(v[2], v[3]));
+        turned_32(v: [I32x4; 4]) -> [I32x4; 4] = {
+            let (a, b) = (vtrn1q_s32(v[0], v[1]), vtrn2q_s32(v[0], v[1]));
+            let (c, d) = (vtrn1q_s32(v[2], v[3]), vtrn2q_s32(v[2], v[3]));
+            let [a, b, c, d] = [
+                vreinterpretq_s64_s32(a),
+                vreinterpretq_s64_s32(b),
+                vreinterpretq_s64_s32(c),
+                vreinterpretq_s64_s32(d),
+            ];
+            transmute::<[int64x2_t; 4], [I32x4; 4]>([
+                vtrn1q_s64(a, c),
+                vtrn1q_s64(b, d),
+                vtrn2q_s64(a, c),
+                vtrn2q_s64(b, d),
+            ])
+        };
         add_32(a: I32x4, b: I32x4) -> I32x4 = vaddq_s32(a, b);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = vsubq_s32(a, b);
         down_32(v: I32x4, by: u32) -> I32x4 = vshlq_s32(v, vdupq_n_s32(-(by as i32)));
@@ -1516,6 +1569,19 @@ mod imp {
             )
         };
         all_32(v: i32) -> I32x4 = _mm_set1_epi32(v);
+        of_32(v: [i32; 4]) -> I32x4 = transmute::<[i32; 4], I32x4>(v);
+        get_32(v: I32x4) -> [i32; 4] = transmute::<I32x4, [i32; 4]>(v);
+        sums_32(v: [I32x4; 4]) -> I32x4 = sums_of_four(v);
+        turned_32(v: [I32x4; 4]) -> [I32x4; 4] = {
+            let (a, b) = (_mm_unpacklo_epi32(v[0], v[1]), _mm_unpackhi_epi32(v[0], v[1]));
+            let (c, d) = (_mm_unpacklo_epi32(v[2], v[3]), _mm_unpackhi_epi32(v[2], v[3]));
+            [
+                _mm_unpacklo_epi64(a, c),
+                _mm_unpackhi_epi64(a, c),
+                _mm_unpacklo_epi64(b, d),
+                _mm_unpackhi_epi64(b, d),
+            ]
+        };
         add_32(a: I32x4, b: I32x4) -> I32x4 = _mm_add_epi32(a, b);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = _mm_sub_epi32(a, b);
         down_32(v: I32x4, by: u32) -> I32x4 = _mm_sra_epi32(v, _mm_cvtsi32_si128(by as i32));
@@ -1832,6 +1898,11 @@ mod plain {
             at(-2, by[0]) | at(-1, by[1]) | at(1, by[2]) | at(2, by[3])
         };
         all_32(v: i32) -> I32x4 = [v; 4];
+        of_32(v: [i32; 4]) -> I32x4 = v;
+        get_32(v: I32x4) -> [i32; 4] = v;
+        sums_32(v: [I32x4; 4]) -> I32x4 = v.map(|v| v.into_iter().fold(0, i32::wrapping_add));
+        turned_32(v: [I32x4; 4]) -> [I32x4; 4] =
+            std::array::from_fn(|y| std::array::from_fn(|x| v[x][y]));
         add_32(a: I32x4, b: I32x4) -> I32x4 = each(a, b, i32::wrapping_add);
         sub_32(a: I32x4, b: I32x4) -> I32x4 = each(a, b, i32::wrapping_sub);
         down_32(v: I32x4, by: u32) -> I32x4 = v.map(|v| v >> by);
@@ -2117,6 +2188,16 @@ mod tests {
             assert_eq!(
                 low.narrow_within::<7>(high, I16x8::of(top)).get(),
                 plain::narrow_within::<7>(quarter[0], quarter[1], top)
+            );
+            let four = [low, high, sums[0], sums[1]].map(|v| imp::get_32(v.0));
+            let lanes = four.map(I32x4::of);
+            assert_eq!(I32x4::sums_of(lanes), plain::sums_32(four));
+            let turned = I32x4::turned(lanes).map(|v| imp::get_32(v.0));
+            assert_eq!(turned, plain::turned_32(four));
+            let times = imp::get_32(lanes[0].times(four[1]).0);
+            assert_eq!(
+                times,
+                std::array::from_fn(|i| four[0][i].wrapping_mul(four[1][i]))
             );
             let more = I32x4::all(i32::from(c[2]));
             for down in [0, 7, 12] {

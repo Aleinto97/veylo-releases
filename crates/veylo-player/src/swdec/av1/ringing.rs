@@ -3,8 +3,8 @@
 
 use super::super::bands::Sample;
 use super::super::kit::widest;
-use super::super::lanes::{turned, I16x8, U8x16};
-use super::super::rows::{Middle, Step};
+use super::super::lanes::{turned, I16x8, I32x4, U8x16};
+use super::super::rows::{Middle, Rows, Step};
 use super::super::smooth::Smoothed;
 
 /// The two steps along each direction, from the first to the last and on to the first two: what lies
@@ -33,46 +33,48 @@ pub(super) struct Strength {
 pub(super) fn direction<S: Sample>(from: &[S], stride: usize, depth: u32) -> (usize, i32) {
     let half = I16x8::all(128);
     let mut rows = [half; 8];
-    for (row, line) in rows.iter_mut().zip(from.chunks(stride)) {
-        let line = S::lanes(line.first_chunk().expect("eight"));
-        *row = line.down_by(depth - 8).sub(half);
+    for (row, line) in rows.iter_mut().zip(Rows::<S, 8>::new(from, stride, 8)) {
+        let line = S::lanes(line);
+        *row = match S::SMALL {
+            true => line.sub(half),
+            false => line.down_by(depth - 8).sub(half),
+        };
     }
     let sides = turned(rows);
     let [a, b, c, d, e, f, g, h] = rows;
     // (Costs of 32 bits: no sum here is above 1024.)
     let (steep, flat) = (halves(rows), halves(sides));
-    let cost = [
-        diagonal(rows),
-        flat[2],
-        flat[1],
-        flat[0],
-        diagonal([h, g, f, e, d, c, b, a]),
-        steep[0],
-        steep[1],
-        steep[2],
-    ];
-    let mut best = 0;
+    let one = I32x4::sums_of([diagonal(rows), flat[2], flat[1], flat[0]]);
+    let back = diagonal([h, g, f, e, d, c, b, a]);
+    let other = I32x4::sums_of([back, steep[0], steep[1], steep[2]]);
+    let cost = |way: usize| if way < 4 { one[way] } else { other[way & 3] };
+    let (mut best, mut most) = (0, cost(0));
     for way in 1..8 {
-        if cost[way] > cost[best] {
-            best = way;
-        }
+        // (The first of those that are alike.)
+        (best, most) = if cost(way) > most {
+            (way, cost(way))
+        } else {
+            (best, most)
+        };
     }
-    (best, (cost[best] - cost[(best + 4) & 7]) >> 10)
+    (best, (most - cost((best + 4) & 7)) >> 10)
 }
-/// Squares of sixteen numbers, each times its weight, summed up.
+/// The squares of sixteen sums, each times its weight. The weights of `high` are those of `low` the other way round
+/// but for the last one, of which there is no sum: so those of one weight are added first. In four parts.
 #[inline(always)]
-fn weighed(low: I16x8, high: I16x8, by: [[i32; 8]; 2]) -> i32 {
-    let mut sum = 0;
-    for (v, by) in [low, high].into_iter().zip(by) {
-        for (v, by) in v.get().into_iter().zip(by) {
-            sum += i32::from(v) * i32::from(v) * by;
-        }
-    }
-    sum
+fn weighed(low: I16x8, high: I16x8, by: [[i32; 4]; 2]) -> I32x4 {
+    let [first, rest] = low.each_by(low, high, high);
+    first.times(by[0]).add(rest.times(by[1]))
+}
+/// The other way round, from the one on that is `N` before the last.
+#[inline(always)]
+fn back<const N: i32>(v: I16x8) -> I16x8 {
+    let four = v.turned_in_four();
+    four.slide::<4>(four).slide::<N>(I16x8::all(0))
 }
 /// The sums along the diagonals.
 #[inline(always)]
-fn diagonal(rows: [I16x8; 8]) -> i32 {
+fn diagonal(rows: [I16x8; 8]) -> I32x4 {
     let [a, b, c, d, e, f, g, h] = rows;
     // Each row begins one place after the one before.
     let low = a
@@ -85,13 +87,11 @@ fn diagonal(rows: [I16x8; 8]) -> i32 {
         .add(last::<3>(d).add(last::<4>(e)))
         .add(last::<5>(f).add(last::<6>(g)))
         .add(last::<7>(h));
+    // (There are seven: the last one of the eight is nothing.)
     weighed(
         low,
-        high,
-        [
-            [840, 420, 280, 210, 168, 140, 120, 105],
-            [120, 140, 168, 210, 280, 420, 840, 0],
-        ],
+        back::<7>(high),
+        [[840, 420, 280, 210], [168, 140, 120, 105]],
     )
 }
 /// The first of a row that begins `N` places later, and those that come after the eighth.
@@ -106,23 +106,18 @@ fn last<const N: i32>(row: I16x8) -> I16x8 {
 /// The sums of three directions that go down: one place back every two rows, straight, and one place
 /// on.
 #[inline(always)]
-fn halves(rows: [I16x8; 8]) -> [i32; 3] {
-    const BY: [[i32; 8]; 2] = [
-        [420, 210, 140, 105, 105, 105, 105, 105],
-        [140, 210, 420, 0, 0, 0, 0, 0],
-    ];
-    let two = |i: usize| rows[2 * i].add(rows[2 * i + 1]);
-    let [a, b, c, d] = [two(0), two(1), two(2), two(3)];
+fn halves(rows: [I16x8; 8]) -> [I32x4; 3] {
+    let [a, b, c, d, e, f, g, h] = rows;
+    let [a, b, c, d] = [a.add(b), c.add(d), e.add(f), g.add(h)];
     let on = |a: I16x8, b: I16x8, c: I16x8, d: I16x8| {
         let low = a.add(first::<1>(b)).add(first::<2>(c).add(first::<3>(d)));
         let high = last::<1>(b).add(last::<2>(c)).add(last::<3>(d));
-        weighed(low, high, BY)
+        weighed(low, back::<3>(high), [[420, 210, 140, 105], [105; 4]])
     };
     let straight = a.add(b).add(c.add(d));
-    let none = I16x8::all(0);
     [
         on(d, c, b, a),
-        weighed(straight, none, [[105; 8], [0; 8]]),
+        weighed(straight, I16x8::all(0), [[105; 4]; 2]),
         on(a, b, c, d),
     ]
 }

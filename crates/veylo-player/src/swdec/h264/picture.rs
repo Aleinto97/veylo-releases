@@ -120,11 +120,20 @@ struct Scattered<S> {
 }
 struct Row<S> {
     band: Band<S>,
-    motion: [Vec<Motion>; 2],
+    motion: [Box<[Motion]>; 2],
 }
-/// How the macroblocks of one row move, or of two; nobody's for now.
-fn no_motion(columns: usize, unit: usize) -> [Vec<Motion>; 2] {
-    [1, 2].map(|row| vec![Motion::NONE; if row > unit { 0 } else { columns }])
+impl<S: Samples> Row<S> {
+    /// One of nobody's yet, or two where a band has two.
+    fn of(frame: &Frame<S>, size: Size) -> Self {
+        let unit = frame.rows.unit();
+        Self {
+            band: frame.shelf.band(size, unit),
+            motion: [1, 2].map(|row| match row <= unit {
+                true => frame.shelf.motion(size.columns),
+                false => Box::default(),
+            }),
+        }
+    }
 }
 
 pub(super) struct Maker<'a, S: Samples> {
@@ -152,7 +161,7 @@ pub(super) struct Maker<'a, S: Samples> {
     /// The row at hand, or the upper one of the two.
     pub row: usize,
     /// Of the one row or of both.
-    pub motion: [Vec<Motion>; 2],
+    pub motion: [Box<[Motion]>; 2],
     pub band: Band<S>,
     /// The one above it.
     pub above: Option<Band<S>>,
@@ -195,7 +204,7 @@ impl<'a, S: Samples> Maker<'a, S> {
             rows: frame.size.rows / lines_of(picture.part).1,
             ..frame.size
         };
-        let unit = frame.rows.unit();
+        let first = Row::of(frame, size);
         let depth = depth_of(sps);
         // (Of those of the picture before only that they are made is forgotten: whoever looks at one asks that first.)
         room.mbs.iter_mut().for_each(|mb| mb.slice = 0);
@@ -216,8 +225,8 @@ impl<'a, S: Samples> Maker<'a, S> {
             mbs: &mut room.mbs,
             slices: Vec::new(),
             row: 0,
-            motion: no_motion(size.columns, unit),
-            band: Band::new(size, unit),
+            motion: first.motion,
+            band: first.band,
             above: None,
             next: 0,
             scattered: None,
@@ -362,10 +371,7 @@ impl<'a, S: Samples> Maker<'a, S> {
     /// The macroblocks of the picture come in no order from now on.
     fn scatter(&mut self, groups: Vec<u8>) {
         let unit = self.frame.rows.unit();
-        let rows = (0..self.size.rows / unit).map(|_| Row {
-            band: Band::new(self.size, unit),
-            motion: no_motion(self.size.columns, unit),
-        });
+        let rows = (0..self.size.rows / unit).map(|_| Row::of(self.frame, self.size));
         self.scattered = Some(Scattered {
             groups,
             rows: rows.collect(),
@@ -408,23 +414,19 @@ impl<'a, S: Samples> Maker<'a, S> {
             Rows::Fields => field_of(self.part) * self.size.rows,
             _ => 0,
         };
-        let (motion, next) = match self.waiting.pop() {
-            Some(row) => (row.motion, row.band),
-            None => {
-                let mut next = Band::new(self.size, unit);
-                next.goes_under(&self.band, self.size, unit);
-                (no_motion(self.size.columns, unit), next)
-            }
-        };
-        let done = std::mem::replace(&mut self.motion, motion);
+        let next = self.waiting.pop().unwrap_or_else(|| {
+            let mut next = Row::of(self.frame, self.size);
+            next.band.goes_under(&self.band, self.size, unit);
+            next
+        });
+        let done = std::mem::replace(&mut self.motion, next.motion);
         for (i, motion) in done.into_iter().enumerate().take(unit) {
-            self.frame
-                .give_motion(before + self.row + i, motion.into_boxed_slice());
+            self.frame.give_motion(before + self.row + i, motion);
         }
         if self.smooth {
             self.smooth_rows();
         }
-        let made = std::mem::replace(&mut self.band, next);
+        let made = std::mem::replace(&mut self.band, next.band);
         if let Some(done) = self.above.replace(made) {
             self.give(self.row / unit - 1, done);
         }

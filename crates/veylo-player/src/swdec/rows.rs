@@ -122,6 +122,75 @@ impl<'a, S, const N: usize> Iterator for RowsMut<'a, S, N> {
     }
 }
 
+/// The lines of a block in two planes of one shape, the same ones of both at once: they are counted once.
+pub(super) struct Twice<'a, S, const N: usize> {
+    at: [*const S; 2],
+    stride: usize,
+    left: usize,
+    of: PhantomData<&'a [S]>,
+}
+impl<'a, S, const N: usize> Twice<'a, S, N> {
+    /// Those that begin with the first samples of `of`, which has them all.
+    #[inline(always)]
+    pub fn new(of: [&'a [S]; 2], stride: usize, many: usize) -> Self {
+        let least = of[0].len().min(of[1].len());
+        assert!(fit(least, stride, many, N), "there are not as many lines");
+        Self {
+            at: of.map(<[S]>::as_ptr),
+            stride,
+            left: many,
+            of: PhantomData,
+        }
+    }
+}
+impl<'a, S, const N: usize> Iterator for Twice<'a, S, N> {
+    type Item = [&'a [S; N]; 2];
+    #[inline(always)]
+    fn next(&mut self) -> Option<[&'a [S; N]; 2]> {
+        self.left = self.left.checked_sub(1)?;
+        // SAFETY: `new` saw that as many lines as are left lie in both slices, which are lent for as long.
+        let lines = self.at.map(|at| unsafe { &*at.cast::<[S; N]>() });
+        self.at = self.at.map(|at| at.wrapping_add(self.stride));
+        Some(lines)
+    }
+}
+/// The same to be written to.
+pub(super) struct TwiceMut<'a, S, const N: usize> {
+    at: [*mut S; 2],
+    stride: usize,
+    left: usize,
+    of: PhantomData<&'a mut [S]>,
+}
+impl<'a, S, const N: usize> TwiceMut<'a, S, N> {
+    /// Those that begin with the first samples of `of`, which has them all; none reaches into the next.
+    #[inline(always)]
+    pub fn new(of: [&'a mut [S]; 2], stride: usize, many: usize) -> Self {
+        let least = of[0].len().min(of[1].len());
+        assert!(
+            stride >= N && fit(least, stride, many, N),
+            "there are not as many lines"
+        );
+        Self {
+            at: of.map(<[S]>::as_mut_ptr),
+            stride,
+            left: many,
+            of: PhantomData,
+        }
+    }
+}
+impl<'a, S, const N: usize> Iterator for TwiceMut<'a, S, N> {
+    type Item = [&'a mut [S; N]; 2];
+    #[inline(always)]
+    fn next(&mut self) -> Option<[&'a mut [S; N]; 2]> {
+        self.left = self.left.checked_sub(1)?;
+        // SAFETY: `new` saw that as many lines as are left lie in both slices, which are lent for as long and have
+        // nothing in common, and that they lie at least `N` samples apart: none is handed out twice.
+        let lines = self.at.map(|at| unsafe { &mut *at.cast::<[S; N]>() });
+        self.at = self.at.map(|at| at.wrapping_add(self.stride));
+        Some(lines)
+    }
+}
+
 /// Lines of one block, each with that of another it goes to.
 pub(super) struct Both<'a, S, O, const N: usize, const M: usize> {
     from: *const S,
@@ -242,6 +311,37 @@ mod tests {
         let mut some = RowsMut::<u8, 2>::new(&mut out, 4, 3);
         assert_eq!(some.some(), Some([&mut [0, 2], &mut [9, 11]]));
         assert!(some.some::<2>().is_none() && some.some::<1>().is_some());
+    }
+    /// Lines of two planes come together, and no more than both have.
+    #[test]
+    fn two_planes_are_gone_through_at_once() {
+        let (one, other): (Vec<u8>, Vec<u8>) = ((0..20).collect(), (100..120).collect());
+        let lines: Vec<_> = Twice::<u8, 2>::new([&one, &other], 9, 3).collect();
+        let right = [
+            [&[0, 1], &[100, 101]],
+            [&[9, 10], &[109, 110]],
+            [&[18, 19], &[118, 119]],
+        ];
+        assert_eq!(lines, right);
+        let (mut a, mut b) = ([0; 7], [0; 8]);
+        let outs = TwiceMut::<u8, 3>::new([&mut a, &mut b], 4, 2);
+        for (i, [u, v]) in outs.enumerate() {
+            (u[2], v[0]) = (1 + i as u8, 7 + i as u8);
+        }
+        assert_eq!((a, b), ([0, 0, 1, 0, 0, 0, 2], [7, 0, 0, 0, 8, 0, 0, 0]));
+        let asked = |long: usize, stride: usize, many: usize| {
+            let asked = std::panic::catch_unwind(|| {
+                let (mut a, mut b) = ([0; 20], [0; 20]);
+                Twice::<u8, 4>::new([&one, &other[..long]], stride, many).count()
+                    + TwiceMut::<u8, 4>::new([&mut a[..long], &mut b], stride, many).count()
+            });
+            asked.ok()
+        };
+        assert_eq!(asked(20, 8, 3), Some(6));
+        assert_eq!(asked(20, 4, 5), Some(10));
+        for (long, stride, many) in [(19, 8, 3), (20, 8, 4), (20, 3, 2), (20, usize::MAX, 3)] {
+            assert_eq!(asked(long, stride, many), None, "{long} {stride} {many}");
+        }
     }
     /// What lies around a block is asked for once, and no more is handed out than there is.
     #[test]

@@ -44,7 +44,7 @@ use crate::bitstream::h264_dpb::{self, CurrentPicture, Dpb, DpbPicture, Part};
 use crate::bitstream::{packet_nals, BitReader, ColorSignal, NalHeader, StreamLight, TrackUnits};
 use crate::{Packet, PlayerError, Result, VideoCodec, VideoDecoder, VideoFrame, VideoTrackInfo};
 use filter::Samples;
-use frame::{Frame, Rows, Size};
+use frame::{Frame, Rows, Shelf, Size};
 use picture::{Maker, Picture, Room, Spare};
 use residual::Factors;
 use slice::{lists_of_pairs, Job, Reference, Rest};
@@ -93,6 +93,7 @@ struct Pictures<S: Samples> {
     size: Size,
     depth: [u32; 2],
     kept: HashMap<u32, Arc<Frame<S>>>,
+    shelf: Arc<Shelf<S>>,
     /// Those that may not be whole yet, or a field of them.
     flight: Flight,
 }
@@ -102,6 +103,7 @@ impl<S: Samples> Pictures<S> {
             size: size_of(sps),
             depth: depth_of(sps),
             kept: HashMap::new(),
+            shelf: Arc::default(),
             flight: Flight::default(),
         }
     }
@@ -121,7 +123,7 @@ impl<S: Samples> Pictures<S> {
         let rows = Rows::of(part, sps);
         let spare: Option<Spare<S>> =
             spare.and_then(|(id, part)| Some((Arc::clone(self.kept.get(&id)?), part)));
-        let grey = || Arc::new(Frame::grey(self.size, number, self.depth));
+        let grey = || Arc::new(Frame::grey(self.size, number, self.depth, &self.shelf));
         let mut empty = None;
         let mut jobs = Vec::with_capacity(slices.len());
         for slice in slices {
@@ -169,7 +171,7 @@ impl<S: Samples> Pictures<S> {
         let frame = self
             .kept
             .entry(number)
-            .or_insert_with(|| Arc::new(Frame::new(self.size, number, rows)));
+            .or_insert_with(|| Arc::new(Frame::new(self.size, number, rows, &self.shelf)));
         let frame = Arc::clone(frame);
         let own = Arc::new(Made(vec![Arc::clone(&frame)], part));
         let (depth, sps, stop) = (self.depth, Arc::clone(sps), Arc::clone(stop));
@@ -196,7 +198,7 @@ impl<S: Samples> Pictures<S> {
     }
     /// Something to begin with, where the picture before is not there: nothing made from it is shown.
     fn stand_in(&mut self, number: u32) {
-        let grey = Frame::grey(self.size, number, self.depth);
+        let grey = Frame::grey(self.size, number, self.depth, &self.shelf);
         self.kept.insert(number, Arc::new(grey));
     }
     /// Those whose second field never came.

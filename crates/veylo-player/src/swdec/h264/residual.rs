@@ -1,7 +1,8 @@
 //! What a macroblock adds to its prediction: coefficients, and the samples they stand for (8.5).
 
 use super::super::bands::Sample;
-use super::super::lanes::{turned, I16x8};
+use super::super::kit::widest;
+use super::super::lanes::{turned, I16x8, I32x4};
 use super::super::rows::RowsMut;
 use super::tables::{NORM_ADJUST_4X4, NORM_ADJUST_8X8};
 use crate::bitstream::h264::Pps;
@@ -139,35 +140,54 @@ impl Beside for I16x8 {
         self.down::<BY>()
     }
 }
+/// `N` times four numbers of 32 bits.
 #[derive(Clone, Copy)]
-struct Wide<const N: usize>([i32; N]);
+struct Wide<const N: usize>([I32x4; N]);
 impl<const N: usize> Beside for Wide<N> {
     #[inline(always)]
     fn add(mut self, other: Self) -> Self {
         for (v, other) in self.0.iter_mut().zip(other.0) {
-            *v += other;
+            *v = v.add(other);
         }
         self
     }
     #[inline(always)]
     fn sub(mut self, other: Self) -> Self {
         for (v, other) in self.0.iter_mut().zip(other.0) {
-            *v -= other;
+            *v = v.sub(other);
         }
         self
     }
     #[inline(always)]
     fn down<const BY: i32>(mut self) -> Self {
         for v in &mut self.0 {
-            *v >>= BY;
+            *v = v.down(BY as u32);
         }
         self
     }
 }
 /// Rows for columns.
 #[inline(always)]
-fn across<const N: usize>(c: [Wide<N>; N]) -> [Wide<N>; N] {
-    std::array::from_fn(|y| Wide(std::array::from_fn(|x| c[x].0[y])))
+fn across_4(c: [Wide<1>; 4]) -> [Wide<1>; 4] {
+    let [a, b, c, d] = I32x4::turned([c[0].0[0], c[1].0[0], c[2].0[0], c[3].0[0]]);
+    [Wide([a]), Wide([b]), Wide([c]), Wide([d])]
+}
+#[inline(always)]
+fn across_8(c: [Wide<2>; 8]) -> [Wide<2>; 8] {
+    let square = |x: usize, h: usize| {
+        I32x4::turned([c[x].0[h], c[x + 1].0[h], c[x + 2].0[h], c[x + 3].0[h]])
+    };
+    let (a, b, c, d) = (square(0, 0), square(4, 0), square(0, 1), square(4, 1));
+    [
+        Wide([a[0], b[0]]),
+        Wide([a[1], b[1]]),
+        Wide([a[2], b[2]]),
+        Wide([a[3], b[3]]),
+        Wide([c[0], d[0]]),
+        Wide([c[1], d[1]]),
+        Wide([c[2], d[2]]),
+        Wide([c[3], d[3]]),
+    ]
 }
 #[inline(always)]
 fn four<T: Beside>([a, b, c, d]: [T; 4]) -> [T; 4] {
@@ -254,29 +274,53 @@ impl Transformed for u8 {
 impl Transformed for u16 {
     type Number = i32;
     fn add_4x4(out: &mut [u16], stride: usize, c: &[i32; 16], top: i32) {
-        let c = c.as_chunks().0;
-        let columns = std::array::from_fn(|x| Wide(c[x]));
-        add(out, stride, &four(across(four(columns))), top);
-    }
-    fn add_8x8(out: &mut [u16], stride: usize, c: &[i32; 64], top: i32) {
-        let c = c.as_chunks().0;
-        let columns = std::array::from_fn(|x| Wide(c[x]));
-        add(out, stride, &eight(across(eight(columns))), top);
-    }
-    fn add_average<const N: usize>(out: &mut [u16], stride: usize, v: i32, top: i32) {
-        add(out, stride, &[Wide([v; N]); N], top);
-    }
-}
-/// Adds `N` x `N` samples to those that are there. (In 16 bits, which hold what any stream that is
-/// right adds: the processor takes a line at once.)
-#[inline(always)]
-fn add<const N: usize>(out: &mut [u16], stride: usize, rows: &[Wide<N>; N], top: i32) {
-    for (line, row) in RowsMut::<u16, N>::new(out, stride, N).zip(rows) {
-        for (o, more) in line.iter_mut().zip(row.0) {
-            let sum = (*o as i16).saturating_add(((more + 32) >> 6) as i16);
-            *o = sum.max(0).min(top as i16) as u16;
+        let mut columns = [Wide([I32x4::all(0)]); 4];
+        for (column, c) in columns.iter_mut().zip(c.as_chunks().0) {
+            column.0 = [I32x4::of(*c)];
+        }
+        let rows = four(across_4(four(columns)));
+        let lines = RowsMut::<u16, 4>::new(out, stride, 4);
+        for (line, Wide([row])) in lines.zip(rows) {
+            let more = row.narrow_rounded::<6>(row);
+            let mut eight = [0; 8];
+            eight[..4].copy_from_slice(line);
+            line.copy_from_slice(&added(&eight, more, top)[..4]);
         }
     }
+    #[inline(never)]
+    fn add_8x8(out: &mut [u16], stride: usize, c: &[i32; 64], top: i32) {
+        widest(
+            #[inline(always)]
+            || {
+                let mut columns = [Wide([I32x4::all(0); 2]); 8];
+                for (column, c) in columns.iter_mut().zip(c.as_chunks::<8>().0) {
+                    let halves = c.as_chunks().0;
+                    column.0 = [I32x4::of(halves[0]), I32x4::of(halves[1])];
+                }
+                let rows = eight(across_8(eight(columns)));
+                let lines = RowsMut::<u16, 8>::new(out, stride, 8);
+                for (line, Wide([one, other])) in lines.zip(rows) {
+                    *line = added(line, one.narrow_rounded::<6>(other), top);
+                }
+            },
+        );
+    }
+    fn add_average<const N: usize>(out: &mut [u16], stride: usize, v: i32, top: i32) {
+        let more = I32x4::all(v);
+        let more = more.narrow_rounded::<6>(more);
+        for line in RowsMut::<u16, N>::new(out, stride, N) {
+            let mut eight = [0; 8];
+            eight[..N].copy_from_slice(line);
+            line.copy_from_slice(&added(&eight, more, top)[..N]);
+        }
+    }
+}
+/// Eight samples with something added to each. (In 16 bits, which hold what any stream that is right adds.)
+#[inline(always)]
+fn added(line: &[u16; 8], more: I16x8, top: i32) -> [u16; 8] {
+    let sum = I16x8::of(line.map(|v| v as i16)).add_most(more);
+    let v = sum.within(I16x8::all(0), I16x8::all(top as i16)).get();
+    v.map(|v| v as u16)
 }
 
 /// What a block without a transform says of each of its samples, line by line. `along`: each says only how it

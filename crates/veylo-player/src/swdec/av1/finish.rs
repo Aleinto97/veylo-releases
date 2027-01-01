@@ -251,7 +251,7 @@ impl<S: Rung> Finish<S> {
         let mut clean = std::mem::take(&mut self.clean);
         let mut bands = std::mem::take(&mut self.bands);
         if !direct {
-            clean.clear();
+            // (What was in it is written over, or is not looked at.)
             clean.resize(room * (restore::LINES + 2 * AROUND), S::default());
         }
         let high = 8 >> down;
@@ -283,7 +283,6 @@ impl<S: Rung> Finish<S> {
         let mut grown = std::mem::take(&mut self.wide);
         if let Some(wider) = &self.wider {
             own_room = wide + 2 * AROUND + ROOM;
-            grown.clear();
             grown.resize(own_room * (restore::LINES + 2 * AROUND), S::default());
             for y in AROUND..AROUND + end - first {
                 let line = &own[y * room + AROUND..][..whole[0]];

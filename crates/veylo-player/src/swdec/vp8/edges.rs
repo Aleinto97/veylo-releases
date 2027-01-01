@@ -1,6 +1,7 @@
 //! The filter over the edges of squares, and of the squares of 4 x 4 within them (section 15): sixteen
 //! samples along an edge at once, of luma or of both planes of chroma.
 
+use super::super::kit::widest;
 use super::super::lanes::{columns_of, rows_of, I16x8, U8x16};
 use super::super::rows::RowsMut;
 use super::super::smooth::Row as _;
@@ -54,7 +55,22 @@ impl Smooth {
     /// Smooths the edges of a square: those to its left and above it, where others are (`there`), and those
     /// within it if `inside` says so. `now`: the lines at hand, `before`: those that end where they begin;
     /// `at`: its place in luma.
+    #[inline(never)]
     pub fn square(
+        &self,
+        planes: &mut [Lines; 3],
+        arg2: [usize; 2],
+        level: u8,
+        inside: bool,
+        there: [bool; 2],
+    ) {
+        widest(
+            #[inline(always)]
+            || self.square_made(planes, arg2, level, inside, there),
+        )
+    }
+    #[inline(always)]
+    fn square_made(
         &self,
         planes: &mut [Lines; 3],
         [x, y]: [usize; 2],

@@ -653,6 +653,14 @@ impl<S: Samples, const FILM: bool> Slice<'_, '_, S, FILM> {
             Some((from, self.moves.far[list][by * 4 + bx].map(i32::from)))
         };
         let from = [of(0), of(1)];
+        let ahead = cfg!(target_arch = "x86_64") && !S::SMALL && FILM;
+        if ahead && (bx, by) == (0, 0) && self.part == Part::Whole {
+            for (from, far) in from.into_iter().flatten() {
+                let at = [self.x * 16, self.line].map(|v| v as i32);
+                let at = [at[0] + (far[0] >> 2), at[1] + (far[1] >> 2)];
+                from.frame.fetch(self.x, at);
+            }
+        }
         let mut room = self.room.take().unwrap_or_else(|| Box::new(Room::new()));
         let weighed = self.is_weighed(refs);
         match from {

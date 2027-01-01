@@ -105,7 +105,7 @@ fn make<S: Samples>(sps: &Sps, part: Part, slices: Vec<KeySlice>) -> Result<[Vec
 }
 /// The picture of these slices, if they are all of it.
 fn whole<S: Samples>(sps: &Sps, part: Part, jobs: &[Job<S>], own_way: bool) -> Option<Frame<S>> {
-    let frame = Frame::<S>::new(size_of(sps), 1, Rows::of(part, sps));
+    let frame = Frame::<S>::new(size_of(sps), 1, Rows::of(part, sps), &Arc::default());
     frame.leave_alone(part);
     let picture = Picture {
         part,
