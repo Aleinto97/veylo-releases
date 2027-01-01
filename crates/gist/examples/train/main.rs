@@ -2,10 +2,10 @@
 //!
 //!     cargo run --release -p veylo-gist --example train -- <folder> [gist.bin]
 //!
-//! `folder` is what `tools/gist/prepare.py` lays out. Without a file to write, it learns from nine
+//! `folder` is what `tools/do.sh gist prepare` lays out. Without a file to write, it learns from nine
 //! films of ten and sits the exam about the tenth; with one, it learns from all, and tells in
 //! `near.tsv` in the folder which titles are near each other, for the index inside the app
-//! (`tools/atlas/build.py`). `strict` after them: nor does it learn of the topics the exam asks
+//! (`tools/do.sh atlas build`). `strict` after them: nor does it learn of the topics the exam asks
 //! about.
 //!
 //! The lessons, all at once and a little of each: say of a text what the model before said of the
@@ -88,7 +88,7 @@ fn piece(texts: &[Vec<u32>; TEXTS], r: &mut Rng, not: Option<usize>) -> (usize, 
     (kind, feats(&text[from..from + long]))
 }
 
-/// For `tools/atlas/build.py`: a line for each title, its key, then the titles nearest to it with
+/// For `tools/do.sh atlas build`: a line for each title, its key, then the titles nearest to it with
 /// how near they are.
 fn near_each_other(data: &Data, rows: &[Vec<f32>]) -> String {
     let mut middle = vec![0f32; D];

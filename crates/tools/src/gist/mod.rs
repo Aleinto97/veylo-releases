@@ -28,6 +28,7 @@ pub fn run(with: &[String]) -> Result<()> {
     let what = words.word()?;
     let folder = Folder::new(&words.path()?);
     match (&*what, fetches) {
+        ("prepare", true) => prepare::fetch_more(&folder),
         ("prepare", false) => prepare::lay_out(&folder),
         ("said", true) => said::fetch(&folder),
         ("said", false) => said::lay_out(&folder),

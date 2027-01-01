@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use veylo_base::error::Result;
 use veylo_base::{bail, ensure};
+use veylo_http::here::Response;
 use veylo_http::Client;
 
 pub struct Web(Client);
@@ -15,6 +16,10 @@ impl Web {
             .user_agent(name)
             .read_timeout(Duration::from_secs(180));
         Self(client.build())
+    }
+    /// What stands there, for whoever reads it as it comes.
+    pub fn open(&self, url: &str) -> Result<Response> {
+        Ok(self.0.get(url).send_here()?.error_for_status()?)
     }
     /// What stands there. Where nobody answers, or not now, it is asked for again after each of these pauses.
     pub fn get(&self, url: &str, pauses: &[u64]) -> Result<Vec<u8>> {

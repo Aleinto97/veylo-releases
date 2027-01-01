@@ -5,11 +5,13 @@
 //! the leads. How near two titles are in what they are about is told by the model inside the app (`crates/gist`), as it
 //! learns from their stories.
 
+pub mod fetch;
 pub mod folder;
 mod genres;
 mod near;
 mod people;
 mod titles;
+pub mod wiki;
 mod write;
 
 use std::collections::{HashMap, HashSet};
@@ -21,7 +23,8 @@ use self::folder::Folder;
 use self::titles::{Labels, Title};
 use crate::{root, Words};
 
-pub const HOW: &str = "build <folder>   the index inside the app, from the tables that were fetched, in this order:
+pub const HOW: &str = "fetch <folder>   what the index is made of: run it again to go on, or delete a file to have it anew
+    build <folder>   the index inside the app, from the tables that were fetched, in this order:
       tools/do.sh atlas fetch <folder>      hours: the services are asked politely
       tools/do.sh atlas build <folder>      which titles there are
       tools/do.sh gist prepare <folder>     and what it says at its head: the model is taught anew (gist/near.tsv)
@@ -37,6 +40,11 @@ const SERIES: usize = 6_600;
 pub fn run(with: &[String]) -> Result<()> {
     let mut words = Words::new(with);
     match words.word()?.as_str() {
+        "fetch" => {
+            let folder = words.path()?;
+            std::fs::create_dir_all(&folder)?;
+            fetch::all(&Folder::new(&folder))
+        }
         "build" => build(words),
         other => bail!("{other}? What there is:\n    {HOW}"),
     }

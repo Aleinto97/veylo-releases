@@ -1,5 +1,5 @@
 //! The index inside the app: about thirty thousand films and series and the people who made them,
-//! made from Wikidata (CC0) by `tools/atlas/build.py`. It answers while a word is still being
+//! made from Wikidata (CC0) by `tools/do.sh atlas build`. It answers while a word is still being
 //! typed, without a network: titles in English and Italian, actors and directors, genres (an
 //! Italian comedy is one), and what else a film is like. The catalogs add what it lacks.
 //!
@@ -56,7 +56,7 @@ impl Column {
 const NONE: u32 = u32::MAX;
 const VERSION: u32 = 2;
 /// IMDb numbers of films that show children in sexual scenes: neither the index nor anything
-/// Veylo lists by itself has them (`tools/atlas/build.py` reads them from here).
+/// Veylo lists by itself has them (`tools/do.sh atlas build` reads them from here).
 const NEVER: [u32; 3] = [76749, 77682, 125845];
 pub(crate) fn left_out(imdb: u32) -> bool {
     NEVER.contains(&imdb)
@@ -620,7 +620,7 @@ pub(crate) fn faces(kept: &[std::sync::Arc<Media>], most: usize) -> Vec<Person> 
 }
 
 /// Titles like `m`, nearest first: what the index worked out from their stories, genres, people
-/// and times (`tools/atlas/build.py`), or, for a title newer than the index, from what its page
+/// and times (`tools/do.sh atlas build`), or, for a title newer than the index, from what its page
 /// says about it.
 pub(crate) fn like(m: &Media, clues: &Clues) -> Vec<Media> {
     let a = atlas();

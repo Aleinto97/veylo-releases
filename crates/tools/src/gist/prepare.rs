@@ -10,15 +10,22 @@
 //! `tools/gist/exam.txt` holds the questions of the exam, in both languages, and the themes that answer them.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use veylo_base::ensure;
 use veylo_base::error::{Context, Result};
 use veylo_base::json::{self, Value};
 
 use super::themes::{self, stems, Themes};
+use crate::atlas::fetch::{self, Asks, TEXT};
 use crate::atlas::folder::{item, spaced, strings, Folder};
+use crate::atlas::wiki::{text_of, Wiki};
 use crate::root;
+use crate::web::Web;
 
 const SHORT: &str = "short_en.jsonl";
 /// One title of so many is kept for the exam.
@@ -127,6 +134,163 @@ fn in_exam<'q>(
     let mut titles: Vec<&String> = titles.filter(|q| exam.contains(*q)).collect();
     titles.sort_unstable();
     titles
+}
+
+/// Fetches what only the model wants: the Italian plots, what critics wrote, and the few sentences of each title.
+pub fn fetch_more(folder: &Folder) -> Result<()> {
+    let (web, reads) = (fetch::web(), Wiki::new());
+    for kind in ["film", "tv"] {
+        let (file, names) = (
+            format!("both_{kind}_it"),
+            fetch::articles(folder, kind, "it")?,
+        );
+        let asks = Asks {
+            wiki: "it",
+            file: &file,
+            names: &names,
+            property: TEXT,
+            lanes: 3,
+        };
+        let story = |page: &Value| {
+            reads
+                .story(text_of(page))
+                .map(Value::String)
+                .into_iter()
+                .collect()
+        };
+        fetch::wikipedia(folder, &web, &asks, story)?;
+    }
+    // Of the most read titles only, first the most read: the articles of the others say little of this.
+    for (wiki, kind, most) in [
+        ("en", "film", 9000),
+        ("it", "film", 6000),
+        ("en", "tv", 2500),
+        ("it", "tv", 1500),
+    ] {
+        let (file, views) = (
+            format!("critics_{kind}_{wiki}"),
+            folder.json(&format!("views_{kind}_{wiki}"))?,
+        );
+        let mut names: Vec<(String, String)> =
+            fetch::articles(folder, kind, wiki)?.into_iter().collect();
+        names.sort_by_key(|(_, q)| {
+            std::cmp::Reverse(views.get(q).and_then(Value::as_i64).unwrap_or(0))
+        });
+        let names = names.into_iter().take(most).collect();
+        let asks = Asks {
+            wiki,
+            file: &file,
+            names: &names,
+            property: TEXT,
+            lanes: 3,
+        };
+        let critics = |page: &Value| {
+            reads
+                .critics(text_of(page))
+                .map(Value::String)
+                .into_iter()
+                .collect()
+        };
+        fetch::wikipedia(folder, &web, &asks, critics)?;
+    }
+    fetch_sentences(folder, &web)
+}
+/// What Cinemeta tells of each title, seven a second; goes on where it stopped.
+fn fetch_sentences(folder: &Folder, web: &Web) -> Result<()> {
+    let have: HashSet<String> = folder
+        .text(SHORT)?
+        .lines()
+        .filter_map(|line| {
+            json::from_str::<Value>(line)
+                .ok()?
+                .get(0)?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    let (ids, kinds, known) = (numbers(folder)?, kinds(folder)?, index()?);
+    let mut told: HashSet<String> = HashSet::new();
+    for kind in ["film", "tv"] {
+        told.extend(
+            first_texts(folder, &format!("plot_{kind}_en"))?
+                .into_iter()
+                .map(|(q, _)| q),
+        );
+    }
+    let is_listed = |id: &str| number(id).is_some_and(|number| known.contains_key(&number));
+    let todo = ids
+        .iter()
+        .filter(|(q, id)| (told.contains(*q) || is_listed(id)) && !have.contains(*q));
+    let mut todo: Vec<(&String, &String)> = todo.collect();
+    todo.sort_unstable();
+    println!("{} titles to ask for", todo.len());
+    let out = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(folder.at(SHORT))?;
+    let (out, next, turn) = (
+        Mutex::new(out),
+        AtomicUsize::new(0),
+        Mutex::new(Instant::now()),
+    );
+    let one = |q: &str, id: &str| -> Result<Value> {
+        let kind = if kinds.get(q) == Some(&"tv") {
+            "series"
+        } else {
+            "movie"
+        };
+        {
+            let mut turn = turn.lock().unwrap_or_else(|held| held.into_inner());
+            std::thread::sleep(turn.saturating_duration_since(Instant::now()));
+            *turn = Instant::now() + Duration::from_secs(1) / 7;
+        }
+        let said = web.get(
+            &format!("https://v3-cinemeta.strem.io/meta/{kind}/{id}.json"),
+            &[4, 20, 40],
+        );
+        // (Of some nothing is known.)
+        let said = said
+            .ok()
+            .and_then(|said| json::from_slice::<Value>(&said).ok())
+            .unwrap_or_default();
+        let meta = said.get("meta").cloned().unwrap_or_default();
+        let text = |name: &str| spaced(meta.get(name).and_then(Value::as_str).unwrap_or_default());
+        let year = if text("releaseInfo").is_empty() {
+            text("year")
+        } else {
+            text("releaseInfo")
+        };
+        let year: String = year.chars().take(4).collect();
+        Ok(json::json!([
+            q,
+            id,
+            text("name"),
+            year,
+            strings(meta.get("genres")),
+            text("description")
+        ]))
+    };
+    let lane = || -> Result<()> {
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some((q, id)) = todo.get(at) else {
+                return Ok(());
+            };
+            let row = json::to_string(&one(q, id)?) + "\n";
+            out.lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .write_all(row.as_bytes())?;
+            if (at + 1) % 1000 == 0 {
+                println!("{} of {}", at + 1, todo.len());
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..8).map(|_| scope.spawn(lane)).collect();
+        lanes
+            .into_iter()
+            .try_for_each(|lane| lane.join().unwrap_or(Ok(())))
+    })
 }
 
 pub fn lay_out(folder: &Folder) -> Result<()> {
