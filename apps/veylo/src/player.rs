@@ -2324,6 +2324,8 @@ impl Session {
             if back.hide {
                 self.tap_hidden = true;
                 self.put_away = Some(Instant::now() + tv::PUT_AWAY);
+                // (Somebody is there: the quiet screen does not come in the controls' place.)
+                self.last_input = Instant::now();
                 controls = false;
             }
             if back.dismiss {
@@ -7177,6 +7179,17 @@ mod tests {
         assert!(tv.press(&[Key::Escape]).is_none(), "it is not left");
         tv.until("the film is back", |t| !t.session.quiet.is_up());
         assert!(tv.session.visible);
+        // Just before it would come Back puts the controls away, and the next one leaves: it does not
+        // come in between, which took two presses more.
+        tv.session.last_input = ago(13);
+        assert!(tv.press(&[Key::Escape]).is_none());
+        assert!(!tv.session.visible);
+        let waited = Instant::now();
+        tv.until("a while", |_| {
+            waited.elapsed() > Duration::from_millis(1500)
+        });
+        assert!(!tv.session.quiet.is_up());
+        assert!(tv.press(&[Key::Escape]).is_some(), "it is left");
 
         drop(tv);
         let mut tv = Sofa::new(177.);
