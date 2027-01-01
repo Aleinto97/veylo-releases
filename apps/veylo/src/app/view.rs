@@ -76,7 +76,7 @@ pub(super) use tv_title::TitleNav;
 pub(super) use tvnav::swallow as swallow_travel;
 pub(super) fn setup(ctx: &Context) {
     let mut defs = FontDefinitions::default();
-    // Static weights cut from two variable fonts (see `tools/fonts/cut.py`): egui cannot set a
+    // Static weights cut from two variable fonts (`tools/do.sh fonts`): egui cannot set a
     // variable font's weight.
     for (name, data) in [
         (

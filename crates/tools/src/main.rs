@@ -7,6 +7,7 @@ mod atlas;
 mod bytes;
 mod clips;
 mod dice;
+mod fonts;
 mod gist;
 mod icons;
 mod ipk;
@@ -41,6 +42,7 @@ const ALL: &[(&str, &str, Does)] = &[
     ("clips", clips::HOW, clips::make),
     ("atlas", atlas::HOW, atlas::run),
     ("gist", gist::HOW, gist::run),
+    ("fonts", fonts::HOW, fonts::run),
     ("letters", letters::HOW, letters::fetch),
     ("rules", rules::HOW, rules::test),
     ("fake-release", serve::RELEASE, serve::release),
