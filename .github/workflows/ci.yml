@@ -16,7 +16,8 @@
 #                    and the picture's renderer
 #   check-android    clippy -D warnings for aarch64-linux-android and thumbv7neon-linux-androideabi
 #   check-webos      the LG build of player and app (feature webos): clippy, and the whole player
-#                    against a stand-in for the television's pipeline
+#                    against a stand-in for the television's pipeline; the decoders by 32-bit ARM's
+#                    instructions, under an emulator
 #   package-linux    tools/release.sh -> install.sh -> the INSTALLED copy: --version, --self-test,
 #                    launch under Xvfb and headless Weston, the colour-bar
 #                    picture test, the renderer colour test, the
@@ -380,6 +381,18 @@ jobs:
         run: cargo clippy -p veylo --locked --features webos-dev --all-targets -- -D warnings
       - name: App tests
         run: cargo test -p veylo --locked --features webos-dev --lib -- webos updater player
+      # Televisions are 32-bit ARM, whose vector instructions are written by hand (swdec/lanes/arm.rs):
+      # every one of them against plain sums, and a film of every format, run by an emulator.
+      - name: Decoders by a television's instructions
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS: -Ctarget-feature=+neon,+vfp4
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+          rustup target add armv7-unknown-linux-gnueabihf
+          cargo test -p veylo-player --locked --no-default-features --lib --target armv7-unknown-linux-gnueabihf \
+            -- swdec::lanes swdec::kit every_picture_is_the_right_one
 
   package-linux:
     needs: changes

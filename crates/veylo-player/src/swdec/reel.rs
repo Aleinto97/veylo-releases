@@ -379,11 +379,17 @@ pub(super) fn threads(wide: u32, high: u32) -> usize {
 }
 
 /// How many pictures may wait to be shown while they are made, of a video with so many a second. A
-/// film needs no more than a few, and each is 25 MB in 4K; one with more to do takes all threads.
-/// (After a jump none of them is shown before its place is reached: then all threads work anyway.)
+/// film needs no more than a few, and each is 25 MB in 4K; one with more to do takes all threads. (After
+/// a jump none of them is shown before its place is reached: then all threads work anyway. A processor of
+/// 32 bits, as televisions have it, is so slow that a film needs all four cores.)
 pub(super) fn ahead(fps: f64, threads: usize) -> usize {
     let film = fps > 0.0 && fps <= 35.0;
-    threads.min(if film { 3 } else { usize::MAX })
+    let few = if cfg!(target_pointer_width = "32") {
+        4
+    } else {
+        3
+    };
+    threads.min(if film { few } else { usize::MAX })
 }
 
 #[cfg(test)]

@@ -2122,19 +2122,23 @@ fn coefficients_read<N: Number, const KIND: usize, const L: usize, const FIELD: 
     let mut count = 0;
     let mut i = 0;
     while i + 1 < most {
-        let (some, last) = match KIND {
-            LUMA_8X8 => (
-                some8 + usize::from(of8[i]),
-                last8 + usize::from(LAST_COEFF_8X8[i]),
-            ),
-            CHROMA_AVERAGES => (some + 44 + i.min(2), last + 44 + i.min(2)),
+        let place = match KIND {
+            CHROMA_AVERAGES => i.min(2),
             // (Each context for twice as many of them.)
-            CHROMA_AVERAGES_8 => (some + 44 + (i / 2).min(2), last + 44 + (i / 2).min(2)),
-            _ => (some + OFFSET[KIND] + i, last + OFFSET[KIND] + i),
+            CHROMA_AVERAGES_8 => (i / 2).min(2),
+            _ => i,
+        };
+        let some = match KIND {
+            LUMA_8X8 => some8 + usize::from(of8[i]),
+            _ => some + OFFSET[KIND] + place,
         };
         if c.bin(&mut states[some]) {
             at[count & 63] = i as u8;
             count += 1;
+            let last = match KIND {
+                LUMA_8X8 => last8 + usize::from(LAST_COEFF_8X8[i]),
+                _ => last + OFFSET[KIND] + place,
+            };
             if c.bin(&mut states[last]) {
                 break;
             }

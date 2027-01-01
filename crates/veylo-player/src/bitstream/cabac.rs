@@ -60,66 +60,83 @@ const TRANS_LPS: [u8; 64] = [
 ];
 
 /// What follows from a state: all of it is fetched at once, before the range is known, for each bin
-/// needs it.
+/// needs it. (Where a shift of so many bits takes ten steps, each part is fetched by itself.)
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct State {
     /// By two bits of the range: that of the less probable symbol made 9 bits wide again, and above
-    /// those by how many bits it was moved for that; 16 bits of each.
+    /// those by how many bits it was moved for that.
+    #[cfg(target_pointer_width = "64")]
     after: u64,
-    /// The same range as it is; 8 bits of each.
+    #[cfg(not(target_pointer_width = "64"))]
+    after: [u16; 4],
+    /// The same range as it is.
+    #[cfg(target_pointer_width = "64")]
     less: u32,
+    #[cfg(not(target_pointer_width = "64"))]
+    less: [u8; 4],
     /// The next state after the more probable symbol, and above it that after the less probable one.
     next: u16,
 }
 impl State {
+    #[cfg(target_pointer_width = "64")]
+    const fn new(after: [u16; 4], less: [u8; 4], next: u16) -> Self {
+        let [a, b, c, d] = after;
+        Self {
+            after: a as u64 | (b as u64) << 16 | (c as u64) << 32 | (d as u64) << 48,
+            less: u32::from_le_bytes(less),
+            next,
+        }
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    const fn new(after: [u16; 4], less: [u8; 4], next: u16) -> Self {
+        Self { after, less, next }
+    }
     /// The range of the less probable symbol by the range there is, and what `after` says of it.
+    #[cfg(target_pointer_width = "64")]
     #[inline(always)]
     fn for_range(&self, range: u32) -> (u32, u32) {
         let step = range >> 3 & 0x18;
-        #[cfg(target_pointer_width = "64")]
         let after = (self.after >> (2 * step)) as u32;
-        #[cfg(not(target_pointer_width = "64"))]
-        let after = {
-            let [low, high] = [self.after as u32, (self.after >> 32) as u32];
-            either(step & 0x10 != 0, high, low) >> ((2 * step) & 31)
-        };
         (self.less >> step & 0xff, after & 0xffff)
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    #[inline(always)]
+    fn for_range(&self, range: u32) -> (u32, u32) {
+        let at = (range >> 6 & 3) as usize;
+        (u32::from(self.less[at]), u32::from(self.after[at]))
     }
     /// One of two.
     #[inline(always)]
     fn either(which: bool, one: &Self, other: &Self) -> Self {
-        Self {
+        #[cfg(target_pointer_width = "64")]
+        return Self {
             after: either(which, one.after, other.after),
             less: either(which, one.less, other.less),
             next: either(which, one.next, other.next),
-        }
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        *either(which, one, other)
     }
 }
 /// (Those from 128 on do not exist: with them no number of 8 bits lies outside.)
 static STATES: [State; 256] = {
-    const NONE: State = State {
-        after: 0,
-        less: 0,
-        next: 0,
-    };
-    let mut states = [NONE; 256];
+    let mut states = [State::new([0; 4], [0; 4], 0); 256];
     let mut s = 0;
     while s < 128 {
         let (state, symbol) = (s >> 1, (s & 1) as u16);
-        let it = &mut states[s];
-        let mut i = 0;
+        let (mut after, mut i) = ([0; 4], 0);
         while i < 4 {
             let range = LPS[state][i] as u16;
             let shift = range.leading_zeros() as u16 - 7;
-            it.less |= (range as u32) << (8 * i);
-            it.after |= (((shift << 9) | (range << shift)) as u64) << (16 * i);
+            after[i] = (shift << 9) | (range << shift);
             i += 1;
         }
         let more = if state < 62 { state + 1 } else { state };
         let turned = if state == 0 { 1 - symbol } else { symbol };
         let less = (TRANS_LPS[state] as u16) << 1 | turned;
-        it.next = less << 8 | (more as u16) << 1 | symbol;
+        let next = less << 8 | (more as u16) << 1 | symbol;
+        states[s] = State::new(after, LPS[state], next);
         s += 1;
     }
     states

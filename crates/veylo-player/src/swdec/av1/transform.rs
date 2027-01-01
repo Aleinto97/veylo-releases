@@ -3,7 +3,7 @@
 
 use super::super::bands::Sample;
 use super::super::kit::widest;
-use super::super::lanes::{turned, I16x8, I32x4, Pair};
+use super::super::lanes::{for_each_of, turned, I16x8, I32x4, Pair};
 use super::super::rows::RowsMut;
 use super::sizes::{TX_HIGH, TX_WIDE};
 
@@ -430,19 +430,19 @@ fn dimension<T: Eight, const N: usize, const WAY: u8>(x: [T; N], down: u32) -> [
             let mut own = [x[0]; $n];
             own[..N].copy_from_slice(&x);
             let made = $way(own);
-            std::array::from_fn(|i| made[i].rounded(down))
+            for_each_of!(N, x[0], |i| made[i].rounded(down))
         }};
     }
     match (N, WAY) {
         // (Times 1.4, 2, 2.8 and 4.)
-        (4, PLAIN) => x.map(|v| v.scaled(AS_IS_4, down)),
-        (8, PLAIN) if down == 0 => x.map(|v| v.plus(v)),
-        (8, PLAIN) => x.map(|v| v.rounded(down - 1)),
-        (16, PLAIN) => x.map(|v| v.scaled(AS_IS_16, down)),
-        (_, PLAIN) => x.map(|v| match down {
-            0 => v.plus(v).plus(v.plus(v)),
-            1 => v.plus(v),
-            _ => v.rounded(down - 2),
+        (4, PLAIN) => for_each_of!(N, x[0], |i| x[i].scaled(AS_IS_4, down)),
+        (8, PLAIN) if down == 0 => for_each_of!(N, x[0], |i| x[i].plus(x[i])),
+        (8, PLAIN) => for_each_of!(N, x[0], |i| x[i].rounded(down - 1)),
+        (16, PLAIN) => for_each_of!(N, x[0], |i| x[i].scaled(AS_IS_16, down)),
+        (_, PLAIN) => for_each_of!(N, x[0], |i| match down {
+            0 => x[i].plus(x[i]).plus(x[i].plus(x[i])),
+            1 => x[i].plus(x[i]),
+            _ => x[i].rounded(down - 2),
         }),
         (4, SINE) => by!(4: sine_4),
         (8, SINE) => by!(8: sine_8),

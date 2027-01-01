@@ -3,7 +3,7 @@
 
 use super::super::bands::Sample;
 use super::super::kit::widest;
-use super::super::lanes::{I16x8, I32x4, Pair, U8x16};
+use super::super::lanes::{for_each_of, I16x8, I32x4, Pair, U8x16};
 use super::super::rows::{Rows, RowsMut};
 use super::inter::in_turn;
 use super::read::Restored;
@@ -218,7 +218,7 @@ impl<S: Restore> Stretch<'_, S> {
                     |_, row: &[[i16; 8]; 2]| row.map(I16x8::of),
                     #[inline(always)]
                     |rows: [[I16x8; 2]; 5]| {
-                        let v = [0, 1].map(|e| {
+                        let v = for_each_of!(2, I16x8::all(0), |e| {
                             let two = |k: usize| rows[k][e].add(rows[4 - k][e]);
                             let sums = two(0).weighed(two(1), Pair::of([b, c]));
                             let own = Pair::of([128 - 2 * (b + c), 0]);
@@ -236,7 +236,7 @@ impl<S: Restore> Stretch<'_, S> {
                 |_, row: &[[i16; 8]; 2]| row.map(I16x8::of),
                 #[inline(always)]
                 |rows: [[I16x8; 2]; 7]| {
-                    let v = [0, 1].map(|e| {
+                    let v = for_each_of!(2, I16x8::all(0), |e| {
                         let two = |k: usize| rows[k][e].add(rows[6 - k][e]);
                         let sums = two(0).weighed(two(1), by[0]);
                         settled(two(2).more_weighed(rows[3][e], by[1], sums))

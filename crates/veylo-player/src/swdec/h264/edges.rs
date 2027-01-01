@@ -692,10 +692,11 @@ impl Cut {
             let [a, b, c, d]: [&[S; 16]; 4] = lines;
             [S::row(a), S::row(b), S::row(c), S::row(d)]
         };
-        let [a, b, c, d] = match (&above, over) {
-            (Some(above), Some(over)) => four(&above[over - 4 * stride..]),
-            _ => four(&own[at - 4 * stride..]),
-        };
+        // (Where they lie is chosen first, and only then are they fetched.)
+        let [a, b, c, d] = four(match (&above, over) {
+            (Some(above), Some(over)) => &above[over - 4 * stride..],
+            _ => &own[at - 4 * stride..],
+        });
         let [e, f, g, h] = four(&own[at..]);
         let Some([b, c, d, e, f, g]) = luma::<S>(&[a, b, c, d, e, f, g, h], filter) else {
             return;
@@ -706,10 +707,11 @@ impl Cut {
                 *line = S::out(row);
             }
         };
-        match (above, over) {
-            (Some(above), Some(over)) => three(&mut above[over - 3 * stride..], [b, c, d]),
-            _ => three(&mut own[at - 3 * stride..], [b, c, d]),
-        }
+        let before = match (above, over) {
+            (Some(above), Some(over)) => &mut above[over - 3 * stride..],
+            _ => &mut own[at - 3 * stride..],
+        };
+        three(before, [b, c, d]);
         three(&mut own[at..], [e, f, g]);
     }
     /// The same for an upright one.
@@ -766,10 +768,11 @@ impl Cut {
             let ([a, b], [c, d]) = (of(u), of(v));
             [S::halves([&a, &c]), S::halves([&b, &d])]
         };
-        let [p1, p0] = match (&above, over) {
-            (Some([u, v]), Some(over)) => two([u, v], over - 2 * stride),
-            _ => two([own[0], own[1]], at - 2 * stride),
+        let (before, from): ([&[S]; 2], usize) = match (&above, over) {
+            (Some([u, v]), Some(over)) => ([u, v], over),
+            _ => ([own[0], own[1]], at),
         };
+        let [p1, p0] = two(before, from - 2 * stride);
         let [q0, q1] = two([own[0], own[1]], at);
         let Some([p0, q0]) = chroma::<S>(&[p1, p0, q0, q1], filters) else {
             return;

@@ -1,5 +1,5 @@
 //! Eight numbers of 16 bits worked on at once, or four of 32, by the processor's own instructions
-//! where it has them (always on 64-bit ARM and x86) and one after the other elsewhere, which the
+//! where it has them (always on ARM and 64-bit x86) and one after the other elsewhere, which the
 //! compiler makes of them what it can.
 //!
 //! It is for what the compiler does not find by itself: rows turned into columns, sums of products in
@@ -30,6 +30,20 @@ pub(super) struct Tap(imp::Tap);
 /// Sixteen bytes.
 #[derive(Clone, Copy)]
 pub(super) struct U8x16(imp::U8x16);
+
+/// So many of what is made for each place, written out. (What a closure does that is given to
+/// `array::from_fn` or `map` becomes a function of its own where it takes many instructions: that costs
+/// more than the work.)
+macro_rules! for_each_of {
+    ($many:expr, $none:expr, |$i:ident| $of:expr) => {{
+        let mut out = [$none; $many];
+        for ($i, out) in out.iter_mut().enumerate() {
+            *out = $of;
+        }
+        out
+    }};
+}
+pub(super) use for_each_of;
 
 macro_rules! two {
     ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {$(
@@ -502,11 +516,7 @@ pub(super) fn columns_of(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
         };
         return half(half(half(two)));
     }
-    let rows = rows.map(|row| {
-        let mut both = [0; 16];
-        both[..8].copy_from_slice(&row);
-        U8x16::of(both)
-    });
+    let rows = for_each_of!(16, U8x16::all(0), |i| U8x16::halves([&rows[i], &[0; 8]]));
     // Every step puts twice as many rows of half as many columns into each.
     let two = |i: usize| rows[i].mix_low_8(rows[i + 8]);
     // (Written out: as a closure's work it became a function of its own.)
@@ -521,7 +531,7 @@ pub(super) fn columns_of(rows: [[u8; 8]; 16]) -> [U8x16; 8] {
         two(7),
     ];
     let four = |i: usize| [two[i].mix_low_8(two[i + 4]), two[i].mix_high_8(two[i + 4])];
-    let four = [0, 1, 2, 3].map(four);
+    let four = [four(0), four(1), four(2), four(3)];
     let pair = |h: usize| {
         let eight = |i: usize| {
             let (one, other) = (four[i][h], four[i + 2][h]);
@@ -604,7 +614,7 @@ pub(super) fn threes_of([a, b, c]: [U8x16; 3]) -> [u8; 48] {
 pub(super) fn rows_of(columns: [U8x16; 8]) -> [[u8; 8]; 16] {
     let c = columns;
     let two = |i: usize| [c[i].mix_low_8(c[i + 4]), c[i].mix_high_8(c[i + 4])];
-    let two = [0, 1, 2, 3].map(two);
+    let two = [two(0), two(1), two(2), two(3)];
     let mut out = [[0; 8]; 16];
     for h in 0..2 {
         let four = |i: usize| {
@@ -734,6 +744,7 @@ pub(super) fn turned(rows: [I16x8; 8]) -> [I16x8; 8] {
 /// always has, and works on registers alone: that is all their `unsafe` asks for. Some need none.)
 #[cfg(any(
     all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "arm", target_endian = "little"),
     target_arch = "x86_64"
 ))]
 macro_rules! instructions {
@@ -741,8 +752,8 @@ macro_rules! instructions {
         #[inline(always)]
         #[allow(unused_unsafe)]
         pub(super) fn $name $(<const $n: i32>)? ($($arg: $of),*) -> $out {
-            // SAFETY: NEON on 64-bit ARM and SSE2 on x86-64 are part of every such processor; the
-            // values are plain numbers of the same size, of which any bits are valid; and what is
+            // SAFETY: NEON on 64-bit ARM and SSE2 on x86-64 are part of every such processor, and NEON of
+            // every one with 32 bits that Veylo is built for; the values are plain numbers of the same size, of which any bits are valid; and what is
             // read lies behind references.
             unsafe { $body }
         }
@@ -1635,8 +1646,13 @@ mod imp {
     }
 }
 
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+mod arm;
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+use arm as imp;
 #[cfg(not(any(
     all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "arm", target_endian = "little"),
     target_arch = "x86_64"
 )))]
 use plain as imp;
@@ -1645,6 +1661,7 @@ use plain as imp;
 #[cfg_attr(
     any(
         all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "arm", target_endian = "little"),
         target_arch = "x86_64"
     ),
     cfg(test),
@@ -2108,9 +2125,12 @@ mod tests {
             assert_eq!(va.upper::<35468>().get(), plain::upper::<35468>(a));
             assert_eq!(va.down::<3>().get(), plain::down::<3>(a));
             assert_eq!(va.down_by(5).get(), plain::down_by(a, 5));
-            assert_eq!(va.slide::<1>(vb).get(), plain::slide::<1>(a, b));
-            assert_eq!(va.slide::<4>(vb).get(), plain::slide::<4>(a, b));
-            assert_eq!(va.slide::<7>(vb).get(), plain::slide::<7>(a, b));
+            macro_rules! slides {
+                ($($by:literal)+) => {$(
+                    assert_eq!(va.slide::<$by>(vb).get(), plain::slide::<$by>(a, b), "{}", $by);
+                )+};
+            }
+            slides! { 1 2 3 4 5 6 7 }
             let unsigned = va.down_unsigned::<3>().get();
             assert_eq!(unsigned, plain::down_unsigned::<3>(a));
             assert_eq!(va.bytes(), plain::bytes(a));

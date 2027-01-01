@@ -4,7 +4,7 @@
 //! Here every sample is the number nearest to the exact one, but for the few that lie next to the middle
 //! between two.
 
-use super::lanes::{turned, I16x8, I32x4, Pair, U8x16};
+use super::lanes::{for_each_of, turned, I16x8, I32x4, Pair, U8x16};
 use super::rows::RowsMut;
 
 /// The square root of two times the cosine of 1 to 7 sixteenths of a half turn, in parts of `2^14`. (Of
@@ -193,7 +193,7 @@ fn vectors<
     first: i32,
 ) -> [I16x8; 8] {
     let (columns, _) = c.as_chunks::<8>();
-    let columns: [I16x8; 8] = std::array::from_fn(|i| I16x8::of(columns[i]));
+    let columns = for_each_of!(8, I16x8::all(0), |i| I16x8::of(columns[i]));
     let mut rows;
     // (What a one in the last place comes to is known.)
     let last = I16x8::of(match (NARROW && c[63] != 0, KEPT) {
@@ -218,13 +218,15 @@ fn vectors<
         rows[7] = last;
     } else {
         let across = waves::<2, NARROW, false>(&columns, 0);
-        rows = turned(across.map(|[a, b]| a.narrow_rounded::<DOWN>(b)));
+        rows = turned(for_each_of!(8, last, |i| across[i][0]
+            .narrow_rounded::<DOWN>(across[i][1])));
         if NARROW {
             rows[7] = rows[7].add(last);
         }
     }
     let more = (first << (14 + KEPT)) + (1 << (LAST - 1));
-    waves::<2, FEW, true>(&rows, more).map(|[a, b]| a.narrow_down::<LAST>(b))
+    let made = waves::<2, FEW, true>(&rows, more);
+    for_each_of!(8, last, |i| made[i][0].narrow_down::<LAST>(made[i][1]))
 }
 /// What a one in the last place comes to across, with as many bits behind the point.
 const LAST_ONE_5: [i16; 8] = [9, -25, 38, -44, 44, -38, 25, -9];

@@ -2,7 +2,7 @@
 
 use super::super::bands::Sample;
 use super::super::kit::widest;
-use super::super::lanes::{turned, I16x8, I32x4};
+use super::super::lanes::{for_each_of, turned, I16x8, I32x4};
 use super::super::rows::RowsMut;
 use super::tables::{NORM_ADJUST_4X4, NORM_ADJUST_8X8};
 use crate::bitstream::h264::Pps;
@@ -166,6 +166,16 @@ impl<const N: usize> Beside for Wide<N> {
         self
     }
 }
+/// [`eight`] of eight places. (One half after the other where there are registers for no more.)
+#[inline(always)]
+fn eight_wide(c: [Wide<2>; 8]) -> [Wide<2>; 8] {
+    if !cfg!(target_arch = "arm") {
+        return eight(c);
+    }
+    let low = eight(for_each_of!(8, Wide([c[0].0[0]]), |i| Wide([c[i].0[0]])));
+    let high = eight(for_each_of!(8, Wide([c[0].0[0]]), |i| Wide([c[i].0[1]])));
+    for_each_of!(8, c[0], |i| Wide([low[i].0[0], high[i].0[0]]))
+}
 /// Rows for columns.
 #[inline(always)]
 fn across_4(c: [Wide<1>; 4]) -> [Wide<1>; 4] {
@@ -297,7 +307,7 @@ impl Transformed for u16 {
                     let halves = c.as_chunks().0;
                     column.0 = [I32x4::of(halves[0]), I32x4::of(halves[1])];
                 }
-                let rows = eight(across_8(eight(columns)));
+                let rows = eight_wide(across_8(eight_wide(columns)));
                 let lines = RowsMut::<u16, 8>::new(out, stride, 8);
                 for (line, Wide([one, other])) in lines.zip(rows) {
                     *line = added(line, one.narrow_rounded::<6>(other), top);
