@@ -5,8 +5,6 @@
 *.hprof
 .env
 *.tmpdir/
-__pycache__/
-/tools/**/target/
 
 
 *.log

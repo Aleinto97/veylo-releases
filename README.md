@@ -111,7 +111,7 @@ Veylo is written from the ground up: window, controls, typefaces, player and eve
 
 | Path | What |
 | --- | --- |
-| `apps/veylo/` | The app: the screens (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and Java glue (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
+| `apps/veylo/` | The app: the screens (`src/app/`), the player screen (`src/player.rs`, `src/player/`), playback orchestration (`src/playback/`), the data backend (`src/backend/`: add-ons, sources, metadata, store, accounts, subtitles), Picks (`src/brain.rs`, `src/gist.rs`, `src/picks_*.rs`), the self-updater, the Android manifest, resources and the 126 lines of Java Android insists on (`android/`), what the LG package says of itself (`webos/`) and the rules of the account service (`firebase/`) |
 | `crates/veylo-player/` | The player: demuxers, bitstream parsers, hardware decoders, our own decoders of MPEG-1, MPEG-2, MPEG-4 (DivX, Xvid), H.264, HEVC, VP8, VP9 and AV1, the stills to seek by, audio decoders and outputs, subtitle rendering, and the GPU renderers |
 | `crates/window/` | Our own windows on every system: Wayland and X11, Windows, macOS, Android |
 | `crates/ui/` | Our own controls, layout and drawing, which the screens are made of |
@@ -123,7 +123,8 @@ Veylo is written from the ground up: window, controls, typefaces, player and eve
 | `crates/gist/` | Our own small model of what a text is about: what reads it (no dependencies) and what teaches it (`examples/train/`) |
 | `crates/http/` | The HTTP client every crate uses, our own: over rustls with ring and Mozilla's root certificates |
 | `crates/picture-check/` | The colour-bar picture test CI runs against a screenshot of the playing app |
-| `tools/` | `release.sh` and `native/` (packages for every platform), `licenses/`, `atlas/` (makes the search index from Wikidata and Wikipedia), `gist/` (what the Picks model learns from), `fonts/` (cuts the typefaces), `ci/` (launch checks, UI walk, privacy gate) |
+| `crates/tools/` | Our own program for everything around the app, run by `tools/do.sh`: it puts the packages together and looks into them, makes the search index from Wikidata and Wikipedia, lays out what the Picks model learns from, cuts the typefaces, and holds the privacy gate |
+| `tools/` | `release.sh` and `native/` (packages for every platform), `licenses/`, `ci/` (launch checks, UI walk, updates end to end) |
 | `licenses/` | The licence texts every package carries |
 | `branding/` | App icon and Android TV banner sources |
 
@@ -131,7 +132,7 @@ Veylo is written from the ground up: window, controls, typefaces, player and eve
 
 ## Building from Source
 
-Requires a recent stable Rust toolchain and Python 3.
+Requires a recent stable Rust toolchain, and nothing else that is not named below.
 
 ### Desktop (Linux, Windows, macOS)
 
@@ -147,7 +148,7 @@ cd apps/veylo && cargo run --release --locked
 
 ### Android (`arm64-v8a` / `armeabi-v7a`)
 
-Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, the Java classes and the resources, and assembles the APK.
+Requires the Android SDK (platform 36, build-tools 36), NDK 28 and JDK 17. There is no Gradle project: `tools/native/apk.sh` compiles the Rust library, four small Java classes and the resources, and assembles the APK.
 
 ```sh
 VEYLO_PUBLISH=0 VEYLO_SIGN=0 VEYLO_TARGET=android-arm64 tools/release.sh   # unsigned APK into dist/

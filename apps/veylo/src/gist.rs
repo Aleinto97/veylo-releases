@@ -1,5 +1,5 @@
 //! What a title, a mood or typed words are about: 256 numbers that point the same way for what is
-//! alike. They come from Veylo's own small model (`crates/gist`; `tools/gist` tells how it was
+//! alike. They come from Veylo's own small model (`crates/gist`; `tools/do.sh gist` tells how it was
 //! made), which is inside the app. A title of the index is looked up by its IMDb number; all else
 //! is read here, in English or Italian, in microseconds: nothing is asked of a network, kept on
 //! disk or waited for.

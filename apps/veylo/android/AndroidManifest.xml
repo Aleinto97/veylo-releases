@@ -18,7 +18,7 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- Whether the network is paid by use: downloads left to themselves wait for one that is not. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-    <!-- In-app updates: the downloaded, verified release APK goes to PackageInstaller (VeyloUpdate.java). -->
+    <!-- In-app updates: the downloaded, verified release APK goes to PackageInstaller (src/android/update.rs). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <!-- On a television an update goes in without a question once Veylo is left (Android 12 on). -->
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"/>
@@ -29,7 +29,7 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
     <uses-feature android:name="android.software.leanback" android:required="false"/>
 
-    <!-- VeyloUpdate checks that the "Update this app?" screen PackageInstaller hands back belongs
+    <!-- src/android/update.rs checks that the "Update this app?" screen PackageInstaller hands back belongs
          to the system installer; with package visibility (Android 11+) it must be resolvable. -->
     <queries>
         <intent>
@@ -52,7 +52,7 @@
         android:extractNativeLibs="false"
         @DEBUGGABLE@>
 
-        <!-- NativeActivity with two additions (VeyloActivity.java): it keeps the stremio:// or
+        <!-- NativeActivity, whose calls go on to Rust (crates/window/src/android/system.rs): it keeps the stremio:// or
              veylo:// link it was opened with, and takes links that arrive while it runs
              (onNewIntent). singleTask: there is never a second NativeActivity in the process,
              which the Rust activity glue does not support; a link reaches the running one.

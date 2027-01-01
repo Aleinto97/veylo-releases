@@ -17,8 +17,9 @@ use veylo_base::{bail, ensure};
 
 use crate::{root, Words};
 
-pub const HOW: &str =
-    "mpeg2|mpeg4 [<folder>]   the clips of a decoder's tests, in their place or in another folder";
+pub const HOW: &str = "mpeg2|mpeg4|h264 [<folder>]   the clips of a decoder's tests, in their place or elsewhere
+    bars [<folder>]                  the colour bars CI plays (tools/ci/clips)
+    sum [--with <decoder>] <clip>…   how many pictures ffmpeg makes of each, and their sum, for the tests to ask for";
 
 /// Asks ffmpeg for something, with what it reads: what it wrote.
 fn ffmpeg(with: &[&str], data: &[u8]) -> Result<Vec<u8>> {

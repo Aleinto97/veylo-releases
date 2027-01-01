@@ -2,6 +2,9 @@
 # encryption is not: a mistake there gives away logins and keys, and nobody notices. A new name here is a decision, not a
 # convenience (AGENTS.md, rule 7). tools/ci/static-checks.sh compares this list with Cargo.lock.
 #
+# (Nor is libfuzzer-sys there: what the folders fuzz/ bring damaged files to our readers with. They are workspaces of
+# their own, which no build of Veylo sees.)
+#
 # In the app:
 rustls: TLS, for every line to the network (crates/http)
 rustls-webpki: whether a server is who it says it is
