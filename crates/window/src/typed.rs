@@ -9,7 +9,8 @@ pub enum Change {
     /// So many letters before the caret go.
     Erase(usize),
     Write(String),
-    /// The key that ends it.
+    /// The key that ends it: nothing in the text tells of it.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Done,
 }
 
