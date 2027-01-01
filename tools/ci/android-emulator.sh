@@ -124,7 +124,8 @@ screenshot() {
 
 # The layers of the app's video SurfaceView as SurfaceFlinger lists them (empty: none).
 video_layers() {
-    adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -a "SurfaceView\[$pkg" || true
+    # (Another way of writing it before Android 12.)
+    adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -aE "SurfaceView(\[| - )$pkg" || true
 }
 
 # Home, and called back once the film rests (its decoder is somebody else's meanwhile).

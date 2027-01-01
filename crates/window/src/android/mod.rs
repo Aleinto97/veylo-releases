@@ -346,6 +346,8 @@ fn begin_java(java: Java<'_>, is_anew: bool) -> Result<()> {
     // SAFETY: each function takes what its kinds say.
     unsafe { java.register("dev/veylo/nativeapp/VeyloActivity", &methods)? };
     words::register(java)?;
+    // (Before Android 9 it is made only on this thread, and everybody gets the same one.)
+    let _ = java.service("clipboard");
     if is_anew {
         return Ok(());
     }
