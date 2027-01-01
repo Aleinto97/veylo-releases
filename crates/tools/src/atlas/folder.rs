@@ -125,15 +125,14 @@ impl Quoted {
     pub fn new() -> Self {
         Self(Pattern::new(r#"^"([^\n]*)"(?:@[\w-]+)?$"#))
     }
+    /// What stands between the quotes.
+    pub fn plain(&self, value: &str) -> Option<String> {
+        Some(self.0.find(value)?[1].replace("\\\"", "\""))
+    }
+    /// The same as one line.
     pub fn text(&self, value: &str) -> String {
-        let Some(found) = self.0.find(value) else {
-            return String::new();
-        };
-        let text = found[1]
-            .replace("\\\"", "\"")
-            .replace("\\n", " ")
-            .replace("\\\\", "\\");
-        spaced(&text)
+        let text = self.plain(value).unwrap_or_default();
+        spaced(&text.replace("\\n", " ").replace("\\\\", "\\"))
     }
 }
 /// With one space wherever there is any.

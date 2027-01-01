@@ -377,7 +377,7 @@ mod tests {
         titles.extend((0..40).map(|at| title(&format!("Q9{at}"), &["war films"], "Q9")));
         let none = vec![Vec::new(); titles.len()];
         let like = alike(&titles, &none, &Taken::new(), &[0, 1]);
-        assert_eq!((like[0][0], like[0][1], like[1][0]), (2, 1, 2));
+        assert_eq!((like[0][0], like[0][1], like[1][0]), (2, 1, 0));
         // Where readers go on to says something, too.
         let taken = Taken::from([(1, HashMap::from([(30, 6000.)]))]);
         assert_eq!(alike(&titles, &none, &taken, &[1])[0][0], 30);

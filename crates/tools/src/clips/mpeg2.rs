@@ -8,7 +8,7 @@
 use veylo_base::error::Result;
 
 use super::bits::{codes, signed, table, Bits, Codes};
-use super::dice::Dice;
+use crate::dice::Dice;
 
 struct Tables {
     steps: Codes,

@@ -3,7 +3,6 @@
 
 mod bars;
 mod bits;
-mod dice;
 mod h264;
 mod mpeg2;
 mod mpeg4;

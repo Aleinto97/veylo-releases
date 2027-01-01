@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use veylo_base::error::Result;
 
 use super::bits::{codes, signed, table, Bits, Codes};
-use super::dice::Dice;
+use crate::dice::Dice;
 
 /// Whether it is the last one, how many zeros are before it, and how far it is from zero.
 type Runs = HashMap<(i32, i32, i32), (u32, u32)>;

@@ -6,6 +6,8 @@ mod android_names;
 mod atlas;
 mod bytes;
 mod clips;
+mod dice;
+mod gist;
 mod icons;
 mod ipk;
 mod letters;
@@ -38,6 +40,7 @@ const ALL: &[(&str, &str, Does)] = &[
     ("icons", icons::HOW, icons::write),
     ("clips", clips::HOW, clips::make),
     ("atlas", atlas::HOW, atlas::run),
+    ("gist", gist::HOW, gist::run),
     ("letters", letters::HOW, letters::fetch),
     ("rules", rules::HOW, rules::test),
     ("fake-release", serve::RELEASE, serve::release),
