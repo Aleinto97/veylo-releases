@@ -135,7 +135,7 @@ check_return() {
         || fail "playback ($mode): no media session (the button of headphones would start another app)"
     adb logcat -c || true
     # (By another name before Android 10.)
-    if adb shell cmd media_session help 2>&1 | grep -q dispatch; then adb shell cmd media_session dispatch pause || true
+    if has dispatch "$(adb shell cmd media_session help 2>&1 || true)"; then adb shell cmd media_session dispatch pause || true
     else adb shell media dispatch pause || true; fi
     sleep 2
     has 'wants the film to pause' "$(adb logcat -d -s veylo:* 2>/dev/null || true)" \
