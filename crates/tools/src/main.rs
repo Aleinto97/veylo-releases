@@ -3,6 +3,7 @@
 //!   tools/do.sh <what> …            (from anywhere; it is built when it has to be)
 
 mod android_names;
+mod atlas;
 mod bytes;
 mod clips;
 mod icons;
@@ -36,6 +37,7 @@ const ALL: &[(&str, &str, Does)] = &[
     ("bump", version::HOW, version::bump),
     ("icons", icons::HOW, icons::write),
     ("clips", clips::HOW, clips::make),
+    ("atlas", atlas::HOW, atlas::run),
     ("letters", letters::HOW, letters::fetch),
     ("rules", rules::HOW, rules::test),
     ("fake-release", serve::RELEASE, serve::release),
