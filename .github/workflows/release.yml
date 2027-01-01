@@ -29,6 +29,7 @@ on:
       - "branding/**"
       - "licenses/**"
       - "tools/release.sh"
+      - "tools/do.sh"
       - "tools/native/**"
       - "tools/licenses/**"
       - "tools/ci/**"
@@ -331,6 +332,14 @@ jobs:
           name: release-linux-${{ matrix.arch }}
           path: dist/${{ matrix.asset }}
           if-no-files-found: error
+      # What checks the packages (crates/tools), for the job that publishes: nothing is built where its secrets are.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.arch == 'x64'
+        with:
+          name: tools
+          path: target/tools/veylo-tools
+          if-no-files-found: error
+          overwrite: true
 
   # 3. Windows x64, installed with install.ps1 and launched from the installed place.
   windows:
@@ -528,8 +537,15 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: ${{ runner.temp }}/extra
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tools
+          path: ${{ runner.temp }}/tools
       - name: Tools
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/apt-install.sh" libarchive-tools
+          chmod +x "$RUNNER_TEMP/tools/veylo-tools"
+          echo "VEYLO_TOOLS=$RUNNER_TEMP/tools/veylo-tools" >> "$GITHUB_ENV"
       - name: Verify all release assets are present
         run: |
           for asset in veylo-windows-x64.zip veylo-macos-arm64.zip veylo-linux-x64.tar.gz veylo-linux-arm64.tar.gz \
