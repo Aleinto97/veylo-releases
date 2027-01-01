@@ -48,8 +48,10 @@ fn a_real_java_understands_all_of_it() {
     use std::sync::atomic::AtomicI32;
     use std::sync::Arc;
 
-    let Some(home) = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from) else {
-        return eprintln!("No JAVA_HOME: not tried");
+    let home = std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from);
+    // (One that was taken away leaves its name behind.)
+    let Some(home) = home.filter(|home| home.is_dir()) else {
+        return eprintln!("No Java at JAVA_HOME: not tried");
     };
     let folder = crate::temp::folder().unwrap();
     let door = include_str!(concat!(
