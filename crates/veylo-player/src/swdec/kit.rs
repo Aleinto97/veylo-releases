@@ -167,7 +167,24 @@ pub(super) trait Kit: Copy + 'static {
     ) -> Eights<u8, E>;
     /// The same of two of which one may be less than nothing. (16 bits hold the sum.)
     fn balanced<const E: usize>(self, of: [&Eights<u8, E>; 2], by: [i16; 2]) -> Eights<u8, E>;
+
+    /// The same of samples of up to 10 bits, as lines and sums alike are kept: sums of six are less by [`LESS`], for
+    /// 16 bits to hold them, and what comes of them lies between 0 and `top`.
+    fn deep_sixes<const E: usize>(self, of: [Self::Sixes<E>; 6]) -> Self::Sixes<E>;
+    fn deep_half_way<const E: usize>(self, sums: Self::Sixes<E>, top: i16) -> Eights<i16, E>;
+    fn deep_in_the_middle<const E: usize>(
+        self,
+        of: [Self::Sixes<E>; 6],
+        top: i16,
+    ) -> Eights<i16, E>;
+    fn deep_blended<const N: usize, const E: usize>(
+        self,
+        of: [Eights<i16, E>; N],
+        by: [u8; N],
+    ) -> Eights<i16, E>;
 }
+/// (Sums of samples of 10 bits are kept with so much less.)
+const LESS: i16 = 1 << 14;
 
 /// So many numbers of three lines after the other become as many of `out`; the last ones with what is
 /// left. (No function: what is made for some processors only cannot be handed to one for all.)
@@ -540,6 +557,62 @@ impl Kit for Usual {
             false => I16x8::add_bytes_twice(sums, joined(other), times[1]),
         };
         apart(I16x8::both_rounded::<6>(sums))
+    }
+
+    #[inline(always)]
+    fn deep_sixes<const E: usize>(self, [a, b, c, d, e, f]: [[I16x8; 2]; 6]) -> [I16x8; 2] {
+        let sum = |h: usize| {
+            let (outer, beside, middle) = (a[h].add(f[h]), b[h].add(e[h]), c[h].add(d[h]));
+            let sum = outer.add(middle.mul(I16x8::all(20)));
+            sum.sub(beside.mul(I16x8::all(5))).sub(I16x8::all(LESS))
+        };
+        // (Eight are as good as sixteen where there are no more.)
+        let one = sum(0);
+        [one, if E == 1 { one } else { sum(1) }]
+    }
+    #[inline(always)]
+    fn deep_half_way<const E: usize>(self, sums: [I16x8; 2], top: i16) -> Eights<i16, E> {
+        let mut out = [[0; 8]; E];
+        for (out, sum) in out.iter_mut().zip(sums) {
+            let v = sum.add(I16x8::all(16)).down::<5>();
+            let v = v.add(I16x8::all(LESS >> 5));
+            *out = v.within(I16x8::all(0), I16x8::all(top)).get();
+        }
+        out
+    }
+    #[inline(always)]
+    fn deep_in_the_middle<const E: usize>(
+        self,
+        [a, b, c, d, e, f]: [[I16x8; 2]; 6],
+        top: i16,
+    ) -> Eights<i16, E> {
+        let by = [Pair::of([1, -5]), Pair::of([20, 20]), Pair::of([-5, 1])];
+        let mut out = [[0; 8]; E];
+        for (h, out) in out.iter_mut().enumerate() {
+            let sums = a[h & 1].weighed(b[h & 1], by[0]);
+            let sums = c[h & 1].more_weighed(d[h & 1], by[1], sums);
+            let sums = e[h & 1].more_weighed(f[h & 1], by[2], sums);
+            let v = sums[0].narrow_rounded::<10>(sums[1]);
+            let v = v.add(I16x8::all(LESS >> 5));
+            *out = v.within(I16x8::all(0), I16x8::all(top)).get();
+        }
+        out
+    }
+    #[inline(always)]
+    fn deep_blended<const N: usize, const E: usize>(
+        self,
+        of: [Eights<i16, E>; N],
+        by: [u8; N],
+    ) -> Eights<i16, E> {
+        let mut out = [[0; 8]; E];
+        for (h, out) in out.iter_mut().enumerate() {
+            let mut sum = I16x8::all(32);
+            for k in 0..N {
+                sum = sum.add(I16x8::of(of[k][h]).mul(I16x8::all(i16::from(by[k]))));
+            }
+            *out = sum.down_unsigned::<6>().get();
+        }
+        out
     }
 }
 
@@ -1010,6 +1083,31 @@ mod dot {
         #[inline(always)]
         fn balanced<const E: usize>(self, of: [&Eights<u8, E>; 2], by: [i16; 2]) -> Eights<u8, E> {
             Usual.balanced(of, by)
+        }
+
+        #[inline(always)]
+        fn deep_sixes<const E: usize>(self, of: [Self::Sixes<E>; 6]) -> Self::Sixes<E> {
+            Usual.deep_sixes::<E>(of)
+        }
+        #[inline(always)]
+        fn deep_half_way<const E: usize>(self, sums: Self::Sixes<E>, top: i16) -> Eights<i16, E> {
+            Usual.deep_half_way(sums, top)
+        }
+        #[inline(always)]
+        fn deep_in_the_middle<const E: usize>(
+            self,
+            of: [Self::Sixes<E>; 6],
+            top: i16,
+        ) -> Eights<i16, E> {
+            Usual.deep_in_the_middle(of, top)
+        }
+        #[inline(always)]
+        fn deep_blended<const N: usize, const E: usize>(
+            self,
+            of: [Eights<i16, E>; N],
+            by: [u8; N],
+        ) -> Eights<i16, E> {
+            Usual.deep_blended(of, by)
         }
     }
 }
@@ -1823,6 +1921,81 @@ mod avx2 {
                 rounded::<E, 6>(_mm256_add_epi16(one, other))
             }
         }
+
+        #[inline(always)]
+        fn deep_sixes<const E: usize>(self, of: [__m256i; 6]) -> __m256i {
+            // SAFETY: as above.
+            unsafe { _mm256_sub_epi16(self.sixes::<E>(of), _mm256_set1_epi16(super::LESS)) }
+        }
+        #[inline(always)]
+        fn deep_half_way<const E: usize>(self, sums: __m256i, top: i16) -> Eights<i16, E> {
+            // SAFETY: as above.
+            unsafe {
+                let v = _mm256_srai_epi16::<5>(_mm256_add_epi16(sums, _mm256_set1_epi16(16)));
+                within(v, top)
+            }
+        }
+        #[inline(always)]
+        fn deep_in_the_middle<const E: usize>(
+            self,
+            [a, b, c, d, e, f]: [__m256i; 6],
+            top: i16,
+        ) -> Eights<i16, E> {
+            // SAFETY: as above.
+            unsafe {
+                // (The two outermost have weights of 16 bits that their sum does not fit in.)
+                let pair = |one: i16, other: i16| {
+                    _mm256_set1_epi32(i32::from(other) << 16 | i32::from(one as u16))
+                };
+                let by = [pair(1, -5), pair(20, 20), pair(-5, 1)];
+                let sums = |a, c, e| {
+                    let (a, c) = (_mm256_madd_epi16(a, by[0]), _mm256_madd_epi16(c, by[1]));
+                    let all = _mm256_add_epi32(_mm256_add_epi32(a, c), _mm256_madd_epi16(e, by[2]));
+                    _mm256_srai_epi32::<10>(_mm256_add_epi32(all, _mm256_set1_epi32(512)))
+                };
+                let low = sums(
+                    _mm256_unpacklo_epi16(a, b),
+                    _mm256_unpacklo_epi16(c, d),
+                    _mm256_unpacklo_epi16(e, f),
+                );
+                let high = sums(
+                    _mm256_unpackhi_epi16(a, b),
+                    _mm256_unpackhi_epi16(c, d),
+                    _mm256_unpackhi_epi16(e, f),
+                );
+                within(_mm256_packs_epi32(low, high), top)
+            }
+        }
+        #[inline(always)]
+        fn deep_blended<const N: usize, const E: usize>(
+            self,
+            of: [Eights<i16, E>; N],
+            by: [u8; N],
+        ) -> Eights<i16, E> {
+            // SAFETY: as above.
+            unsafe {
+                let mut sum = _mm256_set1_epi16(32);
+                for k in 0..N {
+                    let by = _mm256_set1_epi16(i16::from(by[k]));
+                    sum = _mm256_add_epi16(sum, _mm256_mullo_epi16(self.again(&of[k]), by));
+                }
+                self.kept(_mm256_srli_epi16::<6>(sum))
+            }
+        }
+    }
+    /// A 32nd of [`super::LESS`] more, between 0 and `top`.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[inline(always)]
+    unsafe fn within<const E: usize>(v: __m256i, top: i16) -> Eights<i16, E> {
+        // SAFETY: as above.
+        unsafe {
+            let v = _mm256_add_epi16(v, _mm256_set1_epi16(super::LESS >> 5));
+            let v = _mm256_max_epi16(v, _mm256_setzero_si256());
+            let v = _mm256_min_epi16(v, _mm256_set1_epi16(top));
+            halves(transmute::<__m256i, [[i16; 8]; 2]>(v))
+        }
     }
 }
 
@@ -1908,6 +2081,53 @@ mod tests {
         let right = small.map(|half| half.map(|v| (v + 128).clamp(0, 255) as u8));
         assert_eq!(kit.whole_bytes(small), right);
         assert_eq!(kit.whole_bytes([small[1]]), [right[1]]);
+    }
+    /// The same of samples of 10 bits.
+    fn check_deep_sixes<K: Kit>(kit: K, lines: &[Eights<i16, 2>; 8]) {
+        const BY: [i32; 6] = [1, -5, 20, 20, -5, 1];
+        let each = |of: &dyn Fn(usize, usize) -> i32| -> Eights<i16, 2> {
+            std::array::from_fn(|e| std::array::from_fn(|i| of(e, i).clamp(0, 1023) as i16))
+        };
+        let six = |k: usize| (0..6).map(move |i| &lines[(k * 5 + i) % 8]);
+        let sum = |k: usize, e: usize, i: usize| -> i32 {
+            six(k).zip(BY).map(|(v, by)| i32::from(v[e][i]) * by).sum()
+        };
+        let sums = |k: usize| {
+            let mut lines = six(k).map(|line| kit.again::<2>(line));
+            kit.deep_sixes::<2>([0; 6].map(|_| lines.next().expect("six")))
+        };
+        let half = |k: usize| {
+            let mut lines = six(k).map(|line| kit.again::<1>(&[line[1]]));
+            kit.deep_sixes::<1>([0; 6].map(|_| lines.next().expect("six")))
+        };
+        for k in 0..6 {
+            let right = each(&|e, i| (sum(k, e, i) + 16) >> 5);
+            assert_eq!(kit.deep_half_way::<2>(sums(k), 1023), right);
+            assert_eq!(kit.deep_half_way::<1>(half(k), 1023), [right[1]]);
+        }
+        let right = each(&|e, i| {
+            let all: i32 = (0..6).map(|k| sum(k, e, i) * BY[k]).sum();
+            (all + 512) >> 10
+        });
+        let all = [sums(0), sums(1), sums(2), sums(3), sums(4), sums(5)];
+        assert_eq!(kit.deep_in_the_middle::<2>(all, 1023), right);
+        let all = [half(0), half(1), half(2), half(3), half(4), half(5)];
+        assert_eq!(kit.deep_in_the_middle::<1>(all, 1023), [right[1]]);
+        let by = [lines[7][0][0] as u8 % 9, lines[7][0][1] as u8 % 9];
+        let four = [
+            (8 - by[0]) * (8 - by[1]),
+            by[0] * (8 - by[1]),
+            (8 - by[0]) * by[1],
+            by[0] * by[1],
+        ];
+        let right = each(&|e, i| {
+            let all = four.iter().zip(lines);
+            let sum: i32 = all.map(|(by, v)| i32::from(*by) * i32::from(v[e][i])).sum();
+            (sum + 32) >> 6
+        });
+        let of: [Eights<i16, 2>; 4] = std::array::from_fn(|k| lines[k]);
+        assert_eq!(kit.deep_blended(of, four), right);
+        assert_eq!(kit.deep_blended(of.map(|v| [v[1]]), four), [right[1]]);
     }
     /// H.264's sums of six, once and twice, and of parts of 64.
     fn check_sixes<K: Kit>(kit: K, bytes: &[Eights<u8, 2>; 8]) {
@@ -2105,6 +2325,11 @@ mod tests {
             check_halved::<K, 4>(kit, &bytes, &numbers, [-6, 38, 38, -6]);
             check_halved::<K, 4>(kit, &bytes, &numbers, [0, 64, 0, 0]);
             check_sixes(kit, &bytes);
+            let ten = |v: i16| match round % 3 {
+                0 => v & 1023,
+                _ => (v & 1) * 1023,
+            };
+            check_deep_sixes(kit, &numbers.map(|line| line.map(|eight| eight.map(ten))));
             // (Not so near the largest number that rounding has no room.)
             let [one, two] = [0, 1].map(|k| numbers[k].map(|eight| eight.map(|v| v >> 2)));
             let sum = |e: usize, i: usize| i32::from(one[e][i]) + i32::from(two[e][i]);

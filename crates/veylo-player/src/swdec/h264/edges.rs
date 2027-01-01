@@ -1,5 +1,6 @@
 //! The filter that smooths the edges of blocks (8.7), a row of macroblocks at a time.
 
+use super::super::kit::widest;
 use super::super::rows::{Rows, RowsMut};
 use super::filter::{chroma, luma, Filter, Samples};
 use super::frame::{field_of, Band, Motion, Size};
@@ -508,7 +509,15 @@ impl<'a, S: Samples, const HALF: bool> Bands<'a, S, HALF> {
     }
 
     /// An edge of luma, and of chroma that is made like it.
+    #[inline(never)]
     fn luma<const ACROSS: bool>(&mut self, edge: &Edge) {
+        widest(
+            #[inline(always)]
+            || self.luma_made::<ACROSS>(edge),
+        );
+    }
+    #[inline(always)]
+    fn luma_made<const ACROSS: bool>(&mut self, edge: &Edge) {
         for c in 0..if self.full() { self.size.planes } else { 1 } {
             let Some(filter) = self.filter(c, edge) else {
                 continue;
@@ -523,11 +532,23 @@ impl<'a, S: Samples, const HALF: bool> Bands<'a, S, HALF> {
         }
     }
     /// Those of chroma that lie where one of luma does, of both planes at once.
+    #[inline(always)]
     fn chroma<const ACROSS: bool>(&mut self, edge: &Edge) {
         // (An odd edge of luma is within a block of chroma of half the size.)
         if self.size.planes == 1 || HALF && edge.from % 2 == 1 || self.full() {
             return;
         }
+        self.chroma_of::<ACROSS>(edge);
+    }
+    #[inline(never)]
+    fn chroma_of<const ACROSS: bool>(&mut self, edge: &Edge) {
+        widest(
+            #[inline(always)]
+            || self.chroma_made::<ACROSS>(edge),
+        );
+    }
+    #[inline(always)]
+    fn chroma_made<const ACROSS: bool>(&mut self, edge: &Edge) {
         let [wide, high] = self.side(1);
         // How far the edge is from the first one of the macroblock.
         let from = edge.from * 4 * if ACROSS { high } else { wide } / 16;

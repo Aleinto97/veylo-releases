@@ -92,7 +92,9 @@ impl Restore for u8 {
     #[inline(always)]
     fn above_middle(v: [I16x8; 2], _: I16x8) -> [[u8; 8]; 2] {
         let v = I16x8::moved_up(v);
-        [0, 8].map(|from| std::array::from_fn(|i| v[from + i]))
+        // (Not by `map`: what that is given stays a call where newer instructions are used.)
+        let (halves, _) = v.as_chunks::<8>();
+        [halves[0], halves[1]]
     }
 }
 impl Restore for u16 {
@@ -131,10 +133,11 @@ impl Restore for u16 {
     #[inline(always)]
     fn above_middle(v: [I16x8; 2], top: I16x8) -> [[u16; 8]; 2] {
         let middle = top.down::<1>().add(I16x8::all(1));
-        v.map(|v| {
+        let of = |v: I16x8| {
             let v = v.add_most(middle).within(I16x8::all(0), top).get();
             v.map(|v| v as u16)
-        })
+        };
+        [of(v[0]), of(v[1])]
     }
 }
 
@@ -155,16 +158,17 @@ impl<S: Restore> Stretch<'_, S> {
         mut with: impl FnMut([usize; 2], &[S]),
     ) {
         let [wide, high] = self.size;
+        if matches!(how, Restored::Not) {
+            let lines = self.from[AROUND * self.stride + AROUND..].chunks(self.stride);
+            for (y, line) in lines.take(high).enumerate() {
+                with([0, y], &line[..wide]);
+            }
+            return;
+        }
         for x in (0..wide).step_by(STRIP) {
             let long = STRIP.min(wide - x);
             match how {
-                Restored::Not => {
-                    let lines = self.from[AROUND * self.stride + AROUND + x..].chunks(self.stride);
-                    for (y, line) in lines.take(high).enumerate() {
-                        with([x, y], &line[..long]);
-                    }
-                    continue;
-                }
+                Restored::Not => {}
                 Restored::Wiener(by) => widest(
                     #[inline(always)]
                     || self.weigh(work, x, long, by),

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use super::super::kit::widest;
 use super::bits::{how_many, levels, Bits, Damaged, Done, Levels};
 use super::filter::Samples;
 use super::frame::{Frame, Motion, Size};
@@ -2084,6 +2085,18 @@ impl<'t, const L: usize> Places<'t, L> {
 /// beforehand then.)
 #[inline(never)]
 fn coefficients<N: Number, const KIND: usize, const L: usize, const FIELD: bool>(
+    cabac: &mut Cabac,
+    states: &mut States,
+    places: Places<L>,
+    out: &mut [N; L],
+) -> Done<u8> {
+    widest(
+        #[inline(always)]
+        || coefficients_read::<N, KIND, L, FIELD>(cabac, states, places, out),
+    )
+}
+#[inline(always)]
+fn coefficients_read<N: Number, const KIND: usize, const L: usize, const FIELD: bool>(
     cabac: &mut Cabac,
     states: &mut States,
     places: Places<L>,

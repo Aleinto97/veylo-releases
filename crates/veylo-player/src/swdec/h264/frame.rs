@@ -2,12 +2,13 @@
 //! down, each once and for good, and whoever needs one that is not there waits for it.
 
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::bitstream::h264::Sps;
 use crate::bitstream::h264_dpb::Part;
 
 use super::super::bands::Sample;
+use super::super::lanes::fetch;
 use super::super::rows;
 
 /// In macroblocks.
@@ -95,16 +96,17 @@ pub(super) struct Band<S> {
     pub planes: [Vec<S>; 3],
 }
 impl<S: Sample> Band<S> {
+    /// How many samples of a plane are in it.
+    fn long(size: Size, unit: usize, c: usize) -> usize {
+        if c < size.planes {
+            size.stride(c) * unit * (size.side(c)[1] + 1)
+        } else {
+            0
+        }
+    }
     pub fn new(size: Size, unit: usize) -> Self {
         Self {
-            planes: [0, 1, 2].map(|c| {
-                let lines = if c < size.planes {
-                    size.side(c)[1] + 1
-                } else {
-                    0
-                };
-                vec![S::default(); size.stride(c) * unit * lines]
-            }),
+            planes: [0, 1, 2].map(|c| vec![S::default(); Self::long(size, unit, c)]),
         }
     }
     /// Has the lowest lines of the one above it, as they are now.
@@ -166,6 +168,38 @@ impl<'a, S, const W: usize> Iterator for All<'_, 'a, S, W> {
     }
 }
 
+/// Lines of two planes of one shape, one after the other, the same ones of both at once.
+#[inline(always)]
+pub(super) fn twice<'l, 'a, S, const W: usize>(
+    lines: &'l [Lines<'a, S>; 2],
+) -> AllTwice<'l, 'a, S, W> {
+    let [(many, u), (_, v)] = [lines[0].parts[0], lines[1].parts[0]];
+    AllTwice {
+        now: rows::Twice::new([u, v], lines[0].stride, many),
+        lines,
+        part: 0,
+    }
+}
+pub(super) struct AllTwice<'l, 'a, S, const W: usize> {
+    now: rows::Twice<'a, S, W>,
+    lines: &'l [Lines<'a, S>; 2],
+    part: usize,
+}
+impl<'a, S, const W: usize> Iterator for AllTwice<'_, 'a, S, W> {
+    type Item = [&'a [S; W]; 2];
+    #[inline(always)]
+    fn next(&mut self) -> Option<[&'a [S; W]; 2]> {
+        if let Some(lines) = self.now.next() {
+            return Some(lines);
+        }
+        self.part += 1;
+        let (many, u) = *self.lines[0].parts.get(self.part)?;
+        let v = self.lines[1].parts[self.part & 3].1;
+        self.now = rows::Twice::new([u, v], self.lines[0].stride, many);
+        self.now.next()
+    }
+}
+
 /// Which picture a block is made from: none.
 pub(super) const NOBODY: u32 = u32::MAX;
 
@@ -191,6 +225,53 @@ impl Motion {
     };
 }
 
+/// Rows of pictures nobody needs any more, for the pictures to come: new memory takes the system longer than it takes
+/// us to write to it.
+pub(super) struct Shelf<S>(Mutex<Spare<S>>);
+struct Spare<S> {
+    bands: Vec<Band<S>>,
+    motion: Vec<Box<[Motion]>>,
+}
+impl<S> Default for Shelf<S> {
+    fn default() -> Self {
+        Self(Mutex::new(Spare {
+            bands: Vec::new(),
+            motion: Vec::new(),
+        }))
+    }
+}
+impl<S: Sample> Shelf<S> {
+    /// A band, all of whose samples are 0. (To write to all of it first is faster than to have the processor fetch
+    /// what it has long forgotten, piece by piece, for whoever writes here and there.)
+    pub fn band(&self, size: Size, unit: usize) -> Band<S> {
+        let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(mut band) = shelf.bands.pop() {
+            if (0..3).all(|c| band.planes[c].len() == Band::<S>::long(size, unit, c)) {
+                drop(shelf);
+                for plane in &mut band.planes {
+                    plane.fill(S::default());
+                }
+                return band;
+            }
+        }
+        drop(shelf);
+        Band::new(size, unit)
+    }
+    /// How the macroblocks of a row move: nobody's for now.
+    pub fn motion(&self, columns: usize) -> Box<[Motion]> {
+        let mut shelf = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(mut motion) = shelf.motion.pop() {
+            if motion.len() == columns {
+                drop(shelf);
+                motion.fill(Motion::NONE);
+                return motion;
+            }
+        }
+        drop(shelf);
+        vec![Motion::NONE; columns].into_boxed_slice()
+    }
+}
+
 pub(super) struct Frame<S> {
     pub size: Size,
     /// One of its own among all pictures of the stream, below 2^30.
@@ -200,9 +281,18 @@ pub(super) struct Frame<S> {
     motion: Vec<OnceLock<Box<[Motion]>>>,
     /// The one field there is, where the other never came: it does for both.
     alone: OnceLock<usize>,
+    pub shelf: Arc<Shelf<S>>,
+}
+impl<S> Drop for Frame<S> {
+    fn drop(&mut self) {
+        let mut shelf = self.shelf.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (bands, motion) = (self.bands.drain(..), self.motion.drain(..));
+        shelf.bands.extend(bands.filter_map(OnceLock::into_inner));
+        shelf.motion.extend(motion.filter_map(OnceLock::into_inner));
+    }
 }
 impl<S: Sample> Frame<S> {
-    pub fn new(size: Size, number: u32, rows: Rows) -> Self {
+    pub fn new(size: Size, number: u32, rows: Rows, shelf: &Arc<Shelf<S>>) -> Self {
         let bands = size.rows / rows.unit();
         Self {
             size,
@@ -211,11 +301,12 @@ impl<S: Sample> Frame<S> {
             bands: (0..bands).map(|_| OnceLock::new()).collect(),
             motion: (0..size.rows).map(|_| OnceLock::new()).collect(),
             alone: OnceLock::new(),
+            shelf: Arc::clone(shelf),
         }
     }
     /// One that is grey all over, for want of a better one.
-    pub fn grey(size: Size, number: u32, depth: [u32; 2]) -> Self {
-        let it = Self::new(size, number, Rows::Single);
+    pub fn grey(size: Size, number: u32, depth: [u32; 2], shelf: &Arc<Shelf<S>>) -> Self {
+        let it = Self::new(size, number, Rows::Single, shelf);
         it.fill(Part::Whole, depth);
         it
     }
@@ -224,11 +315,10 @@ impl<S: Sample> Frame<S> {
         let unit = self.rows.unit();
         for band in self.bands_of(part) {
             for row in band * unit..(band + 1) * unit {
-                let none = || vec![Motion::NONE; self.size.columns].into_boxed_slice();
-                self.motion[row].get_or_init(none);
+                self.motion[row].get_or_init(|| self.shelf.motion(self.size.columns));
             }
             self.bands[band].get_or_init(|| {
-                let mut band = Band::new(self.size, unit);
+                let mut band = self.shelf.band(self.size, unit);
                 for (c, plane) in band.planes.iter_mut().enumerate() {
                     plane.fill(S::of(1 << (depth[usize::from(c > 0)] - 1)));
                 }
@@ -384,6 +474,42 @@ impl<S: Sample> Frame<S> {
     fn late(&self, i: usize) -> &Band<S> {
         self.bands[i].wait()
     }
+    /// Has the memory bring what the macroblock after the next few will be made from, if it goes where the one at
+    /// column `x` and line `y` went, which lies at `from` in here: a PC does not foresee that from one band to the
+    /// next, and samples of two bytes come from twice as much of it. (Each row of a processor's cache is asked for
+    /// once: so many macroblocks share it, so many lines to each.)
+    #[inline(always)]
+    pub fn fetch(&self, x: usize, [from_x, from_y]: [i32; 2]) {
+        /// As far ahead as that.
+        const AHEAD: i32 = 64;
+        if self.rows != Rows::Single {
+            return;
+        }
+        let each = 64 / size_of::<S>() / 16;
+        for c in 0..self.size.planes {
+            let [wide, high] = self.size.side(c);
+            let halved = [wide, high].map(|side| (16 / side).trailing_zeros());
+            let (share, lines) = (each * 16 / wide, (high * wide / 16 / each).max(1));
+            let at = (from_x >> halved[0]) + AHEAD;
+            let first = (from_y >> halved[1]) + (x % share * lines) as i32;
+            let stride = self.size.stride(c);
+            let Ok(at) = usize::try_from(at) else {
+                return;
+            };
+            for line in first..first + lines as i32 {
+                let Ok(line) = usize::try_from(line) else {
+                    continue;
+                };
+                let (band, line) = self.place(c, line);
+                let Some(Some(band)) = self.bands.get(band).map(OnceLock::get) else {
+                    return;
+                };
+                if let Some(sample) = band.planes[c].get(line * stride + at) {
+                    fetch(sample);
+                }
+            }
+        }
+    }
     /// `many` lines of a part, `W` samples of each from a place on, as they lie there; or made in `own`, where an
     /// edge is near. (To read what was just written takes a processor longer than to read from the picture.) From
     /// each of some planes that are of one size.
@@ -477,7 +603,7 @@ mod tests {
                 planes: 3,
                 halved,
             };
-            let frame = Frame::<u16>::new(size, 1, rows);
+            let frame = Frame::<u16>::new(size, 1, rows, &Arc::default());
             let mut bands: Vec<_> = (0..size.rows / rows.unit())
                 .map(|_| Band::<u16>::new(size, rows.unit()))
                 .collect();

@@ -12,9 +12,9 @@ use super::super::bands::Sample;
 use super::super::kit::Best;
 use super::super::kit::{go, put, Eights, Found, Kit, Usual};
 use super::super::lanes::{I16x8, Pair};
-use super::super::rows::RowsMut;
+use super::super::rows::{RowsMut, TwiceMut};
 use super::filter::Samples;
-use super::frame::Lines;
+use super::frame::{twice, Lines};
 use super::slice::Reference;
 
 /// A block of up to 16 x 16 samples.
@@ -160,90 +160,65 @@ impl Between for u8 {
         kit.balanced(of, by)
     }
 }
-/// (Sums of samples of 10 bits are kept with so much less, for 16 bits to hold them.)
-const LESS: i16 = 1 << 14;
+/// The same numbers with a sign, and without one again. (Samples of 15 bits at most.)
+#[inline(always)]
+fn signed<const E: usize>(v: &Eights<u16, E>) -> Eights<i16, E> {
+    let mut out = [[0; 8]; E];
+    for (out, v) in out.as_flattened_mut().iter_mut().zip(v.as_flattened()) {
+        *out = *v as i16;
+    }
+    out
+}
+#[inline(always)]
+fn unsigned<const E: usize>(v: Eights<i16, E>) -> Eights<u16, E> {
+    let mut out = [[0; 8]; E];
+    for (out, v) in out.as_flattened_mut().iter_mut().zip(v.as_flattened()) {
+        *out = *v as u16;
+    }
+    out
+}
 impl Between for u16 {
-    type Line<K: Kit, const E: usize> = [I16x8; E];
-    type Sums<K: Kit, const E: usize> = [I16x8; E];
+    type Line<K: Kit, const E: usize> = K::Sixes<E>;
+    type Sums<K: Kit, const E: usize> = K::Sixes<E>;
     #[inline(always)]
-    fn line<K: Kit, const E: usize>(_: K, v: &Eights<u16, E>) -> [I16x8; E] {
-        let mut out = [I16x8::all(0); E];
-        for (out, v) in out.iter_mut().zip(v) {
-            *out = I16x8::of(v.map(|v| v as i16));
-        }
-        out
+    fn line<K: Kit, const E: usize>(kit: K, v: &Eights<u16, E>) -> K::Sixes<E> {
+        kit.again(&signed(v))
     }
     #[inline(always)]
-    fn sums<K: Kit, const E: usize>(_: K, [a, b, c, d, e, f]: [[I16x8; E]; 6]) -> [I16x8; E] {
-        let mut out = [I16x8::all(0); E];
-        for (h, out) in out.iter_mut().enumerate() {
-            let (outer, beside, middle) = (a[h].add(f[h]), b[h].add(e[h]), c[h].add(d[h]));
-            let sum = outer.add(middle.mul(I16x8::all(20)));
-            *out = sum.sub(beside.mul(I16x8::all(5))).sub(I16x8::all(LESS));
-        }
-        out
+    fn sums<K: Kit, const E: usize>(kit: K, of: [K::Sixes<E>; 6]) -> K::Sixes<E> {
+        kit.deep_sixes(of)
     }
     #[inline(always)]
-    fn kept<K: Kit, const E: usize>(_: K, sums: [I16x8; E]) -> Eights<i16, E> {
-        let mut out = [[0; 8]; E];
-        for (out, sum) in out.iter_mut().zip(sums) {
-            *out = sum.get();
-        }
-        out
+    fn kept<K: Kit, const E: usize>(kit: K, sums: K::Sixes<E>) -> Eights<i16, E> {
+        kit.kept(sums)
     }
     #[inline(always)]
-    fn again<K: Kit, const E: usize>(_: K, sums: &Eights<i16, E>) -> [I16x8; E] {
-        let mut out = [I16x8::all(0); E];
-        for (out, sum) in out.iter_mut().zip(sums) {
-            *out = I16x8::of(*sum);
-        }
-        out
+    fn again<K: Kit, const E: usize>(kit: K, sums: &Eights<i16, E>) -> K::Sixes<E> {
+        kit.again(sums)
     }
     #[inline(always)]
-    fn half_way<K: Kit, const E: usize>(_: K, sums: [I16x8; E], top: i32) -> Eights<u16, E> {
-        let mut out = [[0; 8]; E];
-        for (out, sum) in out.iter_mut().zip(sums) {
-            let v = sum
-                .add(I16x8::all(16))
-                .down::<5>()
-                .add(I16x8::all(LESS >> 5));
-            *out = Self::of_lanes(v.within(I16x8::all(0), I16x8::all(top as i16)));
-        }
-        out
+    fn half_way<K: Kit, const E: usize>(kit: K, sums: K::Sixes<E>, top: i32) -> Eights<u16, E> {
+        unsigned(kit.deep_half_way(sums, top as i16))
     }
     #[inline(always)]
     fn in_the_middle<K: Kit, const E: usize>(
-        _: K,
-        [a, b, c, d, e, f]: [[I16x8; E]; 6],
+        kit: K,
+        of: [K::Sixes<E>; 6],
         top: i32,
     ) -> Eights<u16, E> {
-        let by = [[1, -5], [20, 20], [-5, 1]].map(Pair::of);
-        let mut out = [[0; 8]; E];
-        for (h, out) in out.iter_mut().enumerate() {
-            let sums = a[h].weighed(b[h], by[0]);
-            let sums = c[h].more_weighed(d[h], by[1], sums);
-            let sums = e[h].more_weighed(f[h], by[2], sums);
-            let v = sums[0].narrow_rounded::<10>(sums[1]);
-            let v = v.add(I16x8::all(LESS >> 5));
-            *out = Self::of_lanes(v.within(I16x8::all(0), I16x8::all(top as i16)));
-        }
-        out
+        unsigned(kit.deep_in_the_middle(of, top as i16))
     }
     #[inline(always)]
     fn blended<K: Kit, const N: usize, const E: usize>(
-        _: K,
+        kit: K,
         of: [Eights<u16, E>; N],
         by: [u8; N],
     ) -> Eights<u16, E> {
-        let mut out = [[0; 8]; E];
-        for (h, out) in out.iter_mut().enumerate() {
-            let mut sum = I16x8::all(32);
-            for k in 0..N {
-                sum = sum.add(Self::lanes(&of[k][h]).mul(I16x8::all(i16::from(by[k]))));
-            }
-            *out = Self::of_lanes(sum.down_unsigned::<6>());
+        let mut signed_of = [[[0; 8]; E]; N];
+        for (out, of) in signed_of.iter_mut().zip(&of) {
+            *out = signed(of);
         }
-        out
+        unsigned(kit.deep_blended(signed_of, by))
     }
     #[inline(always)]
     fn balanced<K: Kit, const E: usize>(
@@ -644,7 +619,7 @@ fn of_both<S: Samples, const E: usize>(u: &[S], v: &[S], from: usize) -> Eights<
 #[inline(always)]
 fn made_both<S: Samples, K: Kit, const E: usize, const W: usize, const L: usize, const N: usize>(
     kit: K,
-    [us, vs]: [Lines<S>; 2],
+    lines: [Lines<S>; 2],
     [dx, dy]: [u8; 2],
     high: usize,
     to: To<S, 2>,
@@ -656,14 +631,11 @@ fn made_both<S: Samples, K: Kit, const E: usize, const W: usize, const L: usize,
         ..
     } = to;
     if dx == 0 && dy == 0 {
-        copy::<S, N>(us, u, stride, second);
-        return copy::<S, N>(vs, v, stride, second);
+        copy::<S, N>(lines[0], u, stride, second);
+        return copy::<S, N>(lines[1], v, stride, second);
     }
-    let mut outs = RowsMut::<S, N>::new(u, stride, high).zip(RowsMut::<S, N>::new(v, stride, high));
-    let mut store = |made: Eights<S, E>| {
-        let Some((u, v)) = outs.next() else {
-            return;
-        };
+    let outs = TwiceMut::<S, N>::new([u, v], stride, high);
+    let store = |[u, v]: [&mut [S; N]; 2], made: Eights<S, E>| {
         if E == 2 {
             store::<S, 1, N>(u, &[made[0]], second);
             store::<S, 1, N>(v, &[made[E - 1]], second);
@@ -676,24 +648,22 @@ fn made_both<S: Samples, K: Kit, const E: usize, const W: usize, const L: usize,
         half[0][..4].copy_from_slice(other);
         store::<S, 1, N>(v, &half, second);
     };
-    // (Band by band: so where the lines of the next one are is asked no more often than there are bands.)
     let across = [8 - dx, dx];
     if dy == 0 {
-        for ((_, us), (_, vs)) in us.parts::<L>().zip(vs.parts::<L>()) {
-            for (u, v) in us.zip(vs) {
-                let of = [of_both::<S, E>(u, v, 0), of_both::<S, E>(u, v, 1)];
-                store(S::blended(kit, of, across.map(|by| by * 8)));
-            }
+        for (out, [u, v]) in outs.zip(twice::<S, L>(&lines)) {
+            let of = [of_both::<S, E>(u, v, 0), of_both::<S, E>(u, v, 1)];
+            store(out, S::blended(kit, of, across.map(|by| by * 8)));
         }
     } else if dx == 0 {
-        let mut above = None;
-        for ((_, us), (_, vs)) in us.parts::<W>().zip(vs.parts::<W>()) {
-            for (u, v) in us.zip(vs) {
-                let line = of_both::<S, E>(u, v, 0);
-                if let Some(above) = above.replace(line) {
-                    store(S::blended(kit, [above, line], [8 * (8 - dy), 8 * dy]));
-                }
-            }
+        let mut lines = twice::<S, W>(&lines);
+        let Some([u, v]) = lines.next() else {
+            return;
+        };
+        let mut above = of_both::<S, E>(u, v, 0);
+        for (out, [u, v]) in outs.zip(lines) {
+            let line = of_both::<S, E>(u, v, 0);
+            store(out, S::blended(kit, [above, line], [8 * (8 - dy), 8 * dy]));
+            above = line;
         }
     } else {
         let by = [
@@ -702,14 +672,16 @@ fn made_both<S: Samples, K: Kit, const E: usize, const W: usize, const L: usize,
             across[0] * dy,
             across[1] * dy,
         ];
-        let mut above = None;
-        for ((_, us), (_, vs)) in us.parts::<L>().zip(vs.parts::<L>()) {
-            for (u, v) in us.zip(vs) {
-                let line = [of_both::<S, E>(u, v, 0), of_both::<S, E>(u, v, 1)];
-                if let Some([a, b]) = above.replace(line) {
-                    store(S::blended(kit, [a, b, line[0], line[1]], by));
-                }
-            }
+        let mut lines = twice::<S, L>(&lines);
+        let Some([u, v]) = lines.next() else {
+            return;
+        };
+        let mut above = [of_both::<S, E>(u, v, 0), of_both::<S, E>(u, v, 1)];
+        for (out, [u, v]) in outs.zip(lines) {
+            let line = [of_both::<S, E>(u, v, 0), of_both::<S, E>(u, v, 1)];
+            let of = [above[0], above[1], line[0], line[1]];
+            store(out, S::blended(kit, of, by));
+            above = line;
         }
     }
 }
@@ -976,7 +948,7 @@ mod tests {
                 planes: 3,
                 halved: [1, 1],
             };
-            let frame = Frame::<S>::new(size, 1, Rows::Single);
+            let frame = Frame::<S>::new(size, 1, Rows::Single, &Arc::default());
             for i in 0..size.rows {
                 let mut band = Band::new(size, 1);
                 for v in band.planes.iter_mut().flatten() {

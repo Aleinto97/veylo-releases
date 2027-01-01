@@ -2,6 +2,7 @@
 //! and its coefficients (section 13).
 
 use super::super::boolean::Bools;
+use super::super::kit::widest;
 use super::header::{Header, Odds, Quantisers, CHROMA_OF, FIRST_OF, LUMA_OF};
 use super::tables::*;
 
@@ -357,6 +358,20 @@ const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
 /// nothing.)
 #[inline(never)]
 pub(super) fn coefficients(
+    bits: &mut Bools,
+    odds: &[[[[u8; 11]; 3]; 8]; 4],
+    square: &Square,
+    by: &Quantisers,
+    arg4: [&mut Beside; 2],
+    out: &mut Coefficients,
+) -> u32 {
+    widest(
+        #[inline(always)]
+        || coefficients_made(bits, odds, square, by, arg4, out),
+    )
+}
+#[inline(always)]
+fn coefficients_made(
     bits: &mut Bools,
     odds: &[[[[u8; 11]; 3]; 8]; 4],
     square: &Square,
