@@ -218,8 +218,14 @@ impl Wide for i32 {
 
 /// `E` times eight numbers, one by one.
 #[inline(always)]
-fn each<T, const E: usize>(of: impl Fn(usize, usize) -> T) -> Eights<T, E> {
-    std::array::from_fn(|e| std::array::from_fn(|i| of(e, i)))
+fn each<T: Copy + Default, const E: usize>(of: impl Fn(usize, usize) -> T) -> Eights<T, E> {
+    let mut out = [[T::default(); 8]; E];
+    for (e, out) in out.iter_mut().enumerate() {
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = of(e, i);
+        }
+    }
+    out
 }
 
 /// What a block adds may be any number: only coefficients have a largest one.

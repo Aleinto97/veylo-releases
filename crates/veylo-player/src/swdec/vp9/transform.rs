@@ -183,14 +183,15 @@ fn turn_over<T: Eight>(t: &mut [T], a: usize, b: usize, angle: usize) {
 fn both<T: Eight>(t: &mut [T], a: usize, b: usize) {
     (t[a], t[b]) = (t[a].plus(t[b]), t[a].less(t[b]));
 }
+#[inline(always)]
+fn turned_by<T: Eight>(t: &[T], (a, b, angle): (usize, usize, usize)) -> [T::Sums; 2] {
+    let (cos, sin) = (cos(angle), sin(angle));
+    [t[a].times(t[b], [sin, cos]), t[a].times(t[b], [cos, -sin])]
+}
 /// Two pairs turned, and the sums and differences of what comes out, rounded only then (SB, SH).
 #[inline(always)]
 fn join<T: Eight>(t: &mut [T], one: (usize, usize, usize), two: (usize, usize, usize)) {
-    let turned = |(a, b, angle): (usize, usize, usize)| {
-        let (cos, sin) = (cos(angle), sin(angle));
-        [t[a].times(t[b], [sin, cos]), t[a].times(t[b], [cos, -sin])]
-    };
-    let (x, y) = (turned(one), turned(two));
+    let (x, y) = (turned_by(t, one), turned_by(t, two));
     t[one.0] = T::settle(T::add(x[0], y[0]));
     t[two.0] = T::settle(T::sub(x[0], y[0]));
     t[one.1] = T::settle(T::add(x[1], y[1]));

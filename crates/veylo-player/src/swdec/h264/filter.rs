@@ -2,7 +2,7 @@
 //! many bytes, or in twice eight numbers where samples have more bits.
 
 use super::super::lanes::{I16x8, U8x16};
-use super::super::smooth::{Deep, Row, Smoothed};
+use super::super::smooth::{halves, Deep, Row, Smoothed};
 use super::inter::Between;
 use super::residual::Transformed;
 
@@ -206,42 +206,47 @@ impl Places for Deep {
     fn two_limits(v: [i8; 8], depth: u32) -> [Self; 2] {
         let v = I16x8::of(v.map(|v| i16::from(v) << (depth - 8)));
         let on = I16x8::all(0).not_above(v);
-        [v, on].map(|v| Self([v.mix_low(v), v.mix_high(v)]))
+        let spread = |v: I16x8| Self([v.mix_low(v), v.mix_high(v)]);
+        [spread(v), spread(on)]
     }
     #[inline(always)]
     fn mean(self, other: Self) -> Self {
-        Self([0, 1].map(|h| self.0[h].mean(other.0[h])))
+        Self(halves!(|h| self.0[h].mean(other.0[h])))
     }
     #[inline(always)]
     fn mean_down(self, other: Self) -> Self {
-        Self([0, 1].map(|h| self.0[h].add(other.0[h]).down_unsigned::<1>()))
+        Self(halves!(|h| self.0[h].add(other.0[h]).down_unsigned::<1>()))
     }
     #[inline(always)]
     fn one_more(self, which: Self) -> Self {
-        Self([0, 1].map(|h| self.0[h].sub(which.0[h])))
+        Self(halves!(|h| self.0[h].sub(which.0[h])))
     }
     #[inline(always)]
     fn moved([p1, p0, q0, q1]: [Self; 4], most: Self, on: Self, top: i32) -> [Self; 2] {
-        let made = [0, 1].map(|h| {
+        let made = halves!(|h| {
             let [p1, p0, q0, q1, most] = [p1.0[h], p0.0[h], q0.0[h], q1.0[h], most.0[h]];
             let by = q0.sub(p0).up::<2>().add(p1.sub(q1)).add(I16x8::all(4));
             let by = by.down::<3>().within(most.neg(), most).and(on.0[h]);
-            let ends = [0, top as i16].map(I16x8::all);
-            [p0.add(by), q0.sub(by)].map(|v| v.within(ends[0], ends[1]))
+            let (least, most) = (I16x8::all(0), I16x8::all(top as i16));
+            [
+                p0.add(by).within(least, most),
+                q0.sub(by).within(least, most),
+            ]
         });
-        [0, 1].map(|i| Self([made[0][i], made[1][i]]))
+        Self::of_halves(made)
     }
     #[inline(always)]
     fn towards(own: Self, far: Self, [a, b]: [Self; 2], most: Self) -> Self {
-        Self([0, 1].map(|h| {
+        Self(halves!(|h| {
             let new = far.0[h].add(a.0[h].mean(b.0[h])).down_unsigned::<1>();
             new.within(own.0[h].sub(most.0[h]), own.0[h].add(most.0[h]))
         }))
     }
     #[inline(always)]
     fn deep([p0, p1, p2, p3]: [Self; 4], [q0, q1]: [Self; 2]) -> [Self; 3] {
-        let made = [0, 1].map(|h| {
-            let [p0, p1, p2, p3, q0, q1] = [p0, p1, p2, p3, q0, q1].map(|v| v.0[h]);
+        let made = halves!(|h| {
+            let ([p0, p1, p2], [p3, q0, q1]) =
+                ([p0.0[h], p1.0[h], p2.0[h]], [p3.0[h], q0.0[h], q1.0[h]]);
             let sums = deep_sums(p0.add(q0), p2.add(p1), p1.add(q1), p3.add(p2));
             [
                 sums[0].add(I16x8::all(4)).down_unsigned::<3>(),
@@ -249,11 +254,11 @@ impl Places for Deep {
                 sums[2].add(I16x8::all(4)).down_unsigned::<3>(),
             ]
         });
-        [0, 1, 2].map(|i| Self([made[0][i], made[1][i]]))
+        Self::of_halves(made)
     }
     #[inline(always)]
     fn shallow([p0, p1]: [Self; 2], q1: Self) -> Self {
-        Self([0, 1].map(|h| {
+        Self(halves!(|h| {
             let sum = p1.0[h].add(q1.0[h]).add(p1.0[h]).add(p0.0[h]);
             sum.add(I16x8::all(2)).down_unsigned::<2>()
         }))

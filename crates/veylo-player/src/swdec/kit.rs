@@ -3,7 +3,9 @@
 //! have registers twice as wide, which a program may use after it has asked for them ([`Avx2`]).
 
 use super::bands::Sample;
-use super::lanes::{moved, moved_bytes, I16x8, Pair, Tap, Taps, Times, U8x16, Weighed};
+use super::lanes::{
+    for_each_of, moved, moved_bytes, I16x8, Pair, Tap, Taps, Times, U8x16, Weighed,
+};
 
 /// `E` times eight numbers, one or two times.
 pub(super) type Eights<T, const E: usize> = [[T; 8]; E];
@@ -136,7 +138,8 @@ pub(super) trait Kit: Copy + 'static {
     /// `2^BY` and rounded.
     #[inline(always)]
     fn own_down<const BY: i32>(self, rows: [&[i16; 8]; 8], by: [&[i8; 8]; 8]) -> [i16; 8] {
-        let [low, high] = I16x8::own_sums_down(rows.map(|row| I16x8::of(*row)), by);
+        let [low, high] =
+            I16x8::own_sums_down(for_each_of!(8, I16x8::all(0), |i| I16x8::of(*rows[i])), by);
         low.narrow_rounded::<BY>(high).get()
     }
     /// Each of `v` moved by how it lies to the two others in its place ([`moved_bytes`], [`moved`]).
@@ -259,7 +262,7 @@ impl Kit for Usual {
                 };
             }
         }
-        sums.map(I16x8::get)
+        for_each_of!(E, [0; 8], |e| sums[e].get())
     }
     #[inline(always)]
     fn weigh<const N: usize, const E: usize>(
@@ -268,14 +271,13 @@ impl Kit for Usual {
         by: &Pairs<N>,
         down: u32,
     ) -> Eights<i16, E> {
-        std::array::from_fn(|e| {
+        for_each_of!(E, [0; 8], |e| {
             let of = |k: usize| I16x8::of(from[k][e]);
             let mut sums = of(0).weighed(of(1), by.0[0]);
             for k in (2..N).step_by(2) {
                 sums = of(k).more_weighed(of(k + 1), by.0[k / 2], sums);
             }
-            let [low, high] = sums.map(|sum| sum.down(down));
-            low.narrow(high).get()
+            sums[0].down(down).narrow(sums[1].down(down)).get()
         })
     }
     #[inline(always)]
@@ -285,7 +287,7 @@ impl Kit for Usual {
         other: Eights<i16, E>,
         down: u32,
     ) -> Eights<u8, E> {
-        std::array::from_fn(|e| {
+        for_each_of!(E, [0; 8], |e| {
             // (Where 16 bits do not hold the sum, it is brighter than any sample.)
             let sum = I16x8::of(v[e]).add_most(I16x8::of(other[e]));
             match down {
@@ -302,7 +304,7 @@ impl Kit for Usual {
         down: u32,
         top: i16,
     ) -> Eights<i16, E> {
-        std::array::from_fn(|e| {
+        for_each_of!(E, [0; 8], |e| {
             let sum = I16x8::of(v[e]).add_most(I16x8::of(other[e]));
             let v = sum.rounded(down);
             v.within(I16x8::all(0), I16x8::all(top)).get()
@@ -344,7 +346,7 @@ impl Kit for Usual {
         by: &Pairs<8>,
         top: i16,
     ) -> Eights<i16, E> {
-        std::array::from_fn(|e| {
+        for_each_of!(E, [0; 8], |e| {
             let of = |k: usize| I16x8::of(from[k][e]);
             let top = I16x8::all(top);
             if FEW {
@@ -352,13 +354,14 @@ impl Kit for Usual {
                 for k in [2, 4, 6] {
                     sum = of(k).more_few_weighed(of(k + 1), by.0[k / 2], sum);
                 }
-                return sum.few_within::<7>(top).get();
+                sum.few_within::<7>(top).get()
+            } else {
+                let mut sums = of(0).weighed(of(1), by.0[0]);
+                for k in [2, 4, 6] {
+                    sums = of(k).more_weighed(of(k + 1), by.0[k / 2], sums);
+                }
+                sums[0].narrow_within::<7>(sums[1], top).get()
             }
-            let mut sums = of(0).weighed(of(1), by.0[0]);
-            for k in [2, 4, 6] {
-                sums = of(k).more_weighed(of(k + 1), by.0[k / 2], sums);
-            }
-            sums[0].narrow_within::<7>(sums[1], top).get()
         })
     }
     type Halved<const N: usize> = [Tap; N];
@@ -375,7 +378,7 @@ impl Kit for Usual {
     }
     #[inline(always)]
     fn row<const E: usize>(self, _: &Eights<i16, E>, v: &Eights<i16, E>) -> [I16x8; E] {
-        v.map(I16x8::of)
+        for_each_of!(E, I16x8::all(0), |e| I16x8::of(v[e]))
     }
     #[inline(always)]
     fn sum_lines<const N: usize, const E: usize>(
@@ -398,11 +401,12 @@ impl Kit for Usual {
             1 => Weighed::places_half(line.first_chunk().expect("as many")),
             _ => Weighed::places(line.first_chunk().expect("as many")),
         };
-        self.sum_lines::<N, E>(std::array::from_fn(|k| places[4 - N / 2 + k]), by)
+        let places = for_each_of!(N, places[0], |k| places[4 - N / 2 + k]);
+        self.sum_lines::<N, E>(places, by)
     }
     #[inline(always)]
     fn begun<const E: usize>(self, sums: [I16x8; 2]) -> Eights<i16, E> {
-        std::array::from_fn(|e| sums[e & 1].rounded_by::<2>().get())
+        for_each_of!(E, [0; 8], |e| sums[e & 1].rounded_by::<2>().get())
     }
     #[inline(always)]
     fn ended<const E: usize>(self, sums: [I16x8; 2]) -> Eights<u8, E> {
@@ -418,7 +422,9 @@ impl Kit for Usual {
     }
     #[inline(always)]
     fn sum<const E: usize>(self, v: &Eights<i16, E>, other: &Eights<i16, E>) -> Eights<i16, E> {
-        std::array::from_fn(|e| I16x8::of(v[e]).add_most(I16x8::of(other[e])).get())
+        for_each_of!(E, [0; 8], |e| I16x8::of(v[e])
+            .add_most(I16x8::of(other[e]))
+            .get())
     }
     #[inline(always)]
     fn mixed<const E: usize, const BY: i32>(
@@ -427,7 +433,7 @@ impl Kit for Usual {
         other: &Eights<i16, E>,
         by: &Eights<u8, E>,
     ) -> Eights<i16, E> {
-        std::array::from_fn(|e| {
+        for_each_of!(E, [0; 8], |e| {
             let by = I16x8::of_bytes(by[e]);
             let rest = I16x8::all(64).sub(by);
             let sums = I16x8::of(v[e]).each_by(by, I16x8::of(other[e]), rest);
@@ -440,19 +446,20 @@ impl Kit for Usual {
         rows: [[I16x8; E]; N],
         by: &Pairs<N>,
     ) -> Eights<i16, E> {
-        std::array::from_fn(|e| {
+        for_each_of!(E, [0; 8], |e| {
             if FEW {
                 let mut sum = rows[0][e].few_weighed(rows[1][e], by.0[0]);
                 for k in (2..N).step_by(2) {
                     sum = rows[k][e].more_few_weighed(rows[k + 1][e], by.0[k / 2], sum);
                 }
-                return sum.narrow_rounded::<BY>(sum).get();
+                sum.narrow_rounded::<BY>(sum).get()
+            } else {
+                let mut sums = rows[0][e].weighed(rows[1][e], by.0[0]);
+                for k in (2..N).step_by(2) {
+                    sums = rows[k][e].more_weighed(rows[k + 1][e], by.0[k / 2], sums);
+                }
+                sums[0].narrow_rounded::<BY>(sums[1]).get()
             }
-            let mut sums = rows[0][e].weighed(rows[1][e], by.0[0]);
-            for k in (2..N).step_by(2) {
-                sums = rows[k][e].more_weighed(rows[k + 1][e], by.0[k / 2], sums);
-            }
-            sums[0].narrow_rounded::<BY>(sums[1]).get()
         })
     }
     #[inline(always)]
@@ -484,7 +491,7 @@ impl Kit for Usual {
     }
     #[inline(always)]
     fn kept<const E: usize>(self, sums: [I16x8; 2]) -> Eights<i16, E> {
-        std::array::from_fn(|e| sums[e & 1].get())
+        for_each_of!(E, [0; 8], |e| sums[e & 1].get())
     }
     #[inline(always)]
     fn again<const E: usize>(self, sums: &Eights<i16, E>) -> [I16x8; 2] {

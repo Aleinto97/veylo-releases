@@ -2,7 +2,7 @@
 
 use super::bands::Sample;
 use super::lanes::{
-    columns_of, few_columns_of, few_rows_of, pairs_of, rows_of, turned, I16x8, U8x16,
+    columns_of, few_columns_of, few_rows_of, for_each_of, pairs_of, rows_of, turned, I16x8, U8x16,
 };
 
 /// Samples the filter works on.
@@ -178,8 +178,8 @@ impl Row for U8x16 {
     fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6] {
         // The three on one side, from the nearest on.
         let side = |p: &[Self; 4], q: &[Self; 4]| {
-            let [_, d1, d2, d3] = [0, 1, 2, 3].map(|i| p[i].sub_8(p[0]));
-            let [e1, e2] = [1, 2].map(|i| q[i].sub_8(q[0]));
+            let [d1, d2, d3] = [p[1].sub_8(p[0]), p[2].sub_8(p[0]), p[3].sub_8(p[0])];
+            let [e1, e2] = [q[1].sub_8(q[0]), q[2].sub_8(q[0])];
             let across = q[0].sub_8(p[0]);
             let two = d1.add_8(d2).add_8(Self::all(4));
             let near = two.add_8(d3).add_8(e1);
@@ -201,7 +201,7 @@ impl Row for U8x16 {
     fn wide_14(p: &[Self; 7], q: &[Self; 7]) -> [Self; 12] {
         // The six on one side, from the farthest on: sixteen times the first, and so much more.
         let side = |p: &[Self; 7], q: &[Self; 7]| {
-            let d: [Self; 7] = std::array::from_fn(|i| p[i].sub_8(p[0]));
+            let d = for_each_of!(7, p[0], |i| p[i].sub_8(p[0]));
             let across = q[0].sub_8(p[0]);
             let two = |v: Self| v.add_8(v);
             let far = two(two(two(d[6]))).sub_8(d[6]);
@@ -238,7 +238,7 @@ impl Row for U8x16 {
     fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14] {
         // The seven on one side, from the farthest on.
         let side = |p: &[Self; 8], q: &[Self; 8]| {
-            let d: [Self; 8] = std::array::from_fn(|i| p[i].sub_8(p[0]));
+            let d = for_each_of!(8, p[0], |i| p[i].sub_8(p[0]));
             let across = q[0].sub_8(p[0]);
             // Sixteen times the first, and so much more: the way across so many times, and this.
             let far = d[7].add_8(d[7]);
@@ -291,13 +291,20 @@ macro_rules! halves {
     };
 }
 
+pub(super) use halves;
+
 /// Numbers of 16 bits, of which 12 are used at most.
 #[derive(Clone, Copy)]
 pub(super) struct Deep(pub [I16x8; 2]);
 impl Deep {
     #[inline(always)]
     fn each(self, of: impl Fn(I16x8) -> I16x8) -> Self {
-        Self(self.0.map(of))
+        Self([of(self.0[0]), of(self.0[1])])
+    }
+    /// What was made of the first eight places, and of the others.
+    #[inline(always)]
+    pub fn of_halves<const N: usize>([one, other]: [[I16x8; N]; 2]) -> [Self; N] {
+        for_each_of!(N, Self::none(), |i| Self([one[i], other[i]]))
     }
     #[inline(always)]
     fn with(self, other: Self, of: impl Fn(I16x8, I16x8) -> I16x8) -> Self {
@@ -309,7 +316,8 @@ impl Smoothed for u16 {
     #[inline(always)]
     fn row(v: &[u16; 16]) -> Deep {
         let (one, other) = v.split_at(8);
-        Deep([one, other].map(|v| Self::lanes(v.first_chunk().expect("eight"))))
+        let of = |v: &[u16]| Self::lanes(v.first_chunk().expect("eight"));
+        Deep([of(one), of(other)])
     }
     #[inline(always)]
     fn halves([one, other]: [&[u16; 8]; 2]) -> Deep {
@@ -325,18 +333,23 @@ impl Smoothed for u16 {
     }
     #[inline(always)]
     fn columns(rows: [[u16; 8]; 16]) -> [Deep; 8] {
-        let half = |from: usize| turned(std::array::from_fn(|i| Self::lanes(&rows[from + i])));
-        let (one, other) = (half(0), half(8));
-        std::array::from_fn(|i| Deep([one[i], other[i]]))
+        Deep::of_halves(halves!(|h| {
+            turned(for_each_of!(8, I16x8::all(0), |i| Self::lanes(
+                &rows[8 * h + i]
+            )))
+        }))
     }
     #[inline(always)]
     fn rows(columns: [Deep; 8]) -> [[u16; 8]; 16] {
-        let half = halves!(|h| turned(columns.map(|column| column.0[h])));
-        std::array::from_fn(|i| Self::of_lanes(half[i / 8][i % 8]))
+        let half = halves!(|h| turned(for_each_of!(8, I16x8::all(0), |i| columns[i].0[h])));
+        for_each_of!(16, [0; 8], |i| Self::of_lanes(half[i / 8][i % 8]))
     }
     #[inline(always)]
     fn few_columns(rows: [[u16; 4]; 16]) -> [Deep; 4] {
-        let [a, b, c, d, ..] = Self::columns(rows.map(|[a, b, c, d]| [a, b, c, d, 0, 0, 0, 0]));
+        let [a, b, c, d, ..] = Self::columns(for_each_of!(16, [0; 8], |i| {
+            let [a, b, c, d] = rows[i];
+            [a, b, c, d, 0, 0, 0, 0]
+        }));
         [a, b, c, d]
     }
     #[inline(always)]
@@ -347,7 +360,12 @@ impl Smoothed for u16 {
             let high = [one[0].mix_high(other[0]), one[1].mix_high(other[1])];
             let four = [two[0].mix_low(two[1]), two[0].mix_high(two[1])];
             let more = [high[0].mix_low(high[1]), high[0].mix_high(high[1])];
-            [four[0], four[1], more[0], more[1]].map(Self::of_lanes)
+            [
+                Self::of_lanes(four[0]),
+                Self::of_lanes(four[1]),
+                Self::of_lanes(more[0]),
+                Self::of_lanes(more[1]),
+            ]
         });
         std::array::from_fn(|i| {
             let both = &two[i / 8][i % 8 / 2];
@@ -358,7 +376,10 @@ impl Smoothed for u16 {
     fn pairs(one: Deep, other: Deep) -> [[u16; 2]; 16] {
         let half = halves!(|h| {
             let (one, other) = (one.0[h], other.0[h]);
-            [one.mix_low(other), one.mix_high(other)].map(Self::of_lanes)
+            [
+                Self::of_lanes(one.mix_low(other)),
+                Self::of_lanes(one.mix_high(other)),
+            ]
         });
         std::array::from_fn(|i| {
             let four = &half[i / 8][i % 8 / 4];
@@ -426,7 +447,8 @@ impl Row for Deep {
         let (least, most) = (I16x8::all(-ends), I16x8::all(ends - 1));
         let within = |v: I16x8| v.within(least, most);
         let made = halves!(|h| {
-            let [p1, p0, q0, q1] = around.map(|v| v.0[h].add(least));
+            let of = |i: usize| around[i].0[h].add(least);
+            let (p1, p0, q0, q1) = (of(0), of(1), of(2), of(3));
             let inner = q0.sub(p0);
             let by = rough.0[h].and(within(p1.sub(q1)));
             let by = within(by.add(inner).add(inner).add(inner)).and(on.0[h]);
@@ -434,33 +456,40 @@ impl Row for Deep {
             let back = within(by.add(I16x8::all(3))).down::<3>();
             let outer = ahead.add(I16x8::all(1)).down::<1>();
             let outer = rough.0[h].choose(I16x8::all(0), outer);
-            let out = [p1.add(outer), p0.add(back), q0.sub(ahead), q1.sub(outer)];
-            out.map(|v| within(v).sub(least))
+            let out = |v: I16x8| within(v).sub(least);
+            [
+                out(p1.add(outer)),
+                out(p0.add(back)),
+                out(q0.sub(ahead)),
+                out(q1.sub(outer)),
+            ]
         });
-        std::array::from_fn(|i| Self([made[0][i], made[1][i]]))
+        Self::of_halves(made)
     }
     #[inline(always)]
     fn wide_6(p: &[Self; 3], q: &[Self; 3]) -> [Self; 4] {
         let made = halves!(|h| {
-            let [p, q] = [p, q].map(|side| side.map(|v| v.0[h]));
+            let of = |side: &[Self; 3]| [side[0].0[h], side[1].0[h], side[2].0[h]];
+            let (p, q) = (of(p), of(q));
             let side = |p: [I16x8; 3], q: [I16x8; 3]| {
                 let both = p[1].add(p[0]).add(I16x8::all(2));
                 let first = both.add(q[0]);
                 let first = first.add(first).add(p[2]).add(q[1]);
                 let second = both.add(p[2]);
                 let second = second.add(second).add(p[2]).add(q[0]);
-                [first, second].map(|v| v.down_unsigned::<3>())
+                [first.down_unsigned::<3>(), second.down_unsigned::<3>()]
             };
             let ([a, b], [c, d]) = (side(p, q), side(q, p));
             [b, a, c, d]
         });
-        std::array::from_fn(|i| Self([made[0][i], made[1][i]]))
+        Self::of_halves(made)
     }
     #[inline(always)]
     fn wide_8(p: &[Self; 4], q: &[Self; 4]) -> [Self; 6] {
-        let made = wide_halves::<4, 3>(p.map(|v| v.0), q.map(|v| v.0));
+        let made = wide_halves::<4, 3>(lanes_of(p), lanes_of(q));
         let sum = |i: usize| Self([made[0][i], made[1][i]]);
-        std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(4)).down_unsigned::<3>()))
+        for_each_of!(6, Self::none(), |i| sum(i)
+            .each(|v| v.add(I16x8::all(4)).down_unsigned::<3>()))
     }
     #[inline(always)]
     fn wide_14(p: &[Self; 7], q: &[Self; 7]) -> [Self; 12] {
@@ -487,15 +516,20 @@ impl Row for Deep {
             }
             out
         });
-        std::array::from_fn(|i| Self([made[0][i], made[1][i]]))
+        Self::of_halves(made)
     }
     #[inline(always)]
     fn wide_16(p: &[Self; 8], q: &[Self; 8]) -> [Self; 14] {
         // (Sixteen times 12 bits: 16 without a sign hold them.)
-        let made = wide_halves::<8, 7>(p.map(|v| v.0), q.map(|v| v.0));
+        let made = wide_halves::<8, 7>(lanes_of(p), lanes_of(q));
         let sum = |i: usize| Self([made[0][i], made[1][i]]);
-        std::array::from_fn(|i| sum(i).each(|v| v.add(I16x8::all(8)).down_unsigned::<4>()))
+        for_each_of!(14, Self::none(), |i| sum(i)
+            .each(|v| v.add(I16x8::all(8)).down_unsigned::<4>()))
     }
+}
+#[inline(always)]
+fn lanes_of<const N: usize>(v: &[Deep; N]) -> [[I16x8; 2]; N] {
+    for_each_of!(N, v[0].0, |i| v[i].0)
 }
 /// The sums of a wide filter ([`wide`]) for two times eight samples.
 #[inline(always)]
@@ -503,7 +537,10 @@ fn wide_halves<const H: usize, const N: usize>(
     p: [[I16x8; 2]; H],
     q: [[I16x8; 2]; H],
 ) -> [[I16x8; 14]; 2] {
-    halves!(|h| wide::<H, N>(&p.map(|v| v[h]), &q.map(|v| v[h])))
+    halves!(|h| wide::<H, N>(
+        &for_each_of!(H, p[0][h], |i| p[i][h]),
+        &for_each_of!(H, q[0][h], |i| q[i][h])
+    ))
 }
 /// The sums of `2 * H` neighbours of each sample, itself twice and those beyond the last one `H - 1`
 /// steps from the edge as that one; from the farthest changed before the edge to that behind it.
