@@ -1362,7 +1362,7 @@ impl App {
         *last = Some(Instant::now());
         drop(last);
         self.take_link();
-        if let Some(path) = crate::android::picked_file() {
+        if let Some(path) = crate::android::files::picked() {
             self.import_history(path);
         }
         // Test builds only: `veylo://debug-play?url=...` opens one stream in the player.
@@ -1372,7 +1372,7 @@ impl App {
         use crate::updater::Step;
         let step = &self.update_step;
         if self.update.is_some() && matches!(step, Step::Working | Step::Later | Step::WhenLeft) {
-            if let Some(end) = crate::android::update_error() {
+            if let Some(end) = crate::android::update::error() {
                 self.update_step = end.map_or(Step::Offer, Step::Failed);
                 self.update_ready = None;
                 if self.update_is_quiet {

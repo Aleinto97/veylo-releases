@@ -1,4 +1,4 @@
-//! What there is to learn from, as `tools/gist/prepare.py` lays it out.
+//! What there is to learn from, as `tools/do.sh gist prepare` lays it out.
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use veylo_gist::words;

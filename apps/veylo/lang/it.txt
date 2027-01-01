@@ -1314,8 +1314,11 @@ Signed in with Google.
 = Accesso fatto con Google.
 Google sign-in didn't work. Try again.
 = L’accesso con Google non è riuscito. Riprova.
-Google sign-in didn't work: {msg}
-= L’accesso con Google non è riuscito: {msg}
+Google sign-in didn't work: {why}
+= L’accesso con Google non è riuscito: {why}
+
+Google did not return an account
+= Google non ha restituito alcun account
 Sign-in took too long. Try again.
 = L’accesso ha impiegato troppo tempo. Riprova.
 Browser opened — finish signing in there and Veylo will pick it up.
@@ -2379,9 +2382,15 @@ What {name} made
 {count} sources
 = {count} sorgenti
 
-# Android's updater, said by its Java side
+# Android's updater
 The update wasn't installed: {why}
 = L'aggiornamento non è stato installato: {why}
+The update couldn't be handed to Android.
+= Non è stato possibile passare l’aggiornamento ad Android.
+
+There isn't enough free space for the update.
+= Non c’è abbastanza spazio libero per l’aggiornamento.
+
 The update wasn't installed.
 = L'aggiornamento non è stato installato.
 Android's installer sent no confirmation screen.

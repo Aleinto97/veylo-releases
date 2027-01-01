@@ -1,4 +1,4 @@
-//! Small clips whose pictures are known (`clips/make.py`), whole and damaged.
+//! Small clips whose pictures are known (`tools/do.sh clips`), whole and damaged.
 //! (More of it is in the comparison with films of every encoder there was, by `examples/pictures.rs`.)
 
 use super::header::Writer;

@@ -71,6 +71,7 @@ check_alive() {
     grep -qF panicked "$log" && fail "Veylo logged a panic during: $1"
     return 0
 }
+look() { bash "$here/../do.sh" look "$@"; }
 tap() { xdotool mousemove --window "$win" "$1" "$2" click 1; }
 park() { xdotool mousemove --window "$win" 1275 795; }
 key() { xdotool windowfocus "$win" 2>/dev/null || true; xdotool key "$@"; }
@@ -86,14 +87,11 @@ shot() {
     import -window "$win" "$full"
     convert "$full" -resize 50% PNG24:"$small" 2>/dev/null || magick "$full" -resize 50% PNG24:"$small"
     if [ -n "$must_change" ] && [ -n "$prev" ]; then
-        stats=$(python3 "$here/image-stats.py" "$small" --compare "$prev" --require-picture) \
-            || fail "$name: the screen shows no picture"
-        changed=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["changed"])' "$stats")
+        stats=$(look "$small" --compare "$prev" --min-changed 0.02 --require-picture) \
+            || fail "$name: the screen shows no picture, or the same as before ($stats)"
         echo "  $name: $stats"
-        python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) >= 0.02 else 1)' "$changed" \
-            || fail "$name: the screen did not change (changed=$changed)"
     else
-        stats=$(python3 "$here/image-stats.py" "$small" --require-picture) || fail "$name: the screen shows no picture"
+        stats=$(look "$small" --require-picture) || fail "$name: the screen shows no picture"
         echo "  $name: $stats"
     fi
     prev=$small
@@ -138,7 +136,7 @@ echo "Player on $(basename "$clip")"
 launch "$clip"
 sleep 4
 shot 10-player
-python3 "$here/image-stats.py" "$prev" --require-video >/dev/null || fail "the player shows no video frame"
+look "$prev" --require-video >/dev/null || fail "the player shows no video frame"
 grep -E 'Veylo profile (GL|METAL)' "$log" | head -1 || true
 key Escape
 shot 11-player-closed change
@@ -148,7 +146,7 @@ kill "$pid"; wait "$pid" 2>/dev/null || true; pid=
 # What asks "are you sure" has to be able to hear the answer: a large film that is still coming is
 # cancelled in the Library, and nothing of it stays.
 echo "A download cancelled in the Library"
-python3 "$here/endless-film.py" "$data/downloads-queue.json" >"$out/film-server.log" 2>&1 &
+bash "$here/../do.sh" endless-film "$data/downloads-queue.json" >"$out/film-server.log" 2>&1 &
 server=$!
 for _ in $(seq 1 50); do [ -s "$data/downloads-queue.json" ] && break; sleep 0.2; done
 launch

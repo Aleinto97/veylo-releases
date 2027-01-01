@@ -9,15 +9,17 @@ mod words;
 
 use std::ffi::{c_int, CStr};
 use std::os::unix::ffi::OsStrExt;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use egui::output::IMEOutput;
 use egui::{vec2, Key, Modifiers, MouseWheelSource, PointerButton, TouchPhase, ViewportInfo};
-use veylo_base::java;
+use veylo_base::error::{Context, Result};
+use veylo_base::java::{self, Door, Java, Object, Value};
 
 use self::system::*;
 use self::words::Letters;
@@ -51,6 +53,8 @@ struct Shared {
     /// The window we draw into, and whether we are done for as long as nobody sees us.
     ours: Place,
     has_stopped: bool,
+    /// Our thread has come to its end: nobody waits for it any more.
+    is_over: bool,
 }
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     window: Place(null_mut()),
@@ -62,6 +66,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     shown: 0,
     ours: Place(null_mut()),
     has_stopped: true,
+    is_over: false,
 });
 /// Our thread went on.
 static WENT_ON: Condvar = Condvar::new();
@@ -70,6 +75,30 @@ static QUEUE: Mutex<Place> = Mutex::new(Place(null_mut()));
 /// Our thread sleeps in this one.
 static LOOPER: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
 static ACTIVITY: AtomicPtr<Activity> = AtomicPtr::new(null_mut());
+
+/// What the app hears besides, on Java's main thread, which must not wait for it.
+#[derive(Clone, Copy)]
+pub struct Hears {
+    /// Veylo is on the screen again, or it has left it: not even as a small window it is seen.
+    pub seen: fn(bool),
+    /// An intent opened Veylo, or reached it while it runs.
+    pub intent: for<'a> fn(Java<'a>, Object<'a>) -> Result<()>,
+    /// An activity that was started for what comes of it has ended: which, how, and with what.
+    pub result: for<'a> fn(Java<'a>, i32, i32, Option<Object<'a>>) -> Result<()>,
+    /// What the system draws over the window has changed.
+    pub covered: fn(),
+    /// Nobody sees Veylo, or the system is short of memory: what is not needed goes back.
+    pub trim: fn(),
+    /// The activity goes, and the process with it as soon as this is back.
+    pub ends: fn(),
+}
+static HEARS: OnceLock<Hears> = OnceLock::new();
+fn told(what: impl FnOnce(&Hears)) {
+    if let Some(hears) = HEARS.get() {
+        // (Whoever falls over has said why. The system has nothing to do with it.)
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| what(hears)));
+    }
+}
 
 fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -88,7 +117,8 @@ fn tell(what: impl FnOnce(&mut Shared), time: Duration, is_so: impl Fn(&Shared) 
     what(&mut shared);
     wake();
     if !time.is_zero() {
-        let waited = WENT_ON.wait_timeout_while(shared, time, |shared| !is_so(shared));
+        let waits = |shared: &mut Shared| !shared.is_over && !is_so(shared);
+        let waited = WENT_ON.wait_timeout_while(shared, time, waits);
         drop(waited);
     }
 }
@@ -102,10 +132,18 @@ const TURN: Duration = Duration::from_millis(250);
 
 unsafe extern "C" fn start(_: *mut Activity) {
     tell(|shared| shared.is_started = true, Duration::ZERO, |_| true);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Err(why) = java::with(listen) {
+            eprintln!("Android does not tell what lies over the window: {why:#}");
+        }
+    });
+    told(|hears| (hears.seen)(true));
 }
 /// (Android calls an activity "paused" as soon as another one has the focus, though it may well be seen: as the small
 /// window a film goes on in, beside another app, under a question of the system's. Only this is the end.)
 unsafe extern "C" fn stop(_: *mut Activity) {
+    told(|hears| (hears.seen)(false));
     tell(
         |shared| {
             shared.is_started = false;
@@ -148,7 +186,8 @@ unsafe extern "C" fn window_redraw(_: *mut Activity, _: Handle) {
     shared.wanted += 1;
     let wanted = shared.wanted;
     wake();
-    let is_late = |shared: &mut Shared| shared.is_started && shared.shown < wanted;
+    let is_late =
+        |shared: &mut Shared| shared.is_started && !shared.is_over && shared.shown < wanted;
     drop(WENT_ON.wait_timeout_while(shared, TURN, is_late));
 }
 unsafe extern "C" fn window_gone(_: *mut Activity, window: Handle) {
@@ -195,11 +234,137 @@ unsafe extern "C" fn configuration(_: *mut Activity) {
     );
 }
 
+/// One byte is kept of us, by which an activity that is made anew is known: the intent it has was taken before.
+unsafe extern "C" fn save(_: *mut Activity, long: *mut usize) -> Handle {
+    // SAFETY: a place for how long it is; the system gives back what `malloc` gave.
+    unsafe {
+        let kept = malloc(1);
+        *long = usize::from(!kept.is_null());
+        if !kept.is_null() {
+            *kept.cast::<u8>() = 1;
+        }
+        kept
+    }
+}
+/// The process ends with the activity: there is one main thread of ours, which does not begin twice. Android starts
+/// another process next time, or at once where it only wanted the activity anew (`stateNotNeeded` in the manifest).
+unsafe extern "C" fn destroy(_: *mut Activity) {
+    told(|hears| (hears.ends)());
+    veylo_base::unix::leave(0);
+}
+/// What `NativeActivity` does not tell.
+fn listen(java: Java<'_>) -> Result<()> {
+    let activity = java.activity()?;
+    // The keyboard, the system's bars and, the phone turned upside down, the camera's side.
+    let covered = Door::new(
+        java,
+        &["android/view/View$OnApplyWindowInsetsListener"],
+        |java, _, with| {
+            told(|hears| (hears.covered)());
+            let [Some(view), insets] = with else {
+                return Ok(None);
+            };
+            let go_on = "android/view/View.onApplyWindowInsets(Landroid/view/WindowInsets;)\
+                         Landroid/view/WindowInsets;";
+            Ok(java.call(*view, go_on, &[Value::Object(*insets)])?.object())
+        },
+    )?;
+    let window = "android/app/Activity.getWindow()Landroid/view/Window;";
+    let window = java.call(activity, window, &[])?.object();
+    let view = "android/view/Window.getDecorView()Landroid/view/View;";
+    let view = java.call(window.context("no window")?, view, &[])?.object();
+    let set = "android/view/View.setOnApplyWindowInsetsListener(\
+               Landroid/view/View$OnApplyWindowInsetsListener;)V";
+    java.call(view.context("no view")?, set, &[covered.get(java)?.into()])?;
+    std::mem::forget(covered);
+
+    let memory = Door::new(
+        java,
+        &["android/content/ComponentCallbacks2"],
+        |java, name, with| {
+            /// `TRIM_MEMORY_RUNNING_LOW`
+            const LOW: i64 = 10;
+            if let ("onTrimMemory", [level]) = (name, with) {
+                if java.plain(*level)? >= LOW {
+                    told(|hears| (hears.trim)());
+                }
+            }
+            Ok(None)
+        },
+    )?;
+    let all = "android/content/Context.getApplicationContext()Landroid/content/Context;";
+    let all = java.call(activity, all, &[])?.object();
+    let register = "android/content/Context.registerComponentCallbacks(\
+                    Landroid/content/ComponentCallbacks;)V";
+    java.call(
+        all.context("no app")?,
+        register,
+        &[memory.get(java)?.into()],
+    )?;
+    std::mem::forget(memory);
+    Ok(())
+}
+unsafe extern "system" fn new_intent(table: Handle, activity: Handle, intent: Handle) {
+    // SAFETY: what came with the call.
+    unsafe {
+        java::called(table, (), |java| {
+            let (activity, intent) = (java::came(activity), java::came(intent));
+            let (activity, intent) = (activity.context("no activity")?, intent.context("none")?);
+            let keep = "android/app/Activity.setIntent(Landroid/content/Intent;)V";
+            java.call(activity, keep, &[intent.into()])?;
+            HEARS
+                .get()
+                .map_or(Ok(()), |hears| (hears.intent)(java, intent))
+        });
+    }
+}
+unsafe extern "system" fn result(table: Handle, _: Handle, which: i32, how: i32, data: Handle) {
+    // SAFETY: what came with the call.
+    unsafe {
+        java::called(table, (), |java| {
+            let data = java::came(data);
+            HEARS
+                .get()
+                .map_or(Ok(()), |hears| (hears.result)(java, which, how, data))
+        });
+    }
+}
+/// Our own classes find their functions, and the intent Veylo was opened with is looked at.
+fn begin_java(java: Java<'_>, is_anew: bool) -> Result<()> {
+    let methods = [
+        (
+            c"onNewIntent",
+            c"(Landroid/content/Intent;)V",
+            new_intent as *const std::ffi::c_void,
+        ),
+        (
+            c"onActivityResult",
+            c"(IILandroid/content/Intent;)V",
+            result as *const std::ffi::c_void,
+        ),
+    ];
+    // SAFETY: each function takes what its kinds say.
+    unsafe { java.register("dev/veylo/nativeapp/VeyloActivity", &methods)? };
+    words::register(java)?;
+    // (Before Android 9 it is made only on this thread, and everybody gets the same one.)
+    let _ = java.service("clipboard");
+    if is_anew {
+        return Ok(());
+    }
+    let intent = "android/app/Activity.getIntent()Landroid/content/Intent;";
+    let intent = java.call(java.activity()?, intent, &[])?.object();
+    match (intent, HEARS.get()) {
+        (Some(intent), Some(hears)) => (hears.intent)(java, intent),
+        _ => Ok(()),
+    }
+}
+
 /// The system begins: it is listened to, and the app gets a thread of its own.
 ///
 /// # Safety
-/// `activity` is what `NativeActivity` handed over, on its main thread, and the process ends with it.
-pub unsafe fn begin(activity: *mut std::ffi::c_void, main: fn()) {
+/// `activity` and `saved` are what `NativeActivity` handed over, on its main thread, and the process ends with it.
+pub unsafe fn begin(activity: Handle, saved: Handle, main: fn(), hears: Hears) {
+    let _ = HEARS.set(hears);
     let activity: *mut Activity = activity.cast();
     // SAFETY: the caller's.
     unsafe {
@@ -215,7 +380,13 @@ pub unsafe fn begin(activity: *mut std::ffi::c_void, main: fn()) {
         told.queue_gone = Some(queue_gone);
         told.content = Some(content);
         told.configuration = Some(configuration);
-        java::begin((*activity).machine, (*activity).object);
+        told.save = Some(save);
+        told.destroy = Some(destroy);
+        let begun = java::begin((*activity).machine, (*activity).object);
+        let begun = begun.and_then(|()| java::with(|java| begin_java(java, !saved.is_null())));
+        if let Err(why) = begun {
+            eprintln!("Java: {why:#}");
+        }
     }
     ACTIVITY.store(activity, Ordering::Release);
     let live = move || {
@@ -230,6 +401,8 @@ pub unsafe fn begin(activity: *mut std::ffi::c_void, main: fn()) {
         if std::panic::catch_unwind(main).is_err() {
             std::process::abort();
         }
+        shared().is_over = true;
+        WENT_ON.notify_all();
         // SAFETY: the activity is there until the process ends.
         unsafe { ANativeActivity_finish(ACTIVITY.load(Ordering::Acquire)) };
     };
@@ -247,6 +420,12 @@ pub fn files() -> Option<PathBuf> {
         let files = (!files.is_null()).then(|| CStr::from_ptr(files))?;
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(files.to_bytes())))
     }
+}
+/// Asks something of the window the interface is drawn into (`ANativeWindow`), if there is one just now.
+pub fn interface<T>(ask: impl FnOnce(Handle) -> T) -> Option<T> {
+    // (It is there for as long as the lock is held: `window_gone`.)
+    let shared = shared();
+    (!shared.window.0.is_null()).then(|| ask(shared.window.0))
 }
 /// The part of the window the system leaves to us (left, top, right, bottom), in pixels. Nothing until it is known.
 pub fn content_rect() -> [i32; 4] {
@@ -286,10 +465,7 @@ pub fn is_leaving() -> bool {
 }
 
 /// Runs the app in the activity's window until it is closed.
-pub fn run(_look: &Look, create: Create<'_>) -> Result<(), Failed> {
-    if let Err(why) = words::register() {
-        eprintln!("The keyboard on the screen: {why:#}");
-    }
+pub fn run(_look: &Look, create: Create<'_>) -> std::result::Result<(), Failed> {
     // SAFETY: no display: the system has one. (There is something to be seen through the window: what lies under it.)
     let egl = unsafe { Egl::open(None, null_mut(), true, &|_| Some(0))? };
     let mut window = Window {
@@ -325,7 +501,7 @@ struct Window {
 }
 impl Window {
     /// Takes over what the system gave us to draw into, or gives it back. Whether there is something now.
-    fn look_at_window(&mut self) -> Result<bool, Failed> {
+    fn look_at_window(&mut self) -> std::result::Result<bool, Failed> {
         let mut shared = shared();
         if shared.window.0 != shared.ours.0 {
             let window = shared.window.0;
@@ -354,7 +530,7 @@ impl Window {
         // SAFETY: this thread's own looper, and places for what it says.
         unsafe { ALooper_pollOnce(time, &mut file, &mut events, &mut data) };
     }
-    fn play(&mut self, stage: &mut Stage, due: &Due) -> Result<(), Failed> {
+    fn play(&mut self, stage: &mut Stage, due: &Due) -> std::result::Result<(), Failed> {
         loop {
             self.hands
                 .input
@@ -409,7 +585,7 @@ impl Window {
         }
     }
     /// One frame. Whether it was the last one.
-    fn show(&mut self, stage: &mut Stage) -> Result<bool, Failed> {
+    fn show(&mut self, stage: &mut Stage) -> std::result::Result<bool, Failed> {
         let (window, wanted) = {
             let shared = shared();
             (shared.ours.0, shared.wanted)

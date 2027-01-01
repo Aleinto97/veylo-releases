@@ -960,7 +960,7 @@ impl Session {
                 })?,
         );
         #[cfg(target_os = "android")]
-        crate::android::set_immersive(true);
+        crate::android::screen::immersive(true);
         Ok(())
     }
 
@@ -1714,13 +1714,13 @@ impl Session {
             };
             if self.last_pip_check.elapsed() >= poll_every {
                 self.last_pip_check = Instant::now();
-                self.in_pip = crate::android::is_in_pip();
+                self.in_pip = crate::android::screen::is_small_window();
             }
             let playing = self.seen && !s.paused && !s.ended;
             if self.last_pip_playing != Some(playing) {
                 self.last_pip_playing = Some(playing);
                 let (w, h) = window_shape(s);
-                crate::android::update_pip(playing, w, h);
+                crate::android::screen::small_window_when_left(playing, w, h);
             }
         }
         let now_said = said::Now {
@@ -4008,7 +4008,7 @@ fn emissive(c: C) -> C {
 fn pip_supported() -> bool {
     #[cfg(target_os = "android")]
     {
-        crate::android::pip_supported()
+        crate::android::screen::has_small_window()
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -4024,7 +4024,7 @@ fn plays(s: &EngineState) -> bool {
 fn enter_pip(w: i32, h: i32) -> bool {
     #[cfg(target_os = "android")]
     {
-        crate::android::enter_pip(w, h)
+        crate::android::screen::enter_small_window(w, h)
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -4071,8 +4071,8 @@ impl Drop for Session {
             backend::film_needs_line(false);
             #[cfg(target_os = "android")]
             {
-                crate::android::update_pip(false, 16, 9);
-                crate::android::set_immersive(false);
+                crate::android::screen::small_window_when_left(false, 16, 9);
+                crate::android::screen::immersive(false);
             }
         }
     }
@@ -4098,7 +4098,7 @@ fn apply_fullscreen(ctx: &egui::Context, on: bool) {
     #[cfg(target_os = "android")]
     {
         let _ = ctx;
-        crate::android::set_immersive(on);
+        crate::android::screen::immersive(on);
     }
     #[cfg(not(target_os = "android"))]
     {

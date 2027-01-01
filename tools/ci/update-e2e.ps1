@@ -36,8 +36,8 @@ function New-Package([string]$Version, [bool]$Broken) {
 # Serves the package as $Version and has the installed copy update itself to it.
 function Update-To([string]$Version, [string]$Package) {
     $out = Join-Path $work 'server.out'; $err = Join-Path $work 'server.err'
-    $script:server = Start-Process python -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err `
-        -ArgumentList "`"$PSScriptRoot\fake-release.py`"", '--tag', "v$Version", "`"$Package`""
+    $script:server = Start-Process $env:VEYLO_TOOLS -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err `
+        -ArgumentList 'fake-release', '--tag', "v$Version", "`"$Package`""
     # (A file that is empty still gives nothing at all, which matches and does not match.)
     [string]$said = ''
     for ($i = 0; $i -lt 100 -and $said -notmatch 'port=\d+\s'; $i++) { Start-Sleep -Milliseconds 200; $said = Get-Content -Raw $out -ErrorAction SilentlyContinue }

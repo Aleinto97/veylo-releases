@@ -1,4 +1,4 @@
-//! Small clips whose pictures are known (`clips/make.py`), whole and damaged.
+//! Small clips whose pictures are known (`tools/do.sh clips`), whole and damaged.
 
 use super::*;
 use crate::swdec::clips::{self, clip, open, play, Clip};

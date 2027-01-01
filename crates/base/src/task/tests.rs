@@ -252,10 +252,13 @@ fn a_set_gives_its_tasks_in_the_order_they_end_and_ends_them_with_itself() {
             let gone = Arc::new(AtomicU32::new(0));
             let mut set = JoinSet::new();
             assert!(set.is_empty() && set.join_next().await.is_none());
-            for time in [20_u64, 1, 10] {
+            // (Each ends when the one before it is there: no clock has a say, which is late on a busy computer.)
+            let (next, turn) = watch::channel(0_u64);
+            for mine in [3, 1, 2] {
+                let mut turn = turn.clone();
                 set.spawn(async move {
-                    sleep(ms(time)).await;
-                    time
+                    turn.wait_for(|turn| *turn == mine).await.unwrap();
+                    mine
                 });
             }
             set.spawn(async { panic!("one of them") });
@@ -263,8 +266,9 @@ fn a_set_gives_its_tasks_in_the_order_they_end_and_ends_them_with_itself() {
             let mut came = Vec::new();
             while let Some(one) = set.join_next().await {
                 came.push(one.unwrap_or(0));
+                next.send_replace(came.len() as u64);
             }
-            assert_eq!(came, [0, 1, 10, 20]);
+            assert_eq!(came, [0, 1, 2, 3]);
             for _ in 0..3 {
                 let held = Gone(gone.clone());
                 set.spawn(async move {

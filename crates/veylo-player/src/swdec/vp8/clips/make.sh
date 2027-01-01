@@ -3,12 +3,8 @@
 # Says the sum of each clip as ffmpeg shows it, which the tests know too.
 set -e
 cd "$(dirname "$0")"
-said() { # what the tests expect: as many pictures, and the FNV-1a sum of them all
-  ffmpeg -loglevel error -i $1.mkv -fps_mode passthrough -noautoscale -pix_fmt nv12 -f rawvideo - </dev/null |
-    python3 -c 'import sys
-h = 0xcbf29ce484222325
-for b in sys.stdin.buffer.read(): h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
-print(sys.argv[1], hex(h))' "$1"
+said() { # what the tests expect: as many pictures, and the sum of them all
+  bash ../../../../../../tools/do.sh clips sum $1.mkv
 }
 clip() { # NAME SOURCE PICTURES PARAMETERS
   local name=$1 source=$2 pictures=$3

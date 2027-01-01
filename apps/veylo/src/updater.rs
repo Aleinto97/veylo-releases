@@ -6,7 +6,7 @@
 //! ([`fetch`]); [`apply`] installs it, at once or when the film that began meanwhile is over: the
 //! desktop platforms hand the file to a small script (`updater/apply-*`) that waits for Veylo to
 //! quit, tries the new copy, swaps the install folders and brings the old one back when the new one
-//! does not start; Android hands the APK to the system installer (`crate::android::install_update`), and
+//! does not start; Android hands the APK to the system installer (`crate::android::update`), and
 //! an LG television's script hands the package to the set's own. A television asks nobody ([`by_itself`]):
 //! what was found is fetched while no film is on, and goes in once Veylo is left.
 //!
@@ -206,7 +206,7 @@ pub fn newer(latest: &str, current: &str) -> bool {
 
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// CI's stand-in for GitHub (`VEYLO_UPDATE_FEED`, see `tools/ci/fake-release.py`): honoured only
+/// CI's stand-in for GitHub (`VEYLO_UPDATE_FEED`, see `tools/do.sh fake-release`): honoured only
 /// as an http(s) URL on this machine's loopback, so it can never send an update elsewhere.
 fn feed() -> Option<&'static str> {
     static FEED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -787,12 +787,12 @@ pub async fn fetch(release: Release) -> Result<Ready> {
     })
 }
 /// Android: hand it to the system installer (a PackageInstaller session; see
-/// `crate::android::install_update`), which answers `"permission"` when the viewer must first allow
+/// `crate::android::update::install`), which answers `"permission"` when the viewer must first allow
 /// Veylo to install apps, or `"installing"`.
 #[cfg(target_os = "android")]
 pub async fn apply(ready: Ready) -> Result<Outcome> {
     let status = crate::backend::on_runtime(async move {
-        task::spawn_blocking(move || crate::android::install_update(&ready.file))
+        task::spawn_blocking(move || crate::android::update::install(&ready.file))
             .await
             .map_err(|_| error!(tr!("The installer could not start")))?
     })
@@ -1146,7 +1146,7 @@ fn macos_installed_bundle(app: &std::path::Path) -> bool {
 /// after. (On one with an Android before 12, or where Veylo may not install anything yet, somebody is asked once.)
 pub fn by_itself() -> bool {
     #[cfg(target_os = "android")]
-    return crate::is_tv() && crate::android::updates_quietly();
+    return crate::is_tv() && crate::android::update::is_quiet();
     #[cfg(not(target_os = "android"))]
     cfg!(feature = "webos")
 }
@@ -1155,7 +1155,7 @@ pub async fn leave_it(ready: &Ready) -> Result<()> {
     #[cfg(target_os = "android")]
     {
         let file = ready.file.clone();
-        let prepared = task::spawn_blocking(move || crate::android::prepare_update(&file)).await;
+        let prepared = task::spawn_blocking(move || crate::android::update::prepare(&file)).await;
         prepared.map_err(|_| error!(tr!("The installer could not start")))??;
     }
     eprintln!("veylo: {} goes in once Veylo is left", ready.version);
@@ -1168,10 +1168,10 @@ static HAS_FILM: AtomicBool = AtomicBool::new(false);
 pub fn has_film(is: bool) {
     if HAS_FILM.swap(is, Ordering::Relaxed) != is {
         #[cfg(target_os = "android")]
-        crate::android::update_minds_film(is);
+        crate::android::update::minds_film(is);
     }
 }
-/// Whether Veylo is to end, after nobody has seen it for so long: an update waits for that. (`VeyloUpdate.java` sees to
+/// Whether Veylo is to end, after nobody has seen it for so long: an update waits for that. (`android/update.rs` sees to
 /// it on Android.)
 #[cfg_attr(not(feature = "webos"), allow(dead_code))]
 pub fn ends_after(away: Duration) -> bool {

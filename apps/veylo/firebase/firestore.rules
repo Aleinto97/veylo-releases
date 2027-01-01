@@ -1,6 +1,6 @@
 rules_version = '2';
 // Veylo's accounts (src/backend/account.rs). `firebase deploy --only firestore:rules` publishes them;
-// test_rules.py beside this file asks the service what they allow before that.
+// `tools/do.sh rules` asks the service what they allow before that.
 service cloud.firestore {
   match /databases/{database}/documents {
     function isSignedInUser(uid) {

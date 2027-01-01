@@ -2,7 +2,7 @@
 //!
 //!   cargo run -p veylo-type --example signs -- <folder>
 //!
-//! The folder is what `tools/letters/fetch.py` got. How the file is laid out is said where it is read, in
+//! The folder is what `tools/do.sh letters` got. How the file is laid out is said where it is read, in
 //! `src/signs.rs`; the words there stand in the same order as here.
 use std::collections::BTreeMap;
 use std::path::Path;

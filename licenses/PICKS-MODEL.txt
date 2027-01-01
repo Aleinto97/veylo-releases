@@ -2,7 +2,7 @@ Picks and the search by vibe: what Veylo's own model was taught with
 ====================================================================
 
 The model (apps/veylo/assets/gist.bin) is Veylo's own, and so is what reads it (crates/gist); both
-are under Veylo's licence. It is a table of numbers, made by tools/gist and crates/gist/examples/train.
+are under Veylo's licence. It is a table of numbers, made by crates/tools/src/gist and crates/gist/examples/train.
 Nothing below is part of it or of the app; it was read or asked while the model was made, and this is
 to say thank you and where from:
 

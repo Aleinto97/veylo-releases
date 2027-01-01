@@ -1,5 +1,4 @@
-//! The video layer under the interface, Android side: the Rust end of
-//! `android/java/dev/veylo/nativeapp/VeyloVideoLayer.java`.
+//! The video layer under the interface, Android side: whose it is, and when (`android/surface.rs` asks Android for it).
 //!
 //! One SurfaceView sits behind NativeActivity's window while a film plays. Its Surface is the
 //! display window the player's direct output asks for ([`DisplaySurface`]): MediaCodec decodes
@@ -14,16 +13,15 @@
 //! [`display_epoch`] to bring the picture back after the Surface was replaced or to let the
 //! stream choose its output again when the display changed.
 
-use crate::android::take_static_string;
-use std::ffi::{c_void, CStr};
+use crate::android::{codecs, surface};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use veylo_base::error::{Context, Result};
-use veylo_base::java::{self, Value};
+use veylo_base::java::{sdk, Java, Object};
+use veylo_base::library::Library;
 use veylo_player::hwdec::direct_output::{self as policy, DisplaySurface, TakenWindow};
 
-const CLASS: &str = "dev.veylo.nativeapp.VeyloVideoLayer";
 /// How long `take` waits for the Surface to exist and for an older decoder to let go of it.
 const TAKE_WAIT: Duration = Duration::from_millis(2500);
 /// After the layer was asked for, a window counts as available this long before its Surface
@@ -34,12 +32,6 @@ const GONE_WAIT: Duration = Duration::from_millis(400);
 /// The interface opens its window onto the layer this long after the first picture's time, so
 /// what the Surface showed before (nothing, or an older stream's last picture) is never seen.
 const SHOWN_AFTER_NS: i64 = 30_000_000;
-
-/// `Display.HdrCapabilities` types as VeyloVideoLayer reports them.
-const HDR10: u32 = 1;
-const HLG: u32 = 2;
-const HDR10_PLUS: u32 = 4;
-const DOLBY_VISION: u32 = 8;
 
 #[link(name = "android")]
 extern "C" {
@@ -145,95 +137,22 @@ fn wake_ui(ctx: Option<egui::Context>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Java
-// ---------------------------------------------------------------------------
-
-/// Asks something of the layer's class: the activity goes with it, and then `with`.
-fn ask_layer(name: &CStr, kinds: &CStr, with: &[Value<'_>]) -> Result<()> {
-    java::with(|java| {
-        let class = java.own_class(CLASS)?;
-        let mut all = vec![java.activity()?.into()];
-        all.extend_from_slice(with);
-        java.call_static(class, name, kinds, &all).map(|_| ())
-    })
-}
-
-/// Has Java show or hide the layer: which of the two, it asks on its own thread ([`native_wanted`]).
-/// Told from here, "hide" for the film that ended could come after "show" for the next one.
-fn java_update() {
-    let _ = ask_layer(c"update", c"(Landroid/app/Activity;)V", &[]);
-}
-
-/// Registers the Java class's native callbacks and installs the display window provider, once.
-/// `false` when the class or the registration is not there (direct output is then never offered).
+/// Offers the layer to the player, once there is an activity to have one in.
 fn linked() -> bool {
-    static LINKED: OnceLock<bool> = OnceLock::new();
-    if let Some(&ok) = LINKED.get() {
-        return ok;
-    }
+    static OFFERED: OnceLock<()> = OnceLock::new();
     // Asked before the activity exists (a thread at start-up): not yet, and not "never".
-    if !crate::android::activity_ready() {
-        return false;
+    let is_there = crate::android::activity_ready();
+    if is_there {
+        OFFERED.get_or_init(|| policy::set_display_surface(Some(Arc::new(Layer))));
     }
-    *LINKED.get_or_init(|| {
-        let ok = java::with(|java| {
-            let class = java.own_class(CLASS)?;
-            // SAFETY: each is an `extern "system"` function below whose arguments match the kinds next
-            // to it (static natives: Java's table, the class, then the arguments), and lives as long as
-            // the library.
-            unsafe {
-                java.register(
-                    class,
-                    &[
-                        (
-                            c"nativeSurface",
-                            c"(Landroid/view/Surface;II)V",
-                            native_surface as *const c_void,
-                        ),
-                        (
-                            c"nativeSurfaceGone",
-                            c"()V",
-                            native_surface_gone as *const c_void,
-                        ),
-                        (
-                            c"nativeDisplay",
-                            c"(IFFII)V",
-                            native_display as *const c_void,
-                        ),
-                        (c"nativeWanted", c"()Z", native_wanted as *const c_void),
-                        (c"nativeRefresh", c"(J)V", native_refresh as *const c_void),
-                    ],
-                )?;
-            }
-            java.call_static(class, c"linked", c"()V", &[]).map(|_| ())
-        })
-        .is_ok();
-        if ok {
-            policy::set_display_surface(Some(Arc::new(Layer)));
-        } else {
-            eprintln!("veylo: no video layer under the interface: its Java side did not link");
-        }
-        ok
-    })
+    is_there
 }
 
-/// The display's formats as the activity sees them now (asked directly: a stream may choose its
-/// output before the layer's own report arrives).
-fn ask_display() {
-    let packed = java::with(|java| {
-        let class = java.own_class(CLASS)?;
-        let with = [java.activity()?.into()];
-        Ok(java
-            .call_static(class, c"display", c"(Landroid/app/Activity;)J", &with)?
-            .long())
-    })
-    .unwrap_or(-1);
-    if packed >= 0 {
-        let types = (packed >> 48) as u32;
-        let hz = ((packed >> 24) & 0xFF_FFFF) as f32 / 1000.0;
-        let peak = (packed & 0xFF_FFFF) as f32;
-        display_reported(types, hz, peak, None);
+/// The display's formats as they are now. A stream may choose its output before anything is told of them.
+pub fn ask_display() {
+    match surface::display() {
+        Ok(shows) => display_reported(shows),
+        Err(why) => eprintln!("veylo: the display says nothing of itself: {why:#}"),
     }
 }
 
@@ -245,29 +164,43 @@ fn hdr_off() -> bool {
         || crate::android::property(c"debug.veylo.hdr").is_some_and(off)
 }
 
-/// `panel`: its pixels, where the report says so.
-fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32, panel: Option<(u32, u32)>) {
-    let panel = panel.unwrap_or_else(|| state().display.panel);
-    let describe = |types: u32| DisplayInfo {
-        panel,
+fn display_reported(shows: surface::Shows) {
+    let hz = shows.refresh_hz;
+    let nits = shows.peak_nits;
+    let reported = DisplayInfo {
         known: true,
-        hdr10: types & HDR10 != 0,
-        hlg: types & HLG != 0,
-        hdr10_plus: types & HDR10_PLUS != 0,
-        dolby_vision: types & DOLBY_VISION != 0,
-        refresh_hz: if refresh_hz.is_finite() && (10.0..=500.0).contains(&refresh_hz) {
-            refresh_hz
+        hdr10: shows.hdr10,
+        hlg: shows.hlg,
+        hdr10_plus: shows.hdr10_plus,
+        dolby_vision: shows.dolby_vision,
+        // (`contains` and the comparison say no to what is no number.)
+        refresh_hz: if (10.0..=500.0).contains(&hz) {
+            hz
         } else {
             0.0
         },
-        peak_nits: if peak_nits.is_finite() && peak_nits > 0.0 {
-            peak_nits
+        peak_nits: if nits.is_finite() && nits > 0.0 {
+            nits
         } else {
             0.0
+        },
+        panel: match shows.panel {
+            (0, _) | (_, 0) => state().display.panel,
+            panel => panel,
         },
     };
-    let info = describe(if hdr_off() { 0 } else { types });
-    state().reported = describe(types);
+    let info = if hdr_off() {
+        DisplayInfo {
+            hdr10: false,
+            hlg: false,
+            hdr10_plus: false,
+            dolby_vision: false,
+            ..reported
+        }
+    } else {
+        reported
+    };
+    state().reported = reported;
     let formats = |d: &DisplayInfo| policy::DisplayFormats {
         hdr10: d.hdr10,
         hlg: d.hlg,
@@ -308,8 +241,7 @@ fn display_reported(types: u32, refresh_hz: f32, peak_nits: f32, panel: Option<(
 fn probe_dolby_vision_decoders() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        let list = take_static_string(CLASS, c"dolbyVisionDecoders").unwrap_or_default();
-        let decoders = crate::video_layer::parse_dv_decoders(&list);
+        let decoders = crate::video_layer::dolby_vision_decoders(codecs::dolby_vision());
         eprintln!(
             "veylo: {} Dolby Vision decoder(s){}",
             decoders.len(),
@@ -326,8 +258,7 @@ fn probe_dolby_vision_decoders() {
 /// not be asked (there is no activity yet). The player chooses among the same ones from then on.
 pub fn decoders() -> Option<veylo_player::decoders::DecodeCaps> {
     use veylo_player::{decoders, hwdec::mediacodec};
-    let list = take_static_string(CLASS, c"videoDecoders")?;
-    let mut list = decoders::android_decoders(&list);
+    let mut list = codecs::all()?;
     if linked() && !state().display.known {
         ask_display();
     }
@@ -372,20 +303,11 @@ pub fn screen() -> Option<crate::display::Screen> {
     })
 }
 
-/// `VeyloVideoLayer.nativeSurface`: the layer's Surface exists (or changed size).
-extern "system" fn native_surface(
-    table: *mut c_void,
-    _class: *mut c_void,
-    surface: *mut c_void,
-    _width: i32,
-    _height: i32,
-) {
-    if table.is_null() || surface.is_null() {
-        return;
-    }
-    // SAFETY: a live table and a local reference to an android.view.Surface, as JNI passes
-    // them; the returned window carries one reference, which the state keeps or gives up here.
-    let window = unsafe { ANativeWindow_fromSurface(table, surface) } as usize;
+/// The layer's Surface exists (or changed size). On the main thread.
+pub fn surface_came(java: Java<'_>, surface: Object<'_>) {
+    // SAFETY: this thread's table and an android.view.Surface; the returned window carries one
+    // reference, which the state keeps or gives up here.
+    let window = unsafe { ANativeWindow_fromSurface(java.as_ptr(), surface.as_ptr()) } as usize;
     if window == 0 {
         return;
     }
@@ -413,8 +335,8 @@ extern "system" fn native_surface(
     wake_ui(ctx);
 }
 
-/// `VeyloVideoLayer.nativeSurfaceGone`: the Surface is about to be destroyed.
-extern "system" fn native_surface_gone(_table: *mut c_void, _class: *mut c_void) {
+/// The Surface is about to be destroyed: back when nothing renders into it any more. On the main thread.
+pub fn surface_gone() {
     let (lock, cond) = &LAYER;
     let st = lock.lock().unwrap_or_else(|e| e.into_inner());
     let (mut st, old) = retire_window(st, cond);
@@ -463,18 +385,16 @@ fn retire_window<'a>(
     (st, old)
 }
 
-/// `VeyloVideoLayer.nativeWanted`: whether a film wants the layer up, or a decoder still renders
-/// into it, at this moment.
-extern "system" fn native_wanted(_table: *mut c_void, _class: *mut c_void) -> u8 {
+/// Whether a film wants the layer up, or a decoder still renders into it, at this moment.
+pub fn is_wanted() -> bool {
     let st = state();
-    (st.holds > 0 || st.holder.is_some()).into()
+    st.holds > 0 || st.holder.is_some()
 }
 
 /// One of the display's refreshes (`CLOCK_MONOTONIC` ns), told twice a second while the layer is up.
 static REFRESH_NS: AtomicI64 = AtomicI64::new(0);
 
-/// `VeyloVideoLayer.nativeRefresh`.
-extern "system" fn native_refresh(_table: *mut c_void, _class: *mut c_void, at_ns: i64) {
+pub fn refreshed(at_ns: i64) {
     REFRESH_NS.store(at_ns, Ordering::Relaxed);
 }
 
@@ -495,20 +415,6 @@ pub fn expect_surface() {
         st.expecting = Some(Instant::now() + EXPECT);
         st.unavailable = false;
     }
-}
-
-/// `VeyloVideoLayer.nativeDisplay`: what the display shows changed (or was first read).
-extern "system" fn native_display(
-    _table: *mut c_void,
-    _class: *mut c_void,
-    hdr_types: i32,
-    refresh_hz: f32,
-    peak_nits: f32,
-    width: i32,
-    height: i32,
-) {
-    let panel = (width.max(0) as u32, height.max(0) as u32);
-    display_reported(hdr_types.max(0) as u32, refresh_hz, peak_nits, Some(panel));
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +511,7 @@ impl DisplaySurface for Layer {
         cond.notify_all();
         if hide {
             // The last session left while its decoder still rendered: the layer goes now.
-            java_update();
+            surface::update();
         }
         wake_ui(ctx);
     }
@@ -654,7 +560,7 @@ impl Hold {
                 st.holds == 1
             };
             if first {
-                java_update();
+                surface::update();
             }
         }
         Self(())
@@ -688,7 +594,7 @@ impl Drop for Hold {
             }
         };
         if hide {
-            java_update();
+            surface::update();
         }
     }
 }
@@ -769,8 +675,7 @@ pub fn place(rect: Option<[i32; 4]>) {
         }
         st.placed = Some(rect);
     }
-    let kinds = c"(Landroid/app/Activity;IIII)V";
-    let _ = ask_layer(c"place", kinds, &rect.map(Value::from));
+    surface::place(rect);
 }
 
 /// How many pictures of the film come in a second, for the display's choice of a refresh rate (0:
@@ -790,8 +695,70 @@ pub fn set_frame_rate(fps: f32, on_layer: bool) {
         }
         st.frame_rate = (fps, on_layer);
     }
-    let kinds = c"(Landroid/app/Activity;FZ)V";
-    let _ = ask_layer(c"frameRate", kinds, &[fps.into(), on_layer.into()]);
+    vote();
+}
+/// Asks the display to go at the film's pace (Android 11 on; 0: at its own). A television changes for that even when
+/// the screen goes dark for a moment, the way players on televisions do (its own setting for that still decides); a
+/// tablet only where nobody sees it. On a television the interface is asked for, too, while the film is drawn into
+/// that. (A tablet's keeps the pace of the finger.)
+pub fn vote() {
+    let (window, fps, on_layer) = {
+        let st = state();
+        let window = st.window as *mut c_void;
+        if !window.is_null() {
+            // SAFETY: the state holds a reference to it; this one is ours, given up below.
+            unsafe { ANativeWindow_acquire(window) };
+        }
+        (window, st.frame_rate.0, st.frame_rate.1)
+    };
+    if !window.is_null() {
+        vote_for(window, if on_layer { fps } else { 0.0 });
+        // SAFETY: the reference taken above.
+        unsafe { ANativeWindow_release(window) };
+    }
+    if crate::is_tv() {
+        let fps = if on_layer { 0.0 } else { fps };
+        veylo_window::android::interface(|window| vote_for(window, fps));
+    }
+}
+/// `window` is an `ANativeWindow` that is there.
+fn vote_for(window: *mut c_void, fps: f32) {
+    /// `ANativeWindow_setFrameRate` (Android 11), and the same with a word on how (Android 12).
+    #[derive(Clone, Copy)]
+    enum Ask {
+        Plain(unsafe extern "C" fn(*mut c_void, f32, i8) -> i32),
+        With(unsafe extern "C" fn(*mut c_void, f32, i8, i8) -> i32),
+    }
+    static ASK: OnceLock<Option<Ask>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| {
+        // SAFETY: Android's own library, and functions of it with these signatures.
+        unsafe {
+            let android = Library::open("libandroid.so").ok()?;
+            match sdk() {
+                31.. => android
+                    .get("ANativeWindow_setFrameRateWithChangeStrategy")
+                    .ok()
+                    .map(Ask::With),
+                30 => android
+                    .get("ANativeWindow_setFrameRate")
+                    .ok()
+                    .map(Ask::Plain),
+                _ => None,
+            }
+        }
+    });
+    /// `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE`
+    const A_FILM: i8 = 1;
+    // `ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS`, `_ONLY_IF_SEAMLESS`
+    let how = i8::from(crate::is_tv());
+    // SAFETY: a window that is there, for whoever calls this. (What is said of it is a wish; nothing depends on it.)
+    unsafe {
+        match ask {
+            Some(Ask::With(ask)) => ask(window, fps, A_FILM, how),
+            Some(Ask::Plain(ask)) => ask(window, fps, A_FILM),
+            None => 0,
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -806,16 +773,7 @@ fn debug_play_allowed() -> bool {
     if crate::android::property(c"debug.veylo.play_link").is_some_and(|v| v.trim() == "1") {
         return true;
     }
-    static DEBUGGABLE: OnceLock<bool> = OnceLock::new();
-    *DEBUGGABLE.get_or_init(|| {
-        java::with(|java| {
-            let kinds = c"()Landroid/content/pm/ApplicationInfo;";
-            let about = java.call(java.activity()?, c"getApplicationInfo", kinds, &[])?;
-            let about = about.object().context("nothing about the app")?;
-            Ok(java.number(about, c"flags")? & 2 != 0)
-        })
-        .unwrap_or(false)
-    })
+    crate::android::is_debuggable()
 }
 
 /// Keeps `link` when it is a test link this build may open (see [`debug_play_allowed`]) and

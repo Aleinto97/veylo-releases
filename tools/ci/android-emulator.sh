@@ -19,7 +19,7 @@
 # Then PLAYBACK, twice: the colour-bar clip with a silent sound (tools/ci/clips/bars-sound.mp4, copied
 # into the app's files; Android gives the headphones' button to who played sound last) opened with the test link veylo://debug-play (honoured by debuggable
 # builds only), once with video output forced to "direct" (the decoder renders into the
-# SurfaceView under the window: src/video_layer_android.rs) and once forced to "gpu". Each time
+# SurfaceView under the window: src/android/surface.rs) and once forced to "gpu". Each time
 # the screenshot must show the bars, the controls must change the screen when they come up
 # (they are drawn over the picture), the app must say which output drew, and leaving the player
 # must take the video layer away and bring the interface back. While it plays the film must hold
@@ -28,7 +28,7 @@
 # its picture again when it is called back.
 #
 # A television's updates ask nobody. Beside the APK lies `veylo-ci-next.apk`, the same as a version to
-# come: a made-up release on this machine (fake-release.py) has it, Veylo fetches it unasked, stays as it
+# come: a made-up release on this machine (`veylo-tools fake-release`) has it, Veylo fetches it unasked, stays as it
 # is for as long as somebody has it open, and is the new version once it is left.
 #
 # Beside the APK may lie `player-tests`: the player's own unit tests built for this machine. Those of
@@ -38,6 +38,10 @@ profile=$1 apk=$2 out=$3 previous=${4:-}
 pkg=dev.veylo.dx alias=dev.dioxus.main.MainActivity
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
+# (Built beside the APK: there is no Rust where the emulators run. What is handed on loses its right to run.)
+tools=$(dirname "$apk")/veylo-tools
+chmod +x "$tools"
+look() { "$tools" look "$@"; }
 ADB=$(command -v adb)
 adb() { timeout 60 "$ADB" "$@"; }
 # Output is captured before grep reads it: with pipefail, `producer | grep -q` can fail on SIGPIPE.
@@ -94,6 +98,12 @@ check_running() {
         echo "$bad"
         fail "$what: Veylo's own log shows a load failure or a Java crash"
     fi
+    # Whatever Android said no to when Rust asked it.
+    bad=$(grep -E 'Java: |What Java called: ' <<<"$all" | head -5 || true)
+    if [ -n "$bad" ]; then
+        echo "$bad"
+        fail "$what: Android did not do what it was asked for"
+    fi
     # Everything the app writes is logcat tag "veylo" (stdout/stderr included).
     ours=$(adb logcat -d -s veylo:* 2>/dev/null || true)
     if grep -qE "${LOG_ERRORS:-panicked at|Could not}" <<<"$ours"; then fail "$what: Veylo logged a panic or a start error"; fi
@@ -106,15 +116,16 @@ check_running() {
 screenshot() {
     local stats
     adb exec-out screencap -p >"$out/$1.png"
-    stats=$(python3 "$here/image-stats.py" "$out/$1.png" --require-ui) || fail "$1: the screen shows no interface"
+    stats=$(look "$out/$1.png" --require-ui) || fail "$1: the screen shows no interface"
     echo "$stats"
-    python3 "$here/image-stats.py" "$out/$1.png" --require-picture >/dev/null 2>&1 \
+    look "$out/$1.png" --require-picture >/dev/null 2>&1 \
         || echo "::notice::Android $profile: $1 shows the interface without artwork (the emulator had no network yet)"
 }
 
 # The layers of the app's video SurfaceView as SurfaceFlinger lists them (empty: none).
 video_layers() {
-    adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -a "SurfaceView\[$pkg" || true
+    # (Another way of writing it before Android 12.)
+    adb shell dumpsys SurfaceFlinger --list 2>/dev/null | tr -d '\r' | grep -aE "SurfaceView(\[| - )$pkg" || true
 }
 
 # Home, and called back once the film rests (its decoder is somebody else's meanwhile).
@@ -123,7 +134,9 @@ check_return() {
     has "$pkg" "$(adb shell dumpsys media_session | tr -d '\r' || true)" \
         || fail "playback ($mode): no media session (the button of headphones would start another app)"
     adb logcat -c || true
-    adb shell cmd media_session dispatch pause || true
+    # (By another name before Android 10.)
+    if has dispatch "$(adb shell cmd media_session help 2>&1 || true)"; then adb shell cmd media_session dispatch pause || true
+    else adb shell media dispatch pause || true; fi
     sleep 2
     has 'wants the film to pause' "$(adb logcat -d -s veylo:* 2>/dev/null || true)" \
         || fail "playback ($mode): the pause button of headphones did not reach the film"
@@ -137,7 +150,7 @@ check_return() {
     call_back
     sleep 4
     adb exec-out screencap -p >"$shot"
-    python3 "$here/image-stats.py" "$shot" --require-video --min-saturated 0.15 \
+    look "$shot" --require-video --min-saturated 0.15 \
         || fail "playback ($mode): the picture did not come back with the app"
     echo "playback ($mode): paused by the headphones' button, rested behind another app, picture back"
 }
@@ -153,7 +166,7 @@ call_back() {
     done
 }
 
-# What a film asks of Android, and Android of the film (VeyloPlayback.java).
+# What a film asks of Android, and Android of the film (apps/veylo/src/android/film.rs).
 check_manners() {
     local focus held ours deadline
     focus=$(adb shell dumpsys audio | tr -d '\r' || true)
@@ -195,7 +208,7 @@ play_clip() {
     has "video output=$mode " "$line" || fail "playback ($mode): the app did not report output=$mode"
     # The controls hid themselves by now: the picture alone.
     adb exec-out screencap -p >"$out/android-$profile-play-$mode.png"
-    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode.png" --require-video \
+    look "$out/android-$profile-play-$mode.png" --require-video \
         || fail "playback ($mode): the screenshot does not show the colour bars"
     layers=$(video_layers)
     if [ "$mode" = direct ]; then
@@ -214,9 +227,9 @@ play_clip() {
     sleep 1
     adb exec-out screencap -p >"$out/android-$profile-play-$mode-hud.png"
     # The bars fill only a quarter of a portrait phone, and the controls cover part of them.
-    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" --require-video --min-saturated 0.15 \
+    look "$out/android-$profile-play-$mode-hud.png" --require-video --min-saturated 0.15 \
         || fail "playback ($mode): with the controls up the colour bars are gone"
-    python3 "$here/image-stats.py" "$out/android-$profile-play-$mode-hud.png" \
+    look "$out/android-$profile-play-$mode-hud.png" \
         --compare "$out/android-$profile-play-$mode.png" --min-changed 0.01 \
         || fail "playback ($mode): the controls did not show over the picture"
     [ "$mode" = direct ] || check_manners
@@ -230,7 +243,7 @@ play_clip() {
     [ -z "$(video_layers)" ] || fail "playback ($mode): the video layer is still there after leaving the player"
     check_running "after playback ($mode)"
     screenshot "android-$profile-after-$mode"
-    if python3 "$here/image-stats.py" "$out/android-$profile-after-$mode.png" --require-video >/dev/null 2>&1; then
+    if look "$out/android-$profile-after-$mode.png" --require-video >/dev/null 2>&1; then
         fail "playback ($mode): the colour bars are still on screen after leaving the player"
     fi
     echo "playback ($mode): picture shown, controls over it, layer gone after leaving"
@@ -241,7 +254,7 @@ check_update() {
     local next=$1 work before port key deadline
     work=$(mktemp -d)
     cp "$next" "$work/veylo-android-x86_64-test.apk"
-    python3 "$here/fake-release.py" --tag v99.0.0 "$work/veylo-android-x86_64-test.apk" >"$work/said" 2>"$work/log" &
+    "$tools" fake-release --tag v99.0.0 "$work/veylo-android-x86_64-test.apk" >"$work/said" 2>"$work/log" &
     server=$!
     trap 'kill "$server" 2>/dev/null || true' EXIT
     for _ in $(seq 1 100); do grep -q '^port=' "$work/said" 2>/dev/null && break; sleep 0.1; done
@@ -309,7 +322,7 @@ if [ -n "$previous" ]; then
     start_app
     sleep 20
     # The phone image still switches its theme overlays just after its first boot. Android then
-    # destroys the activity whatever the manifest says, and Veylo ends with it (VeyloActivity).
+    # destroys the activity whatever the manifest says, and Veylo ends with it.
     # The published build is only here to leave its data behind: it may be started once more. The
     # new build below gets no second try.
     if [ -z "$(adb shell pidof "$pkg" | tr -d '\r' || true)" ]; then
@@ -356,7 +369,8 @@ adb push "$here/clips/bars-sound.mp4" /data/local/tmp/veylo-ci-bars.mp4 >/dev/nu
 adb shell "run-as $pkg cp /data/local/tmp/veylo-ci-bars.mp4 files/ci-bars.mp4" \
     || fail "could not copy the test clip into the app's files"
 data_dir=$(adb shell "run-as $pkg pwd" | tr -d '\r')
-clip_link=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$data_dir/files/ci-bars.mp4")
+clip_link=$data_dir/files/ci-bars.mp4
+clip_link=${clip_link//\//%2F}
 play_clip direct
 play_clip gpu
 adb shell setprop debug.veylo.video_output '""'
@@ -377,7 +391,7 @@ adb shell settings delete secure font_weight_adjustment >/dev/null 2>&1 || true
 [ "$bold" = "$pids" ] || fail "switching Bold text restarted Veylo (process $pids, then '${bold:-none}')"
 LOG_ERRORS='panicked at' check_running "Bold text switched"
 # The system's own look changed while Veylo runs, as a new wallpaper does: no manifest can name that,
-# Android destroys the activity and Veylo ends with it (VeyloActivity). It must come back by itself.
+# Android destroys the activity and Veylo ends with it. It must come back by itself.
 look=com.android.internal.display.cutout.emulation.corner
 if has "$look" "$(adb shell cmd overlay list 2>/dev/null | tr -d '\r' || true)"; then
     adb shell cmd overlay enable "$look"

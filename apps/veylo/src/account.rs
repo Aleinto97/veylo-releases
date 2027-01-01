@@ -848,36 +848,33 @@ impl AccountState {
         };
         self.stop_offer();
         self.panel = Panel::Choices;
-        if crate::android::google_id_token(client).is_err() {
-            self.start_web_sign_in(true);
-            return;
-        }
+        crate::android::account::google(client);
         self.spawn(Some(Busy::Google), async move {
             for _ in 0..1200 {
                 task::sleep(Duration::from_millis(150)).await;
-                match crate::android::account_result() {
-                    Some(r) if r.starts_with("token:") => {
-                        let token = r["token:".len()..].to_owned();
+                use crate::android::account::Answer;
+                match crate::android::account::answer() {
+                    Some(Answer::Token(token)) => {
                         return Done::SignedIn(
                             backend::sign_in_google_token(token).await,
                             tr!("Signed in with Google."),
                         );
                     }
-                    Some(r) if r.starts_with("cancel:") => return Done::GoogleCancelled,
-                    Some(r) if r.starts_with("fallback:") => return Done::GoogleFallback,
-                    Some(r) if r.starts_with("error:") => {
-                        let msg = r["error:".len()..].trim();
-                        let err = if msg.is_empty() {
+                    Some(Answer::Cancelled) => return Done::GoogleCancelled,
+                    Some(Answer::InBrowser) => return Done::GoogleFallback,
+                    Some(Answer::Failed(why)) => {
+                        let why = why.trim();
+                        let err = if why.is_empty() {
                             tr!("Google sign-in didn't work. Try again.").to_owned()
                         } else {
-                            tr!("Google sign-in didn't work: {msg}")
+                            tr!("Google sign-in didn't work: {why}")
                         };
                         return Done::SignedIn(
                             Err(veylo_base::error!(err)),
                             tr!("Signed in with Google."),
                         );
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             Done::SignedIn(

@@ -11,6 +11,7 @@ members = [
     "crates/lang",
     "crates/media-proxy",
     "crates/picture-check",
+    "crates/tools",
     "crates/type",
     "crates/ui",
     "crates/veylo-player",
@@ -39,6 +40,13 @@ chunks_exact_to_as_chunks = "allow"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# For what builds and checks Veylo (tools/do.sh): soon there, and quick enough.
+[profile.tools]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
 
 # Debug builds keep file and line for backtraces but no variable info: the app's debug binary
 # was ~690 MB with full debug info, and cargo keeps every old one (target/ reached 130 GB).

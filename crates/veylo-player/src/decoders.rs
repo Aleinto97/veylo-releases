@@ -250,24 +250,29 @@ pub struct AndroidDecoder {
     pub max_height: u32,
 }
 
-/// The decoders in `list`: one per line, `<name> <type> <hardware: 0|1>
-/// <10-bit: 0|1> <width> <height>`.
-pub fn android_decoders(list: &str) -> Vec<AndroidDecoder> {
-    let one = |line: &str| {
-        let words: Vec<&str> = line.split_ascii_whitespace().collect();
-        let [name, mime, hardware, ten_bit, width, height] = words[..] else {
-            return None;
-        };
-        Some(AndroidDecoder {
-            name: name.to_owned(),
-            mime: mime.to_owned(),
-            hardware: hardware == "1",
-            supports_10bit: ten_bit == "1",
-            max_width: width.parse().unwrap_or(0),
-            max_height: height.parse().unwrap_or(0),
-        })
+/// Whether a decoder of Android's is hardware, by its name: before Android 10 nothing else tells it.
+pub fn is_hardware_by_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let begins = |with: &[&str]| with.iter().any(|with| name.starts_with(with));
+    let is_software = begins(&["omx.google.", "omx.ffmpeg.", "c2.android.", "c2.google."])
+        || name.starts_with("omx.sec.") && name.contains(".sw.")
+        || name == "omx.qcom.video.decoder.hevcswvdec"
+        || !begins(&["omx.", "c2.", "arc."]);
+    !is_software
+}
+/// Whether one of the profiles an Android decoder lists for a kind of video has 10 bits
+/// (`MediaCodecInfo.CodecProfileLevel`'s own numbers). One that lists none is taken at its best.
+pub fn takes_ten_bits(mime: &str, profiles: &[i32]) -> bool {
+    let ten: &[i32] = match mime.to_ascii_lowercase().as_str() {
+        // Main10, with HDR10, with HDR10+.
+        "video/hevc" | "video/av01" => &[0x2, 0x1000, 0x2000],
+        // Profiles 2 and 3, the same with HDR, with HDR10+.
+        "video/x-vnd.on2.vp9" => &[0x4, 0x8, 0x1000, 0x2000, 0x4000, 0x8000],
+        // High10. (Hardly any chip has it: one that says nothing has not.)
+        "video/avc" => return profiles.contains(&0x10),
+        _ => return false,
     };
-    list.lines().filter_map(one).collect()
+    profiles.is_empty() || profiles.iter().any(|one| ten.contains(one))
 }
 
 /// A display that shows HDR has a decoder for it, should the device's own
@@ -371,6 +376,57 @@ mod tests {
         assert_eq!(ten.path(false, UHD.0, UHD.1), DecodePath::Hardware);
         let off = DecodeCaps::ALL_HARDWARE.software_only();
         assert_eq!(off.hevc.path(false, 0, 0), DecodePath::Unsupported);
+    }
+
+    /// The decoders in `list`: one per line, `<name> <type> <hardware: 0|1>
+    /// <10-bit: 0|1> <width> <height>`.
+    fn android_decoders(list: &str) -> Vec<AndroidDecoder> {
+        let one = |line: &str| {
+            let words: Vec<&str> = line.split_ascii_whitespace().collect();
+            let [name, mime, hardware, ten_bit, width, height] = words[..] else {
+                return None;
+            };
+            Some(AndroidDecoder {
+                name: name.to_owned(),
+                mime: mime.to_owned(),
+                hardware: hardware == "1",
+                supports_10bit: ten_bit == "1",
+                max_width: width.parse().unwrap_or(0),
+                max_height: height.parse().unwrap_or(0),
+            })
+        };
+        list.lines().filter_map(one).collect()
+    }
+
+    #[test]
+    fn before_android_10_a_name_tells_hardware() {
+        for name in [
+            "OMX.google.h264.decoder",
+            "OMX.SEC.avc.sw.dec",
+            "OMX.qcom.video.decoder.hevcswvdec",
+            "c2.android.avc.decoder",
+            "ffmpeg.something",
+        ] {
+            assert!(!is_hardware_by_name(name), "{name}");
+        }
+        for name in [
+            "OMX.MTK.VIDEO.DECODER.AVC",
+            "c2.qti.hevc.decoder",
+            "ARC.x",
+            "OMX.SEC.avc.dec",
+        ] {
+            assert!(is_hardware_by_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn profiles_tell_ten_bits() {
+        assert!(takes_ten_bits("video/hevc", &[1, 2]) && !takes_ten_bits("Video/HEVC", &[1]));
+        assert!(takes_ten_bits("video/av01", &[]) && takes_ten_bits("video/av01", &[1, 0x1000]));
+        assert!(takes_ten_bits("video/x-vnd.on2.vp9", &[0x8000]));
+        assert!(!takes_ten_bits("video/x-vnd.on2.vp9", &[1, 2]));
+        assert!(!takes_ten_bits("video/avc", &[]) && takes_ten_bits("video/avc", &[8, 0x10]));
+        assert!(!takes_ten_bits("video/mpeg2", &[]));
     }
 
     #[test]

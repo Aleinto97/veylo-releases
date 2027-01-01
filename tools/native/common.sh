@@ -4,8 +4,6 @@
 #   CARGO_TARGET_DIR  honoured as cargo honours it (default target/, the workspace's)
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 app="$root/apps/veylo"
-py=$(command -v python3 || command -v python || true)
-[ -n "$py" ] || { echo "Python 3 is required" >&2; exit 1; }
 
 # The release version: [package] version in apps/veylo/Cargo.toml, which the workspace's Cargo.lock must match
 # (every build runs with --locked).
@@ -38,4 +36,5 @@ fi
 remap_flags=("--remap-path-prefix=$remap_home=~" "--remap-path-prefix=$remap_root=veylo")
 encode_rustflags() { local IFS=$'\x1f'; printf '%s' "$*"; }
 
-check() { "$py" -I "$root/tools/native/check.py" "$@"; }
+tools() { bash "$root/tools/do.sh" "$@"; }
+check() { tools check "$@"; }

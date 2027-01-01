@@ -2284,7 +2284,7 @@ impl App {
                     ui.spacing_mut().item_spacing = vec2(8., 8.);
                     #[cfg(target_os = "android")]
                     if activate(pill(ui, MIST, small(tr!("Choose a file"), &icons::STACK)))
-                        && !crate::android::pick_file()
+                        && !crate::android::files::pick()
                     {
                         self.notify(tr!("Android has no file picker here."));
                     }

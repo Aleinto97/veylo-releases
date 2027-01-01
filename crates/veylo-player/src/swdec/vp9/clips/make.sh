@@ -5,15 +5,8 @@
 set -e
 cd "$(dirname "$0")"
 source() { echo "testsrc2=size=$1:rate=25,noise=alls=12:allf=t"; }
-said() { # what the tests expect: as many pictures, and the FNV-1a sum of them all
-  case $(ffprobe -v error -show_entries stream=pix_fmt -of csv=p=0 $1.mkv) in
-    yuv420p) f=nv12 ;; yuv420p10le) f=p010le ;; *) echo "$1"; return ;;
-  esac
-  ffmpeg -loglevel error -i $1.mkv -fps_mode passthrough -noautoscale -pix_fmt $f -f rawvideo - </dev/null |
-    python3 -c 'import sys
-h = 0xcbf29ce484222325
-for b in sys.stdin.buffer.read(): h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
-print(sys.argv[1], hex(h))' "$1"
+said() { # what the tests expect: as many pictures, and the sum of them all
+  bash ../../../../../../tools/do.sh clips sum $1.mkv
 }
 clip() { # NAME FORMAT SIZE PICTURES PARAMETERS
   local name=$1 format=$2 size=$3 pictures=$4
