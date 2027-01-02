@@ -26,6 +26,11 @@ pub(crate) struct ServerOptions {
     pub ignore_ranges: bool,
     /// With it: no length is stated, the body comes in chunks.
     pub no_length: bool,
+    /// A `GET` of everything (`bytes=0-`) is answered with `200`, as if it had
+    /// named no range; others are not.
+    pub whole_from_zero: bool,
+    /// A `GET` that comes while another is being answered gets `403`.
+    pub one_at_a_time: bool,
     /// `(path, cookie)`: an answer to `path` sets it, every other request has
     /// to bring it back, else 403.
     pub cookie: Option<(String, String)>,
@@ -39,6 +44,8 @@ impl Default for ServerOptions {
             redirects: Vec::new(),
             ignore_ranges: false,
             no_length: false,
+            whole_from_zero: false,
+            one_at_a_time: false,
             cookie: None,
         }
     }
@@ -83,6 +90,8 @@ pub(crate) struct ServerState {
     pub files: Mutex<HashMap<String, Option<Arc<Vec<u8>>>>>,
     /// Every request, in order.
     pub seen: Mutex<Vec<SeenRequest>>,
+    /// `GET`s being answered now.
+    pub busy: AtomicUsize,
     /// Connections so far, and how many of them, the first ones, bring
     /// nothing any more.
     pub connections: AtomicUsize,
@@ -335,7 +344,20 @@ fn respond(
         }
         return w.flush();
     }
-    let Some(spec) = headers.get("range") else {
+    struct Busy<'a>(&'a AtomicUsize);
+    impl Drop for Busy<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let busy = &shared.state.busy;
+    let others = busy.fetch_add(1, Ordering::SeqCst);
+    let _ours = Busy(busy);
+    if shared.opts.one_at_a_time && others > 0 {
+        return send(w, "403 Forbidden", &[], b"one at a time");
+    }
+    let spec = headers.get("range");
+    let Some(spec) = spec.filter(|s| !(shared.opts.whole_from_zero && *s == "bytes=0-")) else {
         if head {
             // Content-Length of the full resource, no body.
             let out = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n{accept}\r\n\r\n");

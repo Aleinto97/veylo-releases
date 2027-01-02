@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::controls::{Control, Controls, Doing, Hits};
 use crate::draw::Drawer;
 use crate::input::{Key, Modifiers, RawInput};
-use crate::layers::GraphicLayers;
+use crate::layers::{GraphicLayers, Leaving};
 use crate::math::{remap_clamp, Align, Pos2, Rangef, Rect, Vec2};
 use crate::memory::{AreaState, IdTypeMap, Memory, Options};
 use crate::names::{Id, LayerId};
@@ -95,6 +95,8 @@ pub(crate) struct Now {
     pub scroll_how: ScrollAnimation,
     /// What had to be measured is measured now: make it once more before anybody sees it.
     again: bool,
+    /// What lies over the page in this frame and goes away softly once it does not.
+    pub over: Vec<LayerId>,
 }
 
 #[derive(Default)]
@@ -102,6 +104,7 @@ struct Inner {
     input: InputState,
     memory: Memory,
     graphics: GraphicLayers,
+    leaving: Leaving,
     output: PlatformOutput,
     commands: Vec<ViewportCommand>,
     definitions: FontDefinitions,
@@ -223,6 +226,11 @@ impl Inner {
         platform_output.num_completed_passes = 1;
         if let Some(ime) = &mut platform_output.ime {
             ime.should_interrupt_composition |= self.memory.breaks_writing;
+        }
+        let over = std::mem::take(&mut self.now.over);
+        let (time, long) = (self.input.time, self.memory.options.style.animation_time);
+        if self.leaving.end(&over, &mut self.graphics, time, long) {
+            self.next.ask(Duration::ZERO);
         }
         let shapes = self.graphics.take(self.memory.areas().order());
         self.controls.swap(0, 1);

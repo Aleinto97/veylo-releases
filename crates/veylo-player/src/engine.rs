@@ -63,9 +63,11 @@ use crate::{
 };
 
 mod again;
+mod index;
 mod lines;
 use again::Saying;
 pub use again::{Again, Lines};
+use index::FilmIndex;
 
 /// Stop reading ahead once this much audio is queued for the device. The
 /// worker reads the demuxer on its own thread, so this is how long a slow
@@ -492,6 +494,43 @@ fn start_lead_bytes(
     let rate = source_byte_rate(measured, content_length, duration)?;
     let need = (lead_secs * rate).min(capacity as f64 * START_LEAD_CAPACITY_SHARE);
     (need.is_finite() && need >= 1.0).then_some(need as u64)
+}
+
+/// What the line brings, as far as it is known where a start is waited for.
+#[derive(Debug, Clone, Copy, Default)]
+struct LeadLine {
+    /// Bytes a second of it before (0: not known).
+    known: f64,
+    /// Since when this start is waited for, and what had come by then.
+    since: Option<(Instant, u64)>,
+}
+/// So long is listened before what comes meanwhile says how fast the line is.
+const LEAD_LISTENS: Duration = Duration::from_millis(150);
+impl LeadLine {
+    /// Bytes a second, or 0. `loaded`: all that has come by now; `line`: what was measured while
+    /// the film ran.
+    fn speed(&mut self, now: Instant, loaded: u64, line: u64) -> f64 {
+        let (since, before) = *self.since.get_or_insert((now, loaded));
+        let time = now.saturating_duration_since(since);
+        if time >= LEAD_LISTENS {
+            self.known = loaded.saturating_sub(before) as f64 / time.as_secs_f64();
+        } else if line > 0 {
+            self.known = line as f64;
+        }
+        self.known
+    }
+}
+/// How much of the lead is worth waiting for, on a line that brings `speed` bytes a second (0: not
+/// known) for a film that takes `rate`: one that brings three times as much grows its reserve by
+/// two seconds with each that passes, and one that brings hardly more than the film takes needs
+/// something to live on when a server pauses for a moment.
+fn lead_share(speed: f64, rate: f64) -> f64 {
+    let times = speed / rate;
+    if times.is_finite() && times > 0.0 {
+        (3.0 / times).clamp(0.8, 2.5)
+    } else {
+        1.0
+    }
 }
 
 /// Bytes of the source for each second of film: as the packets read say (`measured`), but no less
@@ -988,8 +1027,7 @@ pub struct PlayerHandle {
     stopped: Arc<AtomicBool>,
     /// The source's cancel token: knows of a read that keeps the worker.
     cancel: CancelToken,
-    stills: Option<StillSource>,
-    spoken: Option<Spoken>,
+    index: Arc<FilmIndex>,
     file: Option<FilmFile>,
     worker: Option<JoinHandle<()>>,
 }
@@ -1110,12 +1148,18 @@ impl PlayerHandle {
     /// ([`crate::stills::Stills`]). `None` where that cannot be done: the
     /// container does not say where they are, or no decoder of ours makes them.
     pub fn still_source(&self) -> Option<&StillSource> {
-        self.stills.as_ref()
+        self.index.stills()
+    }
+
+    /// Whether it plays already while nobody knows yet whether there is any of the two: the
+    /// film's index is still on its way.
+    pub fn index_on_its_way(&self) -> bool {
+        self.index.is_on_its_way()
     }
 
     /// When the lines of its subtitle tracks are shown, where the container says so.
     pub fn spoken(&self) -> Option<&Spoken> {
-        self.spoken.as_ref()
+        self.index.spoken()
     }
 
     /// The file it plays; none of a playlist, or of a server that does not say how long it is.
@@ -1370,13 +1414,28 @@ impl PlayerEngine {
     pub fn start_cancellable(mut config: EngineConfig, cancel: CancelToken) -> Result<EngineParts> {
         config.cancel = cancel;
         config.cancel.limit_answers(Some(OPEN_ANSWER_LIMIT));
+        let began = Instant::now();
         let (demuxer, http_stats) = open_source(&config)?;
+        log::debug!(
+            "the source is open after {} ms",
+            began.elapsed().as_millis()
+        );
         if config.cancel.is_cancelled() {
             return Err(PlayerError::Network("open: cancelled".into()));
         }
         // An HEVC stream may say it is Dolby Vision only in its RPUs: the
         // profile must be known before the decoder and output are chosen.
-        let demuxer = crate::demux::dovi_probe::DoviProbe::wrap(demuxer);
+        let reads_on = || {
+            if let Some(http) = &http_stats {
+                http.reads_on();
+            }
+        };
+        let demuxer =
+            crate::demux::dovi_probe::DoviProbe::wrap_at(demuxer, config.start_secs, reads_on);
+        log::debug!(
+            "its first picture came after {} ms",
+            began.elapsed().as_millis()
+        );
         let (video_dec, using_hwdec) = match demuxer.info().video.clone() {
             Some(mut track) => {
                 // Its frame rate too, where only the bitstream says it.
@@ -1394,6 +1453,10 @@ impl PlayerEngine {
             }
             None => (None, false),
         };
+        log::debug!(
+            "its decoder is there after {} ms",
+            began.elapsed().as_millis()
+        );
         if !using_hwdec {
             // Software pictures live in system memory.
             config.prefer_dmabuf = false;
@@ -1572,6 +1635,7 @@ fn open_one(
         } else {
             config.parallel_connections.max(1)
         },
+        goes_on: config.start_secs <= 0.0,
         stream: StreamHints {
             start_secs: config.start_secs,
             ..config.stream.clone()
@@ -1585,7 +1649,12 @@ fn open_one(
         let blocks = config.memory_cache_bytes / http.block_size as u64;
         http.max_cached_blocks = usize::try_from(blocks).unwrap_or(usize::MAX);
     }
-    crate::demux::open_http(source, http)
+    let (demuxer, stats) = crate::demux::open_http(source, http)?;
+    if let Some(stats) = &stats {
+        let rate = source_byte_rate(None, stats.content_length(), demuxer.info().duration_secs);
+        stats.film_takes(rate.unwrap_or(0.0));
+    }
+    Ok((demuxer, stats))
 }
 
 /// Starts the worker on an opened demuxer and a non-hardware video decoder.
@@ -1643,8 +1712,7 @@ pub(crate) fn launch_with(
         meta_rev: built.meta_rev,
         stopped: built.stopped,
         cancel: built.cancel,
-        stills: built.stills,
-        spoken: built.spoken,
+        index: built.index,
         file: built.file,
         worker: Some(thread),
     };
@@ -1696,8 +1764,7 @@ struct BuiltWorker {
     meta_rev: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     cancel: CancelToken,
-    stills: Option<StillSource>,
-    spoken: Option<Spoken>,
+    index: Arc<FilmIndex>,
     file: Option<FilmFile>,
     frame_rx: Receiver<EngineFrame>,
     state_rx: Receiver<EngineState>,
@@ -1759,10 +1826,9 @@ fn build_worker_with(
     };
     let (audio_dec, audio_out, audio_index) = (opened.dec, opened.out, opened.index);
     let output_wanted = (audio_dec.is_some() && audio_out.is_none()).then(|| (Instant::now(), 0));
-    let stills = still_source(&config, demuxer.as_ref(), http_stats.as_ref());
-    let spoken = demuxer.spoken();
+    let index = FilmIndex::of(&config, demuxer.as_ref(), http_stats.as_ref());
+    let index = Arc::new(index);
     let file = FilmFile::new(http_stats.as_ref(), local_source(&config));
-    let line_index = demuxer.line_index();
     // Remote sources reconnect after a network error mid-stream.
     let remote = is_http(&config.source) || config.audio_url().is_some_and(is_http);
     let most = if remote { Most::NETWORK } else { Most::FILE };
@@ -1865,7 +1931,7 @@ fn build_worker_with(
         resting: false,
         let_go: false,
         streamed_subs: SubtitleEngine::new(),
-        line_index,
+        index: Arc::clone(&index),
         film: file.clone(),
         coming: None,
         scout: None,
@@ -1916,6 +1982,10 @@ fn build_worker_with(
         stream_span_secs: 0.0,
         start_lead_secs: config.start_lead_secs,
         lead_wait_since: None,
+        lead_line: LeadLine {
+            known: config.stream.line_bps.map_or(0.0, |bits| bits / 8.0),
+            since: None,
+        },
         stalls: 0,
         last_stall: None,
         reopen,
@@ -1976,22 +2046,11 @@ fn build_worker_with(
         meta_rev,
         stopped,
         cancel: config.cancel,
-        stills,
-        spoken,
+        index,
         file,
         frame_rx,
         state_rx,
     })
-}
-
-/// See [`PlayerHandle::still_source`].
-fn still_source(
-    config: &EngineConfig,
-    demuxer: &dyn Demuxer,
-    http: Option<&HttpStatsHandle>,
-) -> Option<StillSource> {
-    let track = demuxer.info().video.as_ref()?;
-    StillSource::new(track, demuxer.key_index()?, http, local_source(config))
 }
 
 /// Where the source is on this device, if it is.
@@ -2966,7 +3025,7 @@ struct Worker {
     streamed_subs: SubtitleEngine,
     /// Where the lines of the film's own tracks are, and its file to read some of them from (see
     /// `lines.rs`), those on their way, and how far ahead of the film they were read.
-    line_index: Option<Arc<dyn LineIndex>>,
+    index: Arc<FilmIndex>,
     film: Option<FilmFile>,
     coming: Option<lines::Coming>,
     scout: Option<lines::Scout>,
@@ -3054,6 +3113,8 @@ struct Worker {
     start_lead_secs: f64,
     /// When playback could have started but waited for the HTTP lead.
     lead_wait_since: Option<Instant>,
+    /// What the line brings, for how much of a lead is waited for.
+    lead_line: LeadLine,
     /// Times in a row the network stopped playback, and when it did last.
     stalls: usize,
     last_stall: Option<Instant>,
@@ -4904,6 +4965,7 @@ impl Worker {
         self.rebuffering = false;
         self.state.refill = None;
         self.lead_wait_since = None;
+        self.lead_line.since = None;
         self.last_delivered_pts = None;
         self.last_video_read_pts = None;
         self.last_audio_read_pts = None;
@@ -5628,13 +5690,18 @@ impl Worker {
     /// lead off, and once [`START_LEAD_MAX_WAIT`] has passed. After the
     /// network stopped playback [`STALL_REFILL`] applies.
     fn start_lead_ready(&mut self) -> bool {
-        let (lead_secs, max_wait) = self.wanted_lead();
+        let (mut lead_secs, max_wait) = self.wanted_lead();
+        if !self.rebuffering {
+            lead_secs *= self.start_share();
+        }
+        // (What is read already came over the line as well.)
+        let here = self.read_ahead_secs();
         let mut loaded = 1.0;
         let ready = self.eos
             || self.demux_eos
             || match &self.http_stats {
                 None => self.stream_ahead().is_none_or(|(secs, loading)| {
-                    let need = lead_secs - self.queued_ahead_secs();
+                    let need = lead_secs - here;
                     loaded = secs / need.max(0.1);
                     // (A live stream may have no more yet.)
                     secs >= need || !loading
@@ -5642,7 +5709,7 @@ impl Worker {
                 Some(h) => {
                     let measured = self.measured_byte_rate();
                     match start_lead_bytes(
-                        lead_secs - self.queued_ahead_secs(),
+                        lead_secs - here,
                         measured,
                         h.content_length(),
                         self.duration,
@@ -5703,10 +5770,43 @@ impl Worker {
         }
     }
 
+    /// [`lead_share`] of this line and this film.
+    fn start_share(&mut self) -> f64 {
+        let Some(h) = &self.http_stats else {
+            return 1.0;
+        };
+        let rate = source_byte_rate(self.measured_byte_rate(), h.content_length(), self.duration);
+        let Some(rate) = rate else {
+            return 1.0;
+        };
+        h.film_takes(rate);
+        let s = h.stats();
+        let loaded = s.total_downloaded_bytes;
+        lead_share(
+            self.lead_line.speed(Instant::now(), loaded, s.line_bps),
+            rate,
+        )
+    }
+
+    /// Media seconds past the position that were read from the source already, for the start lead:
+    /// packets a film's start has read, whether they are decoded or not, take from the read-ahead
+    /// while they fill. The least of picture and sound. After a stop on the way, and in a live
+    /// stream, only what a decoder that shows its pictures itself holds: there it is a reserve that
+    /// is waited for.
+    fn read_ahead_secs(&self) -> f64 {
+        if self.rebuffering || self.duration <= 0.0 {
+            return self.queued_ahead_secs();
+        }
+        let sounds = self.audio_out.is_some() && self.audio_dec.is_some() && !self.sound_is_mute();
+        let pictures = self.video_dec.is_some().then_some(self.last_video_read_pts);
+        let sound = sounds.then_some(self.last_audio_read_pts);
+        let read = [pictures, sound].into_iter().flatten();
+        let to = read.map(|to| to.unwrap_or(0.0)).reduce(f64::min);
+        to.map_or(0.0, |to| (to - self.position()).max(0.0))
+    }
+
     /// Media seconds of compressed pictures a decoder that shows them itself holds past the
-    /// position; 0 for the others, whose few decoded pictures are no reserve. They were read
-    /// from the network like the read-ahead and take from it while they fill, so the start lead
-    /// counts them.
+    /// position; 0 for the others, whose few decoded pictures are no reserve.
     fn queued_ahead_secs(&self) -> f64 {
         if self.pictures_ahead().is_none() {
             return 0.0;
@@ -8720,6 +8820,24 @@ mod tests {
         assert!(server_answered(&PlayerError::Demux("bad header".into())));
     }
 
+    /// Regression: three seconds of film waited in the queues while the start
+    /// waited for one and a half more.
+    #[test]
+    fn what_was_read_counts_for_a_start_and_not_after_a_stop() {
+        let (mut b, _, _, _) = manual_worker(10.0);
+        let w = &mut b.worker;
+        w.seek_to(2.0);
+        assert_eq!(w.read_ahead_secs(), 0.0);
+        w.last_video_read_pts = Some(1.5);
+        assert_eq!(w.read_ahead_secs(), 0.0, "still on the way there");
+        w.last_video_read_pts = Some(3.25);
+        assert!((w.read_ahead_secs() - 1.25).abs() < 1e-6);
+        w.rebuffering = true;
+        assert_eq!(w.read_ahead_secs(), 0.0, "a reserve is waited for");
+        (w.rebuffering, w.duration) = (false, 0.0);
+        assert_eq!(w.read_ahead_secs(), 0.0, "a live stream");
+    }
+
     /// Regression: on a line slower than the film every block that came was
     /// played at once, so the picture stopped every second or two.
     #[test]
@@ -9799,8 +9917,7 @@ mod tests {
             meta_rev: Arc::clone(&b.meta_rev),
             stopped: Arc::new(AtomicBool::new(false)),
             cancel: CancelToken::new(),
-            stills: None,
-            spoken: None,
+            index: Arc::new(FilmIndex::nothing()),
             file: None,
             worker: None,
         };
@@ -13829,6 +13946,39 @@ mod start_lead_tests {
     fn capped_below_what_the_stream_can_hold() {
         let need = start_lead_bytes(60.0, Some(20e6), 100_000 * MIB, 3600.0, 48 * MIB).unwrap();
         assert_eq!(need, (48 * MIB) * 3 / 4);
+    }
+
+    #[test]
+    fn a_fast_line_needs_less_of_a_lead() {
+        // 80 Mbit/s for a film of 24, and far more than enough.
+        assert!((lead_share(10e6, 3e6) - 0.9).abs() < 1e-9);
+        assert_eq!(lead_share(100e6, 3e6), 0.8);
+        // Twice as much, just enough, or not that.
+        assert!((lead_share(6e6, 3e6) - 1.5).abs() < 1e-9);
+        assert_eq!(lead_share(3.3e6, 3e6), 2.5);
+        assert_eq!(lead_share(1e6, 3e6), 2.5);
+        for unknown in [0.0, -1.0, f64::NAN] {
+            assert_eq!(lead_share(unknown, 3e6), 1.0);
+        }
+        assert_eq!(lead_share(3e6, 0.0), 1.0);
+    }
+
+    #[test]
+    fn the_line_is_what_came_while_a_start_was_waited_for() {
+        let begun = Instant::now();
+        let after = |ms: u64| begun + Duration::from_millis(ms);
+        let mut line = LeadLine {
+            known: 5e6,
+            since: None,
+        };
+        // What was known holds until enough came to tell; what the film's reader measured is newer.
+        assert_eq!(line.speed(begun, MIB, 0), 5e6);
+        assert_eq!(line.speed(after(50), 2 * MIB, 8_000_000), 8e6);
+        let now = line.speed(after(200), 3 * MIB, 8_000_000);
+        assert!((now - 10.0 * MIB as f64).abs() < 1.0, "{now}");
+        // The next start begins with that.
+        line.since = None;
+        assert_eq!(line.speed(after(9000), 90 * MIB, 0), now);
     }
 
     #[test]

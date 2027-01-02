@@ -37,6 +37,7 @@ struct Settings {
     headers: HeaderMap,
     is_https_only: bool,
     uses_proxies: bool,
+    is_in_common: bool,
 }
 /// What becomes of an answer that sends one on to another address.
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +70,22 @@ impl Client {
             headers: HeaderMap::new(),
             is_https_only: false,
             uses_proxies: true,
+            is_in_common: false,
         })
+    }
+    /// How many connections to where this address leads wait for a request.
+    pub fn waiting(&self, url: impl IntoUrl) -> usize {
+        let place = url.url().and_then(|url| self.0.place(&url));
+        place.map_or(0, |place| self.0.pool.waiting(&place))
+    }
+    /// One more of them, for whoever knows that there will be a request: a new one costs two ways to the server and
+    /// back before it can be asked anything. Done once it is there.
+    pub fn warm(&self, url: impl IntoUrl) -> Result<()> {
+        self.0.warm(&url.url()?)
+    }
+    /// Closes the connections nobody uses now: they lead nowhere any more.
+    pub fn forget_connections(&self) {
+        self.0.pool.clear();
     }
     pub fn get(&self, url: impl IntoUrl) -> RequestBuilder {
         self.request(Method::GET, url)
@@ -130,6 +146,12 @@ impl ClientBuilder {
         self.0.most = most;
         self
     }
+    /// Its connections are those of all clients that say so: whoever checks a film's link leaves a warm one to
+    /// whoever plays it. (How long and how many are kept is the same for all of them.)
+    pub fn in_common(mut self) -> Self {
+        self.0.is_in_common = true;
+        self
+    }
     pub fn tcp_keepalive(mut self, time: Duration) -> Self {
         self.0.keepalive = Some(time);
         self
@@ -165,7 +187,10 @@ impl ClientBuilder {
         self.with(proxies)
     }
     pub(crate) fn with(self, proxies: Proxies) -> Client {
-        let pool = Arc::new(Pool::new(self.0.keep, self.0.most));
+        let pool = match self.0.is_in_common {
+            true => Pool::in_common(),
+            false => Arc::new(Pool::new(self.0.keep, self.0.most)),
+        };
         Client(Arc::new(Shared {
             settings: self.0,
             pool,
@@ -345,16 +370,29 @@ impl Shared {
                 Err(e) => return Err(Error::io(At::Answer, &e)),
             }
         }
-        let limits = Limits {
-            connect: self.settings.connect,
-            keepalive: self.settings.keepalive,
-        };
-        let new = connect(&place, limits, patience, stop);
+        let new = connect(&place, self.limits(), patience, stop);
         let mut connection = new.map_err(|e| Error::io(At::Way, &e))?;
         match exchange(&mut connection, &lines, body, stop) {
             Ok(head) => answer(connection, head),
             Err(e) => Err(Error::io(At::Answer, &e)),
         }
+    }
+    fn limits(&self) -> Limits {
+        Limits {
+            connect: self.settings.connect,
+            keepalive: self.settings.keepalive,
+        }
+    }
+    fn warm(&self, url: &Url) -> Result<()> {
+        let place = self.place(url)?;
+        let patience = Patience {
+            each: self.settings.read,
+            until: None,
+        };
+        let new = connect(&place, self.limits(), patience, &Stop::default());
+        let connection = new.map_err(|e| Error::io(At::Way, &e))?;
+        self.pool.put(place, connection);
+        Ok(())
     }
     fn place(&self, url: &Url) -> Result<Place> {
         let is_secure = match url.scheme() {

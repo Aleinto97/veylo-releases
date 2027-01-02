@@ -14,6 +14,7 @@ use crate::playback::config::{is_forced_name, is_image_subtitle, names_sounds, t
 use crate::tracks::is_extra_audio_name;
 use std::cmp::Reverse;
 use veylo_player::engine::{Again, EngineState, Lines as Source, SubtitleFile};
+use veylo_player::stills::StillSource;
 use veylo_player::{Line, Spoken, SubtitleTrackInfo};
 
 /// A line is gone to this long before its first word.
@@ -138,6 +139,8 @@ pub(super) struct Now<'a> {
     pub again: bool,
     /// The subtitle file beside the film has the foreign parts only.
     pub forced_file: bool,
+    /// The film's key pictures.
+    pub stills: Option<&'a StillSource>,
 }
 impl Now<'_> {
     /// The language that is heard.
@@ -232,11 +235,14 @@ enum Web {
     Nowhere,
 }
 
+/// The sound track, and whether the film's index was here.
+type LookedUp = (Option<u32>, bool);
+
 /// What is said in the film being played.
 #[derive(Default)]
 pub(super) struct Said {
-    /// When, by the sound track it was looked up for.
-    lines: Option<(Option<u32>, Arc<Lines>)>,
+    /// When, and what that was looked up with.
+    lines: Option<(LookedUp, Arc<Lines>)>,
     /// Where the film was when somebody stepped back to hear something again.
     asked: Option<f64>,
     /// Where the last jump went, and where it was to go.
@@ -247,7 +253,7 @@ pub(super) struct Said {
 impl Said {
     /// When the lines are said, looked up once.
     pub fn lines(&mut self, now: &Now) -> Arc<Lines> {
-        let sound = now.s.selected_audio_id;
+        let sound = (now.s.selected_audio_id, now.spoken.is_some());
         if let Some((of, lines)) = &self.lines {
             if *of == sound {
                 return lines.clone();
@@ -280,7 +286,12 @@ impl Said {
     /// What the engine is told to go to `to`, and where the film goes on.
     pub fn go(&mut self, to: f64, jump: Jump, now: &Now) -> (Cmd, f64) {
         let at = match jump {
-            Jump::About => self.lines(now).clear_of(to, to),
+            Jump::About => {
+                let (lines, long) = (self.lines(now), now.s.duration_secs);
+                // Where it goes on at once, if that cuts no word.
+                let key = (now.stills).and_then(|of| of.about(to, long, |at| !lines.cut_at(at)));
+                key.unwrap_or_else(|| lines.clear_of(to, to))
+            }
             Jump::Step => self.lines(now).clear_of(to, now.shown),
             Jump::There | Jump::Frame => to,
         };
@@ -472,6 +483,7 @@ mod tests {
             hears: Some("italian"),
             again: true,
             forced_file: false,
+            stills: None,
         }
     }
     fn again(from: f64, lines: Source) -> (Cmd, f64) {

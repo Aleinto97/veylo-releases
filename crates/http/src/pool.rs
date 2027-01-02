@@ -3,7 +3,7 @@
 use crate::connect::Place;
 use crate::connection::Connection;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use veylo_base::task;
 
@@ -24,6 +24,22 @@ impl Pool {
     }
     fn lock(&self) -> MutexGuard<'_, HashMap<Place, Vec<Idle>>> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The one that everybody has in common who reads films ([`crate::ClientBuilder::in_common`]).
+    pub fn in_common() -> Arc<Self> {
+        static COMMON: OnceLock<Arc<Pool>> = OnceLock::new();
+        // (Servers of films let one go after a minute or so: ours goes before.)
+        let new = || Arc::new(Self::new(Duration::from_secs(45), 8));
+        COMMON.get_or_init(new).clone()
+    }
+    /// How many wait for a request to this place.
+    pub fn waiting(&self, place: &Place) -> usize {
+        self.lock().get(place).map_or(0, Vec::len)
+    }
+    /// Closes all that wait.
+    pub fn clear(&self) {
+        let all = std::mem::take(&mut *self.lock());
+        drop(all);
     }
     /// One that can have another request, the last one that was used first.
     pub fn take(&self, place: &Place) -> Option<Connection> {

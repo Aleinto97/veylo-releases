@@ -1432,18 +1432,13 @@ impl App {
     }
     /// A trailer or clip: its frame with a play badge, what kind it is, its name under it.
     /// Pressing it (pointer, Enter or OK) plays it in Veylo's theatre.
-    fn video(&mut self, ui: &mut Ui, v: &backend::Video, id: &str) -> bool {
+    fn video(&mut self, ui: &mut Ui, v: &backend::Video, label: &str, id: &str) -> bool {
         let (w, th) = (260., 146.);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 6. + th + 8. + 34.), Sense::click());
         let kind = if v.kind.trim().is_empty() {
             tr!("Video")
         } else {
             say(v.kind.trim())
-        };
-        let label = if v.name.trim().is_empty() {
-            kind
-        } else {
-            v.name.trim()
         };
         resp.widget_info(|| {
             WidgetInfo::labeled(Role::Button, true, tr!("{label}, plays in Veylo"))
@@ -1482,7 +1477,10 @@ impl App {
             );
             // Lit under the hand: the picture itself is the button.
             p.rect_filled(pic, 14., white(0.1 * hot));
-            plate(p, pic.min + vec2(8., 8.), false, kind, 11., 8., 20.);
+            // (Said once: "Trailer 2" is one.)
+            if !label.to_lowercase().starts_with(&kind.to_lowercase()) {
+                plate(p, pic.min + vec2(8., 8.), false, kind, 11., 8., 20.);
+            }
             let name = one(p, label, strong(14.), WHITE, w);
             p.galley(pos2(r.left(), r.top() + 6. + th + 8.), name, WHITE);
             if resp.has_focus() {
@@ -1723,8 +1721,9 @@ impl App {
             );
             let mut chosen = None;
             strip(ui, "videos", 16., |ui| {
-                for (v, id) in videos {
-                    if self.video(ui, v, id) {
+                for (i, (v, id)) in videos.iter().enumerate() {
+                    let name = super::tv_title::clip_name(&page.clips, i);
+                    if self.video(ui, v, &name, id) {
                         chosen = page.clips.iter().position(|c| c.id == *id);
                     }
                 }

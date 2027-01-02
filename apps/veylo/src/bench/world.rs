@@ -171,6 +171,55 @@ fn whole(base: &str, n: usize, kind: &str) -> Value {
     }
     its
 }
+/// Whether the add-ons have films to play as well (VEYLO_BENCH_SOURCES, when the store is made, too): what a title's
+/// sources look like, without anybody's.
+fn has_sources() -> bool {
+    std::env::var_os("VEYLO_BENCH_SOURCES").is_some()
+}
+/// Where the films are, if it is somewhere else (VEYLO_BENCH_FILMS, as `http://127.0.0.1:18471`: the server of
+/// `examples/waits.rs`, which is far away): three that play, however many are offered, each of so many gigabytes.
+fn films() -> Option<(String, f64)> {
+    let its = std::env::var("VEYLO_BENCH_FILMS").ok()?;
+    let (at, size) = its.split_once(',').unwrap_or((&its, "4.7"));
+    Some((at.to_owned(), size.parse().ok()?))
+}
+fn sources(base: &str, n: usize) -> Value {
+    if let Some((at, size)) = films() {
+        let name = title(n).replace(' ', ".");
+        let streams = [
+            "1080p.WEB-DL.H264.AAC.ITA",
+            "1080p.WEBRip.H264.ITA",
+            "1080p.HDTV.H264",
+        ];
+        let streams = streams.iter().enumerate().map(|(i, rest)| {
+            json!({
+                "name": format!("Bench\n{i}"),
+                "title": format!("{name}.{}.{rest}\n👤 {} 💾 {size} GB", 1980 + n * 13 % 46, 90 - i),
+                "url": format!("{at}/{i}/film.mkv"),
+                "behaviorHints": { "videoSize": (size * 1e9) as u64, "filename": format!("{name}.{rest}.mkv") },
+            })
+        });
+        return json!({ "streams": streams.collect::<Vec<_>>() });
+    }
+    let its = [
+        ("2160p", "BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos", 68.2),
+        ("2160p", "WEB-DL.DV.HDR.H265.DDP5.1.Atmos.ITA.ENG", 24.1),
+        ("1080p", "BluRay.x264.DTS-HD.MA.5.1", 14.7),
+        ("1080p", "WEB-DL.H264.DDP5.1.ITA", 8.3),
+        ("1080p", "WEBRip.x265.10bit.AAC5.1", 2.9),
+        ("720p", "HDTV.x264.AAC", 1.4),
+    ];
+    let name = title(n).replace(' ', ".");
+    let streams = its.iter().enumerate().map(|(i, (size, rest, gigabytes))| {
+        json!({
+            "name": format!("Bench\n{size}"),
+            "title": format!("{name}.{}.{size}.{rest}\n👤 {} 💾 {gigabytes} GB", 1980 + n * 13 % 46, 210 / (i + 1)),
+            "url": format!("{base}/film/{i}.mkv"),
+            "behaviorHints": { "videoSize": (gigabytes * 1e9) as u64, "filename": format!("{name}.{size}.{rest}.mkv") },
+        })
+    });
+    json!({ "streams": streams.collect::<Vec<_>>() })
+}
 fn manifest(addon: usize) -> Value {
     let catalogs = (0..SHELVES).map(|shelf| {
         json!({
@@ -184,7 +233,7 @@ fn manifest(addon: usize) -> Value {
         "version": "1.0.0",
         "name": format!("Bench {addon}"),
         "description": "A made-up world",
-        "resources": ["catalog", "meta"],
+        "resources": if has_sources() { json!(["catalog", "meta", "stream"]) } else { json!(["catalog", "meta"]) },
         "types": ["movie", "series"],
         "idPrefixes": ["tt9"],
         "catalogs": catalogs.collect::<Vec<_>>(),
@@ -238,6 +287,11 @@ pub fn paint(folder: &Path) {
     let _ = std::fs::create_dir_all(folder);
     let next = AtomicU64::new(0);
     let all = ADDONS * SHELVES * TITLES;
+    // (VEYLO_BENCH_SMALL: where nobody looks at them, and the program is not made to be fast.)
+    let by = match std::env::var_os("VEYLO_BENCH_SMALL") {
+        Some(_) => 5,
+        None => 1,
+    };
     let put = |name: String, make: &dyn Fn() -> Vec<u8>| {
         let path = folder.join(name);
         if !path.exists() {
@@ -249,10 +303,12 @@ pub fn paint(folder: &Path) {
             scope.spawn(|| loop {
                 let n = next.fetch_add(1, Ordering::Relaxed) as usize;
                 match n {
-                    n if n < all => put(format!("poster-{n}"), &|| drawn(n + 1, 500, 750)),
-                    n if n < all + SCENES => {
-                        put(format!("scene-{}", n - all), &|| drawn(n * 3, 1280, 720))
+                    n if n < all => {
+                        put(format!("poster-{n}"), &|| drawn(n + 1, 500 / by, 750 / by))
                     }
+                    n if n < all + SCENES => put(format!("scene-{}", n - all), &|| {
+                        drawn(n * 3, 1280 / by, 720 / by)
+                    }),
                     n if n < all + 2 * SCENES => {
                         put(format!("logo-{}", n - all - SCENES), &|| logo(n))
                     }
@@ -283,6 +339,11 @@ fn answer(path: &str, folder: &Path) -> Option<(&'static str, Vec<u8>)> {
         [_, "meta", kind, id] => {
             let n = of(id.strip_prefix("tt9")?)?;
             said(json!({ "meta": whole(&base, n, kind) }))
+        }
+        ["film", _] => Some(("video/x-matroska", file("film.mkv".into())?)),
+        ["0", "stream", _, id] => {
+            let n = of(id.strip_prefix("tt9")?.split(':').next()?)?;
+            said(sources(&base, n))
         }
         _ => None,
     }

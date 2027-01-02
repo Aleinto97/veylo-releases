@@ -2627,7 +2627,7 @@ pub async fn pick_source_with(candidates: Vec<Source>, ctx: &AutoplayContext) ->
             let may = working.iter().filter(|w| measures_the_line(&w.source));
             let heaviest = may.max_by_key(|w| w.source.size_bytes);
             if let Some(src) = heaviest.map(|w| w.source.clone()) {
-                let read = file_header(src, None, None, Some(line.clone()));
+                let read = file_header(src, None, None, Vec::new(), Some(line.clone()));
                 let _ = task::timeout(AUDIO_TIMEOUT, read).await;
             }
         }
@@ -2886,14 +2886,13 @@ fn header_http() -> &'static veylo_http::Client {
             .redirects(Redirects::None)
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(8))
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(30))
+            .in_common()
             .build()
     })
 }
 
-/// The relay's one-byte check of a link, then (when it works) its header for audio tracks,
-/// picture, video codec, and optional zero-extra-request CDN speed burst.
+/// The relay's check of a link, whose answer is how its file begins: audio tracks, picture, video
+/// codec; where that does not say it, or the line is to be measured, more of the file is read.
 pub(super) async fn probe_one(
     src: Source,
     line: Option<std::sync::Arc<LineCheck>>,
@@ -2947,7 +2946,7 @@ pub(super) async fn probe_one(
                 let asked = async move { backend().proxy.probe(&url, &headers).await };
                 task::timeout(PROBE_TIMEOUT, on_relay(asked))
             };
-            let mut probe = {
+            let mut checked = {
                 let turn = gate.clone().acquire_owned().await;
                 let mut asked = std::pin::pin!(check());
                 let answer = match task::timeout(PROBE_PATIENCE, &mut asked).await {
@@ -2963,21 +2962,22 @@ pub(super) async fn probe_one(
                     .map_err(|_| None)?
                     .map_err(|_| None)?
             };
-            if probe["status"] == 429 {
+            if checked.verdict["status"] == 429 {
                 // Release semaphore during backoff and honour Retry-After (clamped 500..=3000 ms) with jitter.
-                let base_ms = probe["retry_after_ms"]
+                let base_ms = checked.verdict["retry_after_ms"]
                     .as_u64()
                     .map(|ms| ms.clamp(500, 3000))
                     .unwrap_or(RETRY_AFTER_429.as_millis() as u64);
                 let jitter = rand_u64() % 250;
                 task::sleep(Duration::from_millis(base_ms + jitter)).await;
                 let _turn = gate.clone().acquire_owned().await;
-                probe = check()
+                checked = check()
                     .await
                     .map_err(|_| None)?
                     .map_err(|_| None)?
                     .map_err(|_| None)?;
             }
+            let (probe, head) = (checked.verdict, checked.head);
             let status = probe["status"].as_u64().unwrap_or(0);
             let playlist = probe["playlist"] == true;
             // (A playlist's own few hundred bytes are no film's.)
@@ -2994,7 +2994,7 @@ pub(super) async fn probe_one(
             let (tracks, picture, video_codec, header_resolved) = if ok && !playlist {
                 match task::timeout(
                     AUDIO_TIMEOUT,
-                    file_header(src, probe_resolved.clone(), bytes, line),
+                    file_header(src, probe_resolved.clone(), bytes, head, line),
                 )
                 .await
                 {
@@ -3059,11 +3059,12 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 /// Read container header (MKV/MP4 head, plus fast MP4 tail-moov fallback for non-fast-start files),
 /// going on with the same answer for a moment where the `line` is to be measured and this one
-/// answers first.
+/// answers first. `head`: what is there of it already.
 pub(super) async fn file_header(
     src: Source,
     probe_resolved: Option<String>,
     total_bytes: Option<u64>,
+    head: Vec<u8>,
     line: Option<std::sync::Arc<LineCheck>>,
 ) -> (
     Option<Vec<crate::tracks::AudioTrack>>,
@@ -3072,7 +3073,8 @@ pub(super) async fn file_header(
     Option<String>,
 ) {
     let (tracks, pic, codec, resolved, _) =
-        file_header_with_client_full(header_http(), src, probe_resolved, total_bytes, line).await;
+        file_header_with_client_full(header_http(), src, probe_resolved, total_bytes, head, line)
+            .await;
     (tracks, pic, codec, resolved)
 }
 
@@ -3087,8 +3089,42 @@ pub(super) async fn file_header_with_client(
     Option<String>,
 ) {
     let (tracks, pic, _, resolved, _) =
-        file_header_with_client_full(http, src, probe_resolved, None, None).await;
+        file_header_with_client_full(http, src, probe_resolved, None, Vec::new(), None).await;
     (tracks, pic, resolved)
+}
+
+/// What the beginning of a film's file says of it.
+type Header = (
+    Vec<crate::tracks::AudioTrack>,
+    Option<crate::tracks::Picture>,
+    Option<&'static str>,
+);
+/// Whether more of the beginning would say more.
+enum Looked {
+    /// It is all there.
+    Parsed(Header),
+    /// What is missing stands somewhere else.
+    Elsewhere,
+    More,
+}
+fn look_at(head: &[u8]) -> Looked {
+    if let Some(tracks) = crate::tracks::audio_tracks(head) {
+        let picture = crate::tracks::picture(head);
+        return Looked::Parsed((tracks, picture, crate::tracks::video_codec(head)));
+    }
+    // Non-fast-start MP4 (`ftyp` + `mdat` with no `moov` in head) or MKV with SeekHead
+    // pointing Tracks past HEAD_BYTES: don't waste bandwidth reading 1 MiB of video data!
+    // A long film's MP4 index doesn't fit in the head either: it is walked.
+    let beyond = |at: u64| at > crate::tracks::HEAD_BYTES as u64;
+    let index = || crate::tracks::mp4_index(head);
+    let tracks = || crate::tracks::matroska_seek_offsets(head).and_then(|(tracks, _)| tracks);
+    if crate::tracks::mp4_moov_at_end(head)
+        || index().is_some_and(|(at, size)| beyond(at.saturating_add(size)))
+        || tracks().is_some_and(|at| beyond(at.saturating_add(1)))
+    {
+        return Looked::Elsewhere;
+    }
+    Looked::More
 }
 
 pub(super) async fn file_header_with_client_full(
@@ -3096,6 +3132,7 @@ pub(super) async fn file_header_with_client_full(
     src: Source,
     probe_resolved: Option<String>,
     total_bytes: Option<u64>,
+    mut head: Vec<u8>,
     line: Option<std::sync::Arc<LineCheck>>,
 ) -> (
     Option<Vec<crate::tracks::AudioTrack>>,
@@ -3104,105 +3141,88 @@ pub(super) async fn file_header_with_client_full(
     Option<String>,
     Option<(u64, Duration)>,
 ) {
-    let target = probe_resolved.as_deref().unwrap_or(&src.url);
-    let range_end = if line.as_ref().is_some_and(|l| l.is_wanted()) {
-        SPEED_BURST_BYTES - 1
-    } else {
-        crate::tracks::HEAD_BYTES - 1
+    let mut looked = match head.is_empty() {
+        true => Looked::More,
+        false => look_at(&head),
     };
-    let mut req = http
-        .get(target)
-        .header("range", format!("bytes=0-{range_end}"));
-    for (k, v) in headers_for(&src, target) {
-        req = req.header(k, v);
-    }
-    let Ok(mut response) = req.send().await else {
-        return (None, None, None, probe_resolved, None);
-    };
-    if response.status() != veylo_http::StatusCode::PARTIAL_CONTENT {
-        return (None, None, None, probe_resolved, None);
-    }
-    let resolved = Some(response.url().to_string())
-        .filter(|u| *u != src.url)
-        .or(probe_resolved);
-    // Whoever answers first measures the line.
+    let (mut resolved, mut speed_sample) = (probe_resolved, None);
+    // Whoever is here first measures the line, and alone: what the others would ask for meanwhile
+    // comes over it as well.
     let measuring = line.as_ref().and_then(|l| l.begin());
-    let read_started = std::time::Instant::now();
-    let mut burst = Burst::default();
-    let mut head = Vec::with_capacity(65536);
-    let mut next_parse = 16 * 1024;
-    let mut parsed: Option<(
-        Vec<crate::tracks::AudioTrack>,
-        Option<crate::tracks::Picture>,
-        Option<&'static str>,
-    )> = None;
-
-    while head.len() < crate::tracks::HEAD_BYTES {
-        let Ok(Some(chunk)) = response.chunk().await else {
-            break;
+    if measuring.is_some() || matches!(looked, Looked::More) {
+        let target = resolved.clone().unwrap_or_else(|| src.url.clone());
+        let range_end = if measuring.is_some() {
+            SPEED_BURST_BYTES - 1
+        } else {
+            crate::tracks::HEAD_BYTES - 1
         };
-        burst.add(read_started.elapsed(), chunk.len() as u64);
-        let take = chunk.len().min(crate::tracks::HEAD_BYTES - head.len());
-        head.extend_from_slice(&chunk[..take]);
-        if head.len() >= next_parse {
-            if let Some(tracks) = crate::tracks::audio_tracks(&head) {
-                parsed = Some((
-                    tracks,
-                    crate::tracks::picture(&head),
-                    crate::tracks::video_codec(&head),
-                ));
-                break;
-            }
-            // Non-fast-start MP4 (`ftyp` + `mdat` with no `moov` in head) or MKV with SeekHead
-            // pointing Tracks past HEAD_BYTES: don't waste bandwidth reading 1 MiB of video data!
-            if crate::tracks::mp4_moov_at_end(&head) {
-                break;
-            }
-            // A long film's MP4 index doesn't fit in the head either: it is walked below.
-            if crate::tracks::mp4_index(&head).is_some_and(|(at, size)| {
-                at.saturating_add(size) > crate::tracks::HEAD_BYTES as u64
-            }) {
-                break;
-            }
-            if let Some((Some(toff), _)) = crate::tracks::matroska_seek_offsets(&head) {
-                if toff >= crate::tracks::HEAD_BYTES as u64 {
-                    break;
+        let mut req = http
+            .get(&target)
+            .header("range", format!("bytes={}-{range_end}", head.len()));
+        for (k, v) in headers_for(&src, &target) {
+            req = req.header(k, v);
+        }
+        let answer = req.send().await.ok();
+        let answer = answer.filter(|a| a.status() == veylo_http::StatusCode::PARTIAL_CONTENT);
+        match answer {
+            Some(mut response) => {
+                resolved = Some(response.url().to_string())
+                    .filter(|u| *u != src.url)
+                    .or(resolved);
+                let read_started = std::time::Instant::now();
+                let mut burst = Burst::default();
+                let mut next_look = (head.len() * 2).max(16 * 1024);
+                while matches!(looked, Looked::More) && head.len() < crate::tracks::HEAD_BYTES {
+                    let Ok(Some(chunk)) = response.chunk().await else {
+                        break;
+                    };
+                    burst.add(read_started.elapsed(), chunk.len() as u64);
+                    let take = chunk.len().min(crate::tracks::HEAD_BYTES - head.len());
+                    head.extend_from_slice(&chunk[..take]);
+                    if head.len() >= next_look {
+                        looked = look_at(&head);
+                        next_look = (next_look * 2).min(crate::tracks::HEAD_BYTES);
+                    }
+                }
+
+                // The same answer is read on until it says how fast the line is, or a little longer
+                // than that usually takes: over a long way a connection needs its time to get up to
+                // it.
+                while measuring.is_some() && burst.bytes() < SPEED_BURST_BYTES as u64 {
+                    let so_far = read_started.elapsed();
+                    let known = so_far >= SPEED_BURST_TIME && burst.line(so_far).is_some();
+                    let left = SPEED_BURST_MAX_TIME.checked_sub(so_far);
+                    let Some(left) = left.filter(|_| !known) else {
+                        break;
+                    };
+                    // (Between two rounds nothing comes.)
+                    let wait = left.min(Duration::from_millis(60));
+                    match task::timeout(wait, response.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            burst.add(read_started.elapsed(), chunk.len() as u64);
+                        }
+                        Ok(_) => break,
+                        Err(_) => {}
+                    }
+                }
+                speed_sample = burst
+                    .line(read_started.elapsed())
+                    .filter(|_| measuring.is_some());
+                drop(response);
+                // Known from here on: what is still to be read of this file takes a while.
+                if let Some((bytes, elapsed)) = speed_sample {
+                    backend().proxy.record_bandwidth_sample(bytes, elapsed);
+                    if let Some(line) = &line {
+                        line.done();
+                    }
                 }
             }
-            next_parse = (next_parse * 2).min(crate::tracks::HEAD_BYTES);
+            None if head.is_empty() => return (None, None, None, resolved, None),
+            None => {}
         }
     }
 
-    // The same answer is read on until it says how fast the line is, or a little longer than that
-    // usually takes: over a long way a connection needs its time to get up to it.
-    while measuring.is_some() && burst.bytes() < SPEED_BURST_BYTES as u64 {
-        let so_far = read_started.elapsed();
-        let known = so_far >= SPEED_BURST_TIME && burst.line(so_far).is_some();
-        let Some(left) = SPEED_BURST_MAX_TIME.checked_sub(so_far).filter(|_| !known) else {
-            break;
-        };
-        // (Between two rounds nothing comes.)
-        let wait = left.min(Duration::from_millis(60));
-        match task::timeout(wait, response.chunk()).await {
-            Ok(Ok(Some(chunk))) => burst.add(read_started.elapsed(), chunk.len() as u64),
-            Ok(_) => break,
-            Err(_) => {}
-        }
-    }
-    let speed_sample = burst
-        .line(read_started.elapsed())
-        .filter(|_| measuring.is_some());
-    drop(response);
-    // Known from here on: what is still to be read of this file takes a while.
-    if let Some((bytes, elapsed)) = speed_sample {
-        backend().proxy.record_bandwidth_sample(bytes, elapsed);
-        if let Some(line) = &line {
-            line.done();
-        }
-    }
-    drop(measuring);
-
-    if let Some((tracks, pic, codec)) = parsed {
+    if let Looked::Parsed((tracks, pic, codec)) = looked {
         return (Some(tracks), pic, codec, resolved, speed_sample);
     }
     let tracks = crate::tracks::audio_tracks(&head);
@@ -5255,11 +5275,10 @@ mod play_tests {
                         );
                         return;
                     }
-                    let body = if request.contains("bytes=0-0\r") {
-                        vec![0x1A]
-                    } else {
-                        mkv(parts[2])
-                    };
+                    let mut body = mkv(parts[2]);
+                    if request.contains("bytes=0-32767\r") {
+                        body.truncate(32768);
+                    }
                     let head = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-{}/20000000000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len() - 1,
@@ -5802,7 +5821,7 @@ mod play_tests {
                 let client = Client::builder().build();
                 let total = Some(file.len() as u64);
                 let (tracks, picture, codec, ..) =
-                    file_header_with_client_full(&client, src, None, total, None).await;
+                    file_header_with_client_full(&client, src, None, total, Vec::new(), None).await;
                 let tracks = tracks.unwrap();
                 if dubs == 0 {
                     let langs: Vec<&str> = tracks.iter().map(|t| t.lang.as_str()).collect();

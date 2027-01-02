@@ -898,6 +898,8 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
             },
             ..Default::default()
         };
+        #[cfg(feature = "webos-dev")]
+        let began_drawing = (Instant::now(), dev::worked());
         let wishes = stage.show(raw, size);
         // The television's keyboard comes up for a text field and goes with it.
         let wants_text = wishes.output.ime.is_some();
@@ -920,6 +922,8 @@ pub fn run(create: Create<'_>) -> Result<(), String> {
         } else {
             // SAFETY: the window and its context are this thread's.
             unsafe { (sdl.swap)(window.window) };
+            #[cfg(feature = "webos-dev")]
+            dev::paced(began_drawing);
         }
         if std::mem::take(&mut first) {
             log_line(&format!(
@@ -962,7 +966,8 @@ pub fn leave(status: i32) -> ! {
 ///
 /// `key <scancode>` presses a key, `at <x> <y>` moves the pointer there, `click` presses it,
 /// `text <words>` types, `shot <name>` writes the interface (not the video) as `<name>.png`,
-/// `open <file or address>` plays it.
+/// `open <file or address>` plays it, `pace <name>` begins to note what each frame takes and
+/// `paced` says it.
 #[cfg(feature = "webos-dev")]
 mod dev {
     use super::*;
@@ -971,6 +976,38 @@ mod dev {
     pub const DIR: &str = "/media/developer/temp/veylo-dev";
     static SHOT: Mutex<Option<String>> = Mutex::new(None);
     static OPEN: Mutex<Option<String>> = Mutex::new(None);
+    /// What is measured, and of every frame how long it took to get on its way to the screen, and
+    /// this thread's work in that (ms).
+    static PACE: Mutex<Option<(String, Vec<[f64; 2]>)>> = Mutex::new(None);
+
+    /// The time this thread has worked so far (ms).
+    pub fn worked() -> f64 {
+        // (The main one: nothing else is shown on this screen.)
+        let text = std::fs::read_to_string("/proc/self/schedstat").unwrap_or_default();
+        let ns = text.split(' ').next().and_then(|n| n.parse::<f64>().ok());
+        ns.unwrap_or(0.0) / 1e6
+    }
+    /// A frame that `began` then is on its way to the screen.
+    pub fn paced(began: (Instant, f64)) {
+        if let Some((_, frames)) = PACE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            frames.push([began.0.elapsed().as_secs_f64() * 1e3, worked() - began.1]);
+        }
+    }
+    /// The time frames took and the work in it: in the middle, of the slowest of twenty, and the
+    /// worst; and how many missed their turn on the screen, which comes fifty or sixty times a
+    /// second (a frame waits for it).
+    fn told((name, frames): (String, Vec<[f64; 2]>)) -> String {
+        let sorted = |which: usize| {
+            let mut all: Vec<f64> = frames.iter().map(|f| f[which]).collect();
+            all.sort_by(f64::total_cmp);
+            let at = |part: f64| all.get((all.len() as f64 * part) as usize).copied();
+            [at(0.5), at(0.95), all.last().copied()].map(|ms| ms.unwrap_or(0.0))
+        };
+        let late = frames.iter().filter(|f| f[0] > 25.0).count();
+        let ([a, b, c], [d, e, f]) = (sorted(0), sorted(1));
+        let many = frames.len();
+        format!("pace {name}: {many} frames, {late} late, {a:.1} {b:.1} {c:.1} ms, work {d:.1} {e:.1} {f:.1} ms")
+    }
 
     /// Whether anything came.
     pub fn commands(input: &mut Input, ctx: &egui::Context) -> bool {
@@ -1027,6 +1064,16 @@ mod dev {
                 "text" => input.take(&Seen::Text(rest.into()), 1.0),
                 "shot" => *SHOT.lock().unwrap_or_else(|p| p.into_inner()) = Some(rest.into()),
                 "open" => *OPEN.lock().unwrap_or_else(|p| p.into_inner()) = Some(rest.into()),
+                "pace" => {
+                    *PACE.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((rest.into(), Vec::new()));
+                }
+                "paced" => {
+                    let pace = PACE.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    if let Some(pace) = pace {
+                        log_line(&told(pace));
+                    }
+                }
                 "set" => {
                     let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
                     std::env::set_var(k, v);

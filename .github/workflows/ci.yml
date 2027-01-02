@@ -258,6 +258,10 @@ jobs:
       # bundled fonts) and review_store (the committed seed store the UI walk uses still opens).
       - name: Tests
         run: cargo test --manifest-path "$MANIFEST" --locked
+      # Home and a title's page on a made-up world, as a computer, a phone and a television: what a frame asks for is the
+      # same on any machine, and nothing may go on drawing at rest (apps/veylo/src/bench/guard.rs holds the numbers).
+      - name: What a frame may cost
+        run: cargo run --manifest-path "$MANIFEST" --locked --features bench -- --bench guard "$RUNNER_TEMP/pictures"
 
   check-desktop:
     needs: changes

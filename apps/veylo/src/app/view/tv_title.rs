@@ -949,7 +949,7 @@ impl App {
     }
 }
 /// A clip's name; the ones that share theirs ("Trailer", again and again) are numbered.
-fn clip_name(clips: &[TrailerClip], i: usize) -> String {
+pub(super) fn clip_name(clips: &[TrailerClip], i: usize) -> String {
     // A bare "1" says nothing: such a clip goes by its kind.
     fn called(c: &TrailerClip) -> &str {
         if c.name.chars().any(char::is_alphabetic) {
@@ -957,7 +957,7 @@ fn clip_name(clips: &[TrailerClip], i: usize) -> String {
         } else if c.kind.is_empty() {
             tr!("Trailer")
         } else {
-            &c.kind
+            say(&c.kind)
         }
     }
     let Some(name) = clips.get(i).map(called) else {

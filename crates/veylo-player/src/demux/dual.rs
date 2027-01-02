@@ -218,6 +218,10 @@ impl Demuxer for DualSourceDemuxer {
         self.video.demuxer.line_index()
     }
 
+    fn index_later(&self) -> Option<crate::IndexLater> {
+        self.video.demuxer.index_later()
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         self.fill()?;
         let take_audio = match (&self.video.peeked, &self.audio.peeked) {
