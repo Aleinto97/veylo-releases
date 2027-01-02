@@ -18,8 +18,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upstream first byte: debrid/CDN origins routinely spend 10-20s resolving a cold file, and
 /// the player already waits on this request, so give it longer than a local I/O step.
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
-/// A probe's `bytes=0-0` answer is read to its end (up to this much, this quickly) so its
-/// keep-alive connection goes back to the pool and playback skips a fresh TCP+TLS handshake.
+/// What a probe asks for: how a film's file begins says what is in it, and comes in two rounds.
+pub const PROBE_FIRST_BYTES: usize = 32 * 1024;
+/// A probe's answer is read to its end (up to this much, this quickly) so its keep-alive
+/// connection goes back to the pool and playback skips a fresh TCP+TLS handshake.
 const PROBE_DRAIN_LIMIT: usize = 64 * 1024;
 const PROBE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Smallest size a probed source may have to count as playable media. Debrid status clips and
@@ -100,7 +102,17 @@ impl BandwidthTracker {
     }
 }
 
-/// The link checker: its client, whose connections are reused, and the speed measured so far.
+/// What a link answered.
+#[derive(Debug)]
+pub struct Checked {
+    /// {"ok", "status", "bytes", "debrid_status", "playlist", "resolved_url", "retry_after_ms"}
+    pub verdict: Value,
+    /// How its file begins (up to [`PROBE_FIRST_BYTES`]), where it delivers a film.
+    pub head: Vec<u8>,
+}
+
+/// The link checker: its client, whose connections are reused by whoever plays the film, and the
+/// speed measured so far.
 pub struct MediaProxy {
     client: Client,
     /// For what is on this device: that is never asked through a proxy.
@@ -124,8 +136,7 @@ impl MediaProxy {
         let client = || {
             Client::builder()
                 .redirects(Redirects::None)
-                .pool_max_idle_per_host(8)
-                .pool_idle_timeout(Duration::from_secs(30))
+                .in_common()
                 .connect_timeout(CONNECT_TIMEOUT)
         };
         Self {
@@ -164,11 +175,10 @@ impl MediaProxy {
     pub fn record_bandwidth_sample(&self, bytes: u64, elapsed: Duration) {
         self.bandwidth.record(bytes, elapsed);
     }
-    /// Checks that a source really delivers a film before playback: one byte
-    /// is requested, over the redirects the player follows too.
+    /// Checks that a source really delivers a film before playback: its first
+    /// bytes are requested, over the redirects the player follows too.
     /// Debrid status clips, error statuses and tiny files fail.
-    /// Returns {"ok", "status", "bytes", "debrid_status"}.
-    pub async fn probe(&self, url: &str, headers: &Value) -> Result<Value> {
+    pub async fn probe(&self, url: &str, headers: &Value) -> Result<Checked> {
         let original = Url::parse(url.trim()).map_err(|_| error!("invalid media URL"))?;
         ensure!(
             matches!(original.scheme(), "https" | "http") && original.host().is_some(),
@@ -179,7 +189,7 @@ impl MediaProxy {
             headers: scoped_headers(headers)?,
             client: self.client_for(&original),
         };
-        let (response, final_url) = check.first_byte().await?;
+        let (response, final_url) = check.first_bytes().await?;
         let headers = response.headers();
         let status = response.status().as_u16();
         let bytes = match status {
@@ -192,9 +202,10 @@ impl MediaProxy {
         };
         if let Some(notice) = debrid_status_clip(&final_url, bytes) {
             drain(response).await;
-            return Ok(
-                json!({"ok": false, "status": status, "bytes": null, "debrid_status": notice}),
-            );
+            return Ok(Checked {
+                verdict: json!({"ok": false, "status": status, "bytes": null, "debrid_status": notice}),
+                head: Vec::new(),
+            });
         }
         // A streaming playlist (HLS, DASH) is a few KB by nature: the playlist type is the proof.
         let content_type = headers
@@ -226,10 +237,13 @@ impl MediaProxy {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|secs| secs.min(30).saturating_mul(1000));
         let resolved_url = (ok && final_url != original).then(|| final_url.as_str());
-        drain(response).await;
-        Ok(
-            json!({"ok": ok, "status": status, "bytes": bytes, "debrid_status": null, "playlist": playlist, "resolved_url": resolved_url, "retry_after_ms": retry_after_ms}),
-        )
+        let is_film = ok && !playlist && status == 206 && starts_at_the_beginning(headers);
+        let verdict = json!({"ok": ok, "status": status, "bytes": bytes, "debrid_status": null, "playlist": playlist, "resolved_url": resolved_url, "retry_after_ms": retry_after_ms});
+        let mut head = drain(response).await;
+        if !is_film {
+            head.clear();
+        }
+        Ok(Checked { verdict, head })
     }
 }
 /// Where a redirect from `url` leads, however it is spelled (some write a file's name into it as it
@@ -309,8 +323,8 @@ fn scoped_headers(value: &Value) -> Result<HeaderMap> {
     Ok(out)
 }
 impl Check<'_> {
-    /// Asks for the link's first byte, following its redirects. The answer and where it came from.
-    async fn first_byte(&self) -> Result<(Response, Url)> {
+    /// Asks for the link's first bytes, following its redirects. The answer and where it came from.
+    async fn first_bytes(&self) -> Result<(Response, Url)> {
         let mut url = self.original.clone();
         for hop in 0..=8 {
             let mut headers = self.headers.clone();
@@ -325,7 +339,8 @@ impl Check<'_> {
                 }
             }
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
-            headers.insert("range", HeaderValue::from_static("bytes=0-0"));
+            let range = format!("bytes=0-{}", PROBE_FIRST_BYTES - 1);
+            headers.insert("range", HeaderValue::from_str(&range)?);
             let req = self.client.get(url.clone()).headers(headers);
             let response = timeout(FIRST_BYTE_TIMEOUT, req.send())
                 .await
@@ -351,24 +366,30 @@ impl Check<'_> {
     }
 }
 /// Read a small response to its end so its connection is reused; a large or slow body is
-/// dropped instead (closing that connection).
-async fn drain(mut response: Response) {
+/// dropped instead (closing that connection). What came of it.
+async fn drain(mut response: Response) -> Vec<u8> {
+    let mut read = Vec::new();
     if response
         .content_length()
         .is_some_and(|n| n > PROBE_DRAIN_LIMIT as u64)
     {
-        return;
+        return read;
     }
     let _ = timeout(PROBE_DRAIN_TIMEOUT, async {
-        let mut read = 0usize;
         while let Ok(Some(bytes)) = response.chunk().await {
-            read += bytes.len();
-            if read > PROBE_DRAIN_LIMIT {
+            read.extend_from_slice(&bytes);
+            if read.len() > PROBE_DRAIN_LIMIT {
                 break;
             }
         }
     })
     .await;
+    read
+}
+/// A part of the file that is its beginning.
+fn starts_at_the_beginning(headers: &HeaderMap) -> bool {
+    let range = headers.get("content-range").and_then(|v| v.to_str().ok());
+    range.is_some_and(|range| range.trim_start_matches("bytes").trim().starts_with("0-"))
 }
 fn safe_response_headers(headers: &HeaderMap) -> bool {
     headers

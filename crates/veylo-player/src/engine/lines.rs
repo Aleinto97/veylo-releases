@@ -56,7 +56,7 @@ impl Worker {
     }
 
     fn fetch_lines(&mut self, mut wanted: Vec<(u32, LinesWanted)>) {
-        let (Some(index), Some(file)) = (self.line_index.clone(), self.film.clone()) else {
+        let (Some(index), Some(file)) = (self.index.lines().cloned(), self.film.clone()) else {
             return;
         };
         wanted.retain(|(id, _)| index.knows(*id));
@@ -113,7 +113,7 @@ impl Worker {
             return;
         };
         let known = |index: &Arc<dyn LineIndex>| index.knows(track_id);
-        if self.subtitle_delay > -READ_AHEAD || !self.line_index.as_ref().is_some_and(known) {
+        if self.subtitle_delay > -READ_AHEAD || !self.index.lines().is_some_and(known) {
             return;
         }
         let shown = self.position() - self.subtitle_delay;

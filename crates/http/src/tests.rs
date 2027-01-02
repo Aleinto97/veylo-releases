@@ -304,6 +304,37 @@ async fn a_connection_is_used_again_when_it_can_be() {
     assert_eq!(server.connections(), before + 3);
 }
 #[test]
+fn a_connection_can_wait_for_its_first_request_and_be_had_in_common() {
+    let server = serve(|_, _, _| ok("a"));
+    let ask = |client: &Client| {
+        let answer = client.get(server.at("/")).send_here().unwrap();
+        assert_eq!(answer.text().unwrap(), "a");
+        // (It goes back a moment after the last byte.)
+        thread::sleep(ms(10));
+    };
+    let client = direct().build();
+    assert_eq!(client.waiting(server.at("/film")), 0);
+    client.warm(server.at("/film")).unwrap();
+    assert_eq!(client.waiting(server.at("/another")), 1);
+    ask(&client);
+    assert_eq!(server.connections(), 1, "it was there already");
+    // Who checks a film and who plays it, each with its own ways.
+    let (checks, plays) = (
+        direct().in_common().build(),
+        direct()
+            .in_common()
+            .read_timeout(Duration::from_secs(5))
+            .build(),
+    );
+    ask(&checks);
+    ask(&plays);
+    assert_eq!(server.connections(), 2);
+    plays.forget_connections();
+    ask(&checks);
+    assert_eq!(server.connections(), 3);
+    assert!(client.warm("http://127.0.0.1:1/").is_err());
+}
+#[test]
 fn a_server_that_went_just_now_is_asked_once_more() {
     // Every connection is good for one request, and says nothing to the second one.
     let server = serve(|_, asked, _| if asked == 0 { ok("a") } else { None });

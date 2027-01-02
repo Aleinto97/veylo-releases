@@ -39,6 +39,13 @@ static OPEN: Mutex<Option<String>> = Mutex::new(None);
 pub fn film_to_open() -> Option<String> {
     OPEN.lock().ok()?.take()
 }
+/// What the app came to on the way, and when: how long somebody waits for it.
+static NOTES: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
+pub fn note(what: &str) {
+    if let Ok(mut notes) = NOTES.lock() {
+        notes.push((Instant::now(), what.to_owned()));
+    }
+}
 const EACH: Duration = Duration::from_nanos(16_666_667);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -72,6 +79,8 @@ struct Run {
     input: Input,
     tally: Rc<Tally>,
     form: Form,
+    /// In pixels, and how many of them there are in a point.
+    size: ([u32; 2], f32),
     /// The time of the app, which goes on by a sixtieth of a second with each frame, and when that is due.
     time: f64,
     next: Instant,
@@ -86,11 +95,14 @@ struct Run {
     noted: Option<(String, u64)>,
 }
 impl Run {
-    fn new(form: Form, pictures: PathBuf, began: Instant) -> Result<Self, String> {
-        let (size, _) = form.size();
+    /// (`most`: what it may grow to, beside what its form has.)
+    fn new(form: Form, most: [u32; 2], pictures: PathBuf, began: Instant) -> Result<Self, String> {
         let hidden = match std::env::var_os("VEYLO_BENCH_BLIND") {
             Some(_) => None,
-            None => Some(Hidden::open(size)?),
+            None => {
+                let (size, _) = form.size();
+                Some(Hidden::open([0, 1].map(|i| size[i].max(most[i])))?)
+            }
         };
         let gl = hidden.as_ref().map(|hidden| Arc::clone(&hidden.gl));
         let tally = Rc::new(Tally::new());
@@ -115,6 +127,7 @@ impl Run {
             input,
             tally,
             form,
+            size: form.size(),
             time: 1.,
             next: Instant::now(),
             began,
@@ -147,7 +160,7 @@ impl Run {
         if !self.due.take() {
             return false;
         }
-        let (size, own) = self.form.size();
+        let (size, own) = self.size;
         let ctx = self.stage.ctx().clone();
         let mut input =
             self.input
@@ -228,7 +241,7 @@ impl Run {
         // (Its time is that of the app: the scene begins when whatever was before it is done.)
         self.tally.same.take();
         for frame in 0..frames {
-            let (_, own) = self.form.size();
+            let (_, own) = self.size;
             self.input.set_scale(own * self.stage.ctx().zoom_factor());
             hand(frame, &mut self.input);
             self.step(Some(name));
@@ -282,7 +295,7 @@ impl Run {
         self.scene("film", 120, |_, _| {});
     }
     fn shoot(&self, folder: &Path, name: &str) {
-        let (size, _) = self.form.size();
+        let (size, _) = self.size;
         // SAFETY: the context is this thread's.
         let image = unsafe { self.stage.painter().read(size) };
         let [wide, high] = image.resolution();
@@ -524,7 +537,11 @@ fn run(words: &[&str]) -> Result<(), String> {
     if !crate::ready() {
         return Err("no store".into());
     }
-    let mut run = Run::new(form, folder, began)?;
+    let most = match what {
+        "walk" => walk::MOST,
+        _ => [0, 0],
+    };
+    let mut run = Run::new(form, most, folder, began)?;
     let told = Arc::new(|_: &mut egui::Ui| *MADE.lock().unwrap() = Some(Instant::now()));
     run.stage.ctx().on_end_pass("bench", told);
     if what == "held" {

@@ -123,6 +123,19 @@ const REOPEN_SKIP_BLOCKS: u64 = 8;
 const REOPEN_AFTER_SECS: f64 = 1.0;
 /// Most bytes the open probe fetches (whole blocks, one or two).
 const PROBE_BYTES: u64 = 512 * 1024;
+/// The same for a film whose beginning is read on, or is not wanted.
+const FIRST_BYTES: u64 = 256 * 1024;
+/// And for a Matroska file that is gone on with elsewhere: its header is small
+/// and says where its index is, and a connection that has just been opened
+/// brings little at a time.
+const GLANCE_BYTES: u64 = 64 * 1024;
+/// A server that gives only one connection says so within this.
+const REFUSED_WITHIN: Duration = Duration::from_secs(5);
+/// How long a stream that is given up has to be gone.
+const STREAM_GOES: Duration = Duration::from_millis(150);
+/// Blocks in a row read elsewhere while a source is opened, and its stream
+/// goes there after all.
+const OPENING_LOOKS: u8 = 32;
 /// Most blocks the stream runs past the RAM window onto the disk cache.
 const MAX_DISK_AHEAD_BLOCKS: u64 = 256;
 /// Blocks kept in RAM where there is a disk cache (16 MiB of 256 KiB ones).
@@ -208,6 +221,11 @@ pub struct HttpConfig {
     /// range fetchers whenever the stream's lead falls under a quarter of its
     /// target.
     pub parallel_connections: usize,
+    /// It will be read from its beginning on: what follows the first bytes
+    /// comes with the same answer, instead of another request once the
+    /// source is open. (An index that stands elsewhere is then asked for
+    /// over a second connection.)
+    pub goes_on: bool,
     /// What is known for the choice of a quality, when it is a stream (HLS,
     /// DASH) and not a file.
     pub stream: StreamHints,
@@ -233,6 +251,7 @@ impl Default for HttpConfig {
             disk_cache_bytes: 0,
             disk_cache_dir: None,
             parallel_connections: 1,
+            goes_on: false,
             stream: StreamHints::default(),
             cancel: None,
         }
@@ -293,6 +312,7 @@ impl std::fmt::Debug for HttpConfig {
             .field("disk_cache_bytes", &self.disk_cache_bytes)
             .field("disk_cache_dir", &self.disk_cache_dir)
             .field("parallel_connections", &self.parallel_connections)
+            .field("goes_on", &self.goes_on)
             .field("cancel", &self.cancel)
             .finish()
     }
@@ -363,14 +383,22 @@ struct Span {
 
 /// What the open probe learnt.
 enum ProbeReply {
-    /// `206`: the first bytes and the stated total (`None` for `*`).
-    Ranged { body: Vec<u8>, total: Option<u64> },
+    /// `206`: the first bytes, the stated total (`None` for `*`), and the
+    /// answer itself where more of it is to come.
+    Ranged {
+        body: Vec<u8>,
+        total: Option<u64>,
+        rest: Option<Begun>,
+    },
     /// `200`: the server ignores byte ranges; the response streams the
     /// whole resource from byte 0.
     NoRanges(Response),
     /// `416` with `bytes */0`: the resource is empty.
     Empty,
 }
+
+/// An answer that goes on, read up to the end of a block.
+type Begun = (Response, Span);
 
 /// What one source sends with every request: its headers (values marked
 /// sensitive), plus the timeout and URL kind that pick its pooled [`Client`],
@@ -409,7 +437,8 @@ fn build_shared_client(loopback: bool, timeout: Duration) -> Client {
         .read_timeout(timeout)
         .connect_timeout(timeout.min(CONNECT_TIMEOUT))
         .user_agent(concat!("veylo-player/", env!("CARGO_PKG_VERSION")))
-        .tcp_keepalive(TCP_KEEPALIVE);
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .in_common();
     if loopback {
         builder = builder.no_proxy();
     }
@@ -417,9 +446,10 @@ fn build_shared_client(loopback: bool, timeout: Duration) -> Client {
 }
 
 /// The process-wide client for `loopback` URLs and `timeout`, with its
-/// generation, built on first use. Cloning a [`Client`] shares its pool, so
-/// sources, probes, prewarms, dual sources and HLS all reuse warm
-/// connections (and TLS sessions) to the same host.
+/// generation, built on first use. They share their connections, among each
+/// other and with whoever checked the link before, so sources, probes,
+/// prewarms, dual sources and HLS all reuse warm ones (and TLS sessions) to
+/// the same host.
 pub(crate) fn shared_client(loopback: bool, timeout: Duration) -> (Client, u64) {
     let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = clients
@@ -452,7 +482,7 @@ pub(crate) fn reset_shared_client(loopback: bool, timeout: Duration, seen: u64) 
     // (Somebody else may have dropped the pool already after our failure.)
     if slot.generation == seen {
         slot.generation = slot.generation.wrapping_add(1);
-        slot.client = build_shared_client(loopback, timeout);
+        slot.client.forget_connections();
     }
     true
 }
@@ -610,6 +640,26 @@ impl Fetcher {
         self.url.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Whether the address ends as the name of a file of one of these kinds.
+    fn names(&self, kinds: &[&str]) -> bool {
+        let url = self.url();
+        let name = url.path().to_ascii_lowercase();
+        let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
+        kinds.contains(&kind)
+    }
+
+    /// Has another connection to the server, beside the one that is used now,
+    /// ready for the next request.
+    fn ready_another(&self) {
+        let (client, url) = (self.client(), self.url());
+        if client.waiting(&url) > 1 {
+            return;
+        }
+        let thread = std::thread::Builder::new().name("veylo-http-ready".into());
+        // (Who needs it and does not find it makes one of its own.)
+        let _ = thread.spawn(move || client.warm(&url));
+    }
+
     fn set_url(&self, url: Url) {
         *self.url.lock().unwrap_or_else(|e| e.into_inner()) = url;
     }
@@ -737,9 +787,11 @@ impl Fetcher {
     }
 
     /// The open probe: one ranged `GET` of bytes `0..=end` that also learns
-    /// the length and whether ranges work.
-    fn try_probe(&self, end: u64) -> std::result::Result<ProbeReply, Failure> {
-        let (resp, redirected) = self.get_range(0, Some(end))?;
+    /// the length and whether ranges work. With `on` it asks for all that
+    /// follows as well.
+    fn try_probe(&self, end: u64, on: bool) -> std::result::Result<ProbeReply, Failure> {
+        let asked = (!on).then_some(end);
+        let (resp, redirected) = self.get_range(0, asked)?;
         if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             // `bytes */0`: an empty resource (no byte 0 to send).
             let total = header_str(&resp, CONTENT_RANGE)
@@ -749,7 +801,7 @@ impl Fetcher {
                 return Ok(ProbeReply::Empty);
             }
         }
-        let (mut resp, span) = self.check_range(resp, redirected, 0, Some(end))?;
+        let (mut resp, span) = self.check_range(resp, redirected, 0, asked)?;
         if span.whole {
             return Ok(ProbeReply::NoRanges(resp));
         }
@@ -758,6 +810,7 @@ impl Fetcher {
         Ok(ProbeReply::Ranged {
             body,
             total: span.total,
+            rest: (on && span.end > end).then_some((resp, span)),
         })
     }
 
@@ -993,15 +1046,18 @@ struct Claim {
     last: u64,
 }
 
-/// How many helper connections are worth having. Where it is the line that
-/// holds the film up they only take from each other: each one has to show
-/// that more comes with it than without.
+/// How many helper connections are worth having. Where the stream alone
+/// brings more than the film takes none is, and what one would load far
+/// ahead would only keep back what is waited for. Where it is the line that
+/// holds the film up they take from each other: each one has to show that
+/// more comes with it than without.
 #[derive(Debug, Default)]
 struct Boost {
     /// Helpers that may load.
     allowed: usize,
-    /// No more are tried: the last one brought nothing, or all are there.
-    settled: bool,
+    /// Since when no more are tried: the last one brought nothing, or all are
+    /// there.
+    settled: Option<Instant>,
     /// Since when it is measured, and what had been loaded by then.
     since: Option<(Instant, u64)>,
     /// Bytes a second before the last one joined.
@@ -1014,36 +1070,67 @@ const HELP_AFTER: u64 = 2 << 20;
 const HELP_MEASURE: Duration = Duration::from_millis(1000);
 /// One more has to bring this many times as much.
 const HELP_GAIN: f64 = 1.2;
+/// A stream that brings this many times what the film takes needs no help.
+const HELP_NEEDLESS: f64 = 2.0;
+/// What was found out is true for so long, also where the film goes on
+/// somewhere else.
+const HELP_KNOWN: Duration = Duration::from_secs(120);
 
 impl Boost {
-    /// The stream needs help, and `loaded` bytes have come in all by now:
-    /// how many helpers may give it.
-    fn helpers(&mut self, now: Instant, loaded: u64, most: usize) -> usize {
+    /// The stream is short of its lead, and `loaded` bytes have come in all
+    /// by now: how many helpers may give it, for a film that `takes` so many
+    /// bytes a second (0: not known).
+    fn helpers(&mut self, now: Instant, loaded: u64, takes: u64, most: usize) -> usize {
         let (since, before) = *self.since.get_or_insert((now, loaded));
         let (time, came) = (now - since, loaded.saturating_sub(before));
         let known = match self.allowed {
             0 => came >= HELP_AFTER,
             _ => time >= HELP_MEASURE,
         };
-        if !known || self.settled || most == 0 {
+        if !known || self.settled.is_some() || most == 0 {
             return self.allowed.min(most);
         }
         let brings = came as f64 / time.as_secs_f64().max(1e-3);
+        if self.allowed == 0 && takes > 0 && brings >= takes as f64 * HELP_NEEDLESS {
+            self.since = Some((now, loaded));
+            return 0;
+        }
         if self.allowed > 0 && brings < self.before * HELP_GAIN {
             self.allowed -= 1;
-            self.settled = true;
+            self.settled = Some(now);
         } else if self.allowed < most {
             self.allowed += 1;
         } else {
-            self.settled = true;
+            self.settled = Some(now);
         }
         (self.before, self.since) = (brings, Some((now, loaded)));
         self.allowed.min(most)
     }
 
+    /// The stream's answer begins: until now it was on its way to the server, which says nothing
+    /// of how much comes.
+    fn answered(&mut self, now: Instant, loaded: u64) {
+        if self.allowed == 0 {
+            self.since = Some((now, loaded));
+        }
+    }
+
     /// It needs none for now: what comes says nothing.
     fn rest(&mut self) {
         self.since = None;
+    }
+
+    /// For the same resource from another place on.
+    fn again(&self, now: Instant) -> Self {
+        let known = self
+            .settled
+            .filter(|at| now.saturating_duration_since(*at) < HELP_KNOWN);
+        Self {
+            allowed: known.map_or(0, |_| self.allowed),
+            settled: known,
+            since: None,
+            before: 0.,
+        }
     }
 }
 
@@ -1073,6 +1160,9 @@ struct State {
     consumer: u64,
     /// The reader's latest block anywhere (stats, disk eviction order).
     reader_block: u64,
+    /// The answer that the stream of the wanted generation goes on with,
+    /// where its first bytes were read from one already.
+    opened: Option<Begun>,
     /// Chunks helper connections are fetching.
     claims: Vec<Claim>,
     boost: Boost,
@@ -1124,6 +1214,7 @@ impl State {
             next: 0,
             consumer: 0,
             reader_block: 0,
+            opened: None,
             claims: Vec::new(),
             boost: Boost::default(),
             failed: None,
@@ -1406,6 +1497,8 @@ struct Shared {
     downloaded: AtomicU64,
     throughput_bps: AtomicU64,
     line_bps: AtomicU64,
+    /// What the film takes, bytes a second ([`HttpStatsHandle::film_takes`]).
+    film_takes: AtomicU64,
     /// Reader waits on the stream, and their total length in µs.
     read_stalls: AtomicU64,
     read_stall_us: AtomicU64,
@@ -1432,6 +1525,11 @@ impl Shared {
     /// block `consumer`, `idx` or just before it), spawning the thread (and
     /// any helper connections) on first use. Returns at once.
     fn start_stream(self: &Arc<Self>, idx: u64, consumer: u64) {
+        self.stream_on(idx, consumer, None);
+    }
+
+    /// The same, with an answer that goes on with block `idx`.
+    fn stream_on(self: &Arc<Self>, idx: u64, consumer: u64, opened: Option<Begun>) {
         let mut threads = self.threads();
         if threads.worker.is_none() {
             let shared = self.clone();
@@ -1472,6 +1570,7 @@ impl Shared {
         let mut st = self.lock();
         st.generation += 1;
         st.target = Some(idx);
+        let unused = std::mem::replace(&mut st.opened, opened);
         // From the reader on, so its reads up to `idx` count as following
         // the stream (they let it run on).
         st.window_start = consumer.min(idx);
@@ -1479,8 +1578,9 @@ impl Shared {
         st.consumer = consumer;
         st.failed = None;
         st.claims.clear();
-        st.boost = Boost::default();
+        st.boost = st.boost.again(Instant::now());
         drop(st);
+        drop(unused);
         // A new generation: the stream and the helpers start over.
         self.cond.notify_all();
     }
@@ -1932,6 +2032,12 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
     let mut meter = Meter::new(shared);
     // Interruptible backoff: false when cancelled.
     let sleep = |wait: Duration| -> bool { shared.sleep_unless_cancelled(generation, wait) };
+    let mut opened = {
+        let mut st = shared.lock();
+        let is_ours = !st.cancelled(generation);
+        is_ours.then(|| st.opened.take()).flatten()
+    };
+    let begins = blk;
     'open: loop {
         {
             let mut st = shared.lock();
@@ -1959,9 +2065,15 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
         }
         let mut line = LineMeter::new();
         log::debug!("http: {} streaming from block {blk}", fetcher.label);
-        shared.listen(generation, true);
-        let answer = fetcher.send_range(blk * shared.block_size, None);
-        shared.rest(generation);
+        let answer = match opened.take().filter(|_| blk == begins) {
+            Some(answer) => Ok(answer),
+            None => {
+                shared.listen(generation, true);
+                let answer = fetcher.send_range(blk * shared.block_size, None);
+                shared.rest(generation);
+                answer
+            }
+        };
         let (mut resp, span) = match answer {
             Ok(r) => r,
             Err(f) => {
@@ -1977,6 +2089,10 @@ fn run_stream(shared: &Shared, generation: u64, mut blk: u64) {
                 continue 'open;
             }
         };
+        {
+            let loaded = shared.downloaded.load(Ordering::Relaxed);
+            shared.lock().boost.answered(Instant::now(), loaded);
+        }
         let mut delivered = 0u64;
         loop {
             let start = blk * shared.block_size;
@@ -2104,7 +2220,11 @@ fn claim_chunk(shared: &Shared, st: &mut State) -> Option<Claim> {
         return None;
     }
     let loaded = shared.downloaded.load(Ordering::Relaxed);
-    if st.claims.len() >= st.boost.helpers(Instant::now(), loaded, shared.helpers) {
+    let takes = shared.film_takes.load(Ordering::Relaxed);
+    let helpers = st
+        .boost
+        .helpers(Instant::now(), loaded, takes, shared.helpers);
+    if st.claims.len() >= helpers {
         return None;
     }
     let chunk = shared.helper_chunk;
@@ -2234,6 +2354,11 @@ pub struct HttpRangeReader {
     shared: Arc<Shared>,
     label: String,
     pos: u64,
+    /// The first bytes, where they are less than a block ([`GLANCE_BYTES`]).
+    glance: Vec<u8>,
+    /// The source is still being opened, and its stream runs from the
+    /// beginning: what is looked for elsewhere (an index) leaves it there.
+    opening: bool,
     /// The blocks the latest reads used (served without locking): a
     /// progressive MP4 alternates between video and audio chunks.
     current: CurrentSlots,
@@ -2344,7 +2469,19 @@ impl HttpStatsHandle {
     /// of `other`'s reader from now on.
     pub(crate) fn follow(&self, other: &Self) {
         let reader = other.shared();
-        *self.reader.lock().unwrap_or_else(|e| e.into_inner()) = reader;
+        let mut ours = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let takes = ours.film_takes.load(Ordering::Relaxed);
+        reader.film_takes.fetch_max(takes, Ordering::Relaxed);
+        *ours = reader;
+    }
+
+    /// Says how many bytes of the resource a second of the film takes: a
+    /// stream that alone brings much more than that gets no help.
+    pub fn film_takes(&self, bytes_a_second: f64) {
+        if bytes_a_second.is_finite() && bytes_a_second >= 1.0 {
+            let takes = bytes_a_second as u64;
+            self.shared().film_takes.store(takes, Ordering::Relaxed);
+        }
     }
 
     pub fn stats(&self) -> HttpStats {
@@ -2640,9 +2777,24 @@ impl HttpRangeReader {
         let label = fetcher.label.clone();
         let block_size = config.block_size.max(MIN_BLOCK_SIZE) as u64;
         let max_cached = config.max_cached_blocks.max(2);
-        let probe_blocks = (PROBE_BYTES / block_size).clamp(1, 2);
+        let goes_on = config.goes_on && max_cached >= 4;
+        // (What goes on comes as it is read: its first block is enough to
+        // begin with. A film that is gone on with elsewhere only needs to
+        // know where: its first answer ends soon, and the connection is there
+        // for what follows.)
+        let probe_bytes = match goes_on || config.stream.start_secs > 0.0 {
+            true => FIRST_BYTES,
+            false => PROBE_BYTES,
+        };
+        let probe_blocks = (probe_bytes / block_size).clamp(1, 2);
+        let resumes = !goes_on && config.stream.start_secs > 0.0;
+        let first_bytes = match resumes && fetcher.names(&["mkv", "mk3d", "webm"]) {
+            true => GLANCE_BYTES.min(block_size),
+            false => probe_blocks * block_size,
+        };
         let from_prewarm = prewarmed.is_some();
         let mut prewarmed_from = None;
+        let mut begun = None;
         let probe_started = Instant::now();
         let (len, first) = match prewarmed {
             Some(p) => {
@@ -2673,11 +2825,17 @@ impl HttpRangeReader {
                     fetcher.given_up.store(true, Ordering::Release);
                     Some(e)
                 };
-                let job = move || probe(&probe_fetcher, probe_blocks * block_size);
+                // (A film's index may stand at its end: then a second
+                // connection is needed at once.)
+                if goes_on && fetcher.names(&["mkv", "mk3d", "webm", "mp4", "m4v", "mov"]) {
+                    fetcher.ready_another();
+                }
+                let job = move || probe(&probe_fetcher, first_bytes, goes_on);
                 let probed =
                     net::interruptible_until(config.cancel.as_ref(), &label, give_up, job)?;
                 match probed {
-                    Probed::Ranged(len, first) => {
+                    Probed::Ranged(len, first, rest) => {
+                        begun = rest;
                         let blocks = first.chunks(block_size as usize).map(<[u8]>::to_vec);
                         (len, blocks.collect())
                     }
@@ -2763,8 +2921,13 @@ impl HttpRangeReader {
             false => u64::MAX,
         };
         let mut cached = 0u64;
+        let mut glance = Vec::new();
         for (idx, block) in (0u64..).zip(first) {
             let want = block_size.min(len.saturating_sub(idx * block_size));
+            if idx == 0 && (block.len() as u64) < want {
+                glance = block;
+                break;
+            }
             if idx >= seed_limit || block.len() as u64 != want {
                 break;
             }
@@ -2799,6 +2962,7 @@ impl HttpRangeReader {
             downloaded: AtomicU64::new(0),
             throughput_bps: AtomicU64::new(0),
             line_bps: AtomicU64::new(0),
+            film_takes: AtomicU64::new(0),
             read_stalls: AtomicU64::new(0),
             read_stall_us: AtomicU64::new(0),
             reads_on: AtomicBool::new(false),
@@ -2819,6 +2983,8 @@ impl HttpRangeReader {
             shared,
             label,
             pos: 0,
+            glance,
+            opening: false,
             current: CurrentSlots::new(in_ram / 2),
             last_block: None,
             next_sequential,
@@ -2830,6 +2996,11 @@ impl HttpRangeReader {
             silent: (0, 0),
             prewarmed_from,
         };
+        let mut reader = reader;
+        if let Some(rest) = begun.filter(|_| cached == probe_blocks && ahead > 0) {
+            reader.opening = true;
+            reader.shared.stream_on(cached, 0, Some(rest));
+        }
         log::info!(
             "http: streaming {} bytes from {} ({} requests to open)",
             reader.shared.len,
@@ -2919,7 +3090,9 @@ impl HttpRangeReader {
         self.shared.at.store(idx, Ordering::Relaxed);
         let landing = self.shared.reads_on.load(Ordering::Relaxed)
             && self.shared.reads_on.swap(false, Ordering::Relaxed);
-        if !landing {
+        if landing {
+            self.opening = false;
+        } else {
             if let Some(b) = self.current.get(idx) {
                 self.cache_hits += 1;
                 return Ok(b);
@@ -2941,7 +3114,10 @@ impl HttpRangeReader {
                 st.window_start = idx;
             }
             // (What the stream brings much later is asked for by itself.)
-            let long = self.long_wait(&st, idx);
+            // While the film is opened its index is looked for far from where
+            // the stream is: that stays where the film begins.
+            let aside = self.opening && idx > st.next + REOPEN_SKIP_BLOCKS && !st.have(idx);
+            let long = aside || self.long_wait(&st, idx);
             let in_window = st.in_window(idx, ahead) && !long;
             // Still to come from the stream or a helper connection.
             let upcoming = idx >= st.next || st.claimed(idx);
@@ -2963,6 +3139,13 @@ impl HttpRangeReader {
                 self.far_probe = 0;
             } else if landing {
                 self.far_probe = 0;
+            } else if self.opening {
+                self.far_probe = match sequential {
+                    true => self.far_probe.saturating_add(1),
+                    false => 1,
+                };
+                // So much in a row is no index any more.
+                self.opening = self.far_probe < OPENING_LOOKS;
             } else if self.playing && far && !here {
                 // A miss far beyond the stream's reach: a container probe or
                 // a seek. Serve it with bounded requests first, and move the
@@ -2977,7 +3160,8 @@ impl HttpRangeReader {
                     1
                 };
             }
-            let probing = self.far_probe > 0 && self.far_probe < PROBE_RESTART_BLOCKS;
+            let probing = self.far_probe > 0 && self.far_probe < PROBE_RESTART_BLOCKS
+                || self.opening && !in_window;
             let streaming = ahead > 0 && (sequential || self.playing) && !probing;
             // Reading on through cached blocks outside any stream: start it
             // at the next missing block now, so its round trip overlaps the
@@ -3044,7 +3228,7 @@ impl HttpRangeReader {
                         // The stream may have put it on disk meanwhile.
                         None => match self.shared.disk_block(idx) {
                             Some(b) => b,
-                            None => self.fetch_from(idx, last).map_err(io::Error::other)?,
+                            None => self.fetch_aside(idx, last).map_err(io::Error::other)?,
                         },
                     }
                 }
@@ -3212,6 +3396,33 @@ impl HttpRangeReader {
         fetcher.silent()
     }
 
+    /// [`Self::fetch_from`]. A server may give everybody a single connection: then the stream that
+    /// runs while the source is opened makes way for its index.
+    fn fetch_aside(&mut self, first: u64, last: u64) -> Result<Block> {
+        let began = Instant::now();
+        let fetched = self.fetch_from(first, last);
+        // (One that says nothing at all is not asked for as long again.)
+        let refused = fetched.is_err() && began.elapsed() < REFUSED_WITHIN;
+        if !(refused && self.opening) || self.shared.fetcher.cancelled() {
+            return fetched;
+        }
+        log::info!(
+            "http: {} nothing beside the stream: one after the other",
+            self.label
+        );
+        self.opening = false;
+        {
+            let mut st = self.shared.lock();
+            st.generation += 1;
+            st.target = None;
+            st.claims.clear();
+        }
+        self.shared.wake_all();
+        // (Its connection goes once the block it is at has come.)
+        self.shared.fetcher.sleep(STREAM_GOES);
+        self.fetch_from(first, last)
+    }
+
     /// Fetches block `first` (not cached), plus following uncached blocks up
     /// to `last` or the read-ahead run, in one bounded request on the calling
     /// thread. Returns block `first`. The body is read straight into one
@@ -3231,10 +3442,10 @@ impl HttpRangeReader {
         let cap = (max_cached / 2).max(1);
         let count = shared.block_count();
         let mut end_block = last.max(first + self.readahead - 1);
-        if first + TAIL_FETCH_BLOCKS >= count && !streaming {
+        if first + TAIL_FETCH_BLOCKS >= count && (!streaming || self.opening) {
             // Open-time probe near the end (moov-at-end MP4, MKV Cues, TS
             // tail scan): the rest comes along in this one request. Not
-            // while a stream runs: a probe then is a side trip, and must not
+            // while the film plays: a probe then is a side trip, and must not
             // push the playback window out of the cache.
             end_block = count.saturating_sub(1);
         }
@@ -3300,8 +3511,9 @@ enum Waited {
 
 /// What [`probe`] learnt.
 enum Probed {
-    /// Byte ranges work: the length and the first bytes.
-    Ranged(u64, Vec<u8>),
+    /// Byte ranges work: the length, the first bytes, and the answer where it
+    /// goes on.
+    Ranged(u64, Vec<u8>, Option<Begun>),
     /// No byte ranges (or no length to seek in): read the resource front to
     /// back, continuing the probe's own response when there is one.
     NoRanges(Option<Response>),
@@ -3312,26 +3524,38 @@ enum Probed {
 /// so they are not fetched twice. Only a server that hides the total
 /// (`Content-Range: bytes 0-B/*`) costs a second request (`HEAD`), whose
 /// length is trusted without `Accept-Ranges` (the `206` proved ranges).
-fn probe(fetcher: &Fetcher, probe_bytes: u64) -> Result<Probed> {
+/// `on`: what follows is wanted next, and comes with the same answer.
+fn probe(fetcher: &Fetcher, probe_bytes: u64, on: bool) -> Result<Probed> {
     let mut sleep = |d: Duration| fetcher.sleep(d);
-    match fetcher.with_retries("GET", &mut sleep, |f| f.try_probe(probe_bytes - 1))? {
+    match fetcher.with_retries("GET", &mut sleep, |f| f.try_probe(probe_bytes - 1, on))? {
         ProbeReply::Ranged {
             body,
             total: Some(total),
-        } => Ok(Probed::Ranged(total, body)),
-        ProbeReply::Ranged { body, total: None } => {
+            rest,
+        } => Ok(Probed::Ranged(total, body, rest)),
+        ProbeReply::Ranged {
+            body, total: None, ..
+        } => {
             log::debug!(
                 "http: {} hides the total length, asking HEAD",
                 fetcher.label
             );
             match fetcher.with_retries("HEAD", &mut sleep, Fetcher::try_head) {
-                Ok(Some(len)) if len >= body.len() as u64 => Ok(Probed::Ranged(len, body)),
+                Ok(Some(len)) if len >= body.len() as u64 => Ok(Probed::Ranged(len, body, None)),
                 Err(e) if fetcher.cancelled() => Err(e),
                 _ => Ok(Probed::NoRanges(None)),
             }
         }
+        // (Some answer a range from the beginning to the end as if it were none. Not a live stream:
+        // that has no length, and may have one place only for whoever asks.)
+        ProbeReply::NoRanges(resp)
+            if on && resp.content_length().is_some_and(|n| n > probe_bytes) =>
+        {
+            drop(resp);
+            probe(fetcher, probe_bytes, false)
+        }
         ProbeReply::NoRanges(resp) => Ok(Probed::NoRanges(Some(resp))),
-        ProbeReply::Empty => Ok(Probed::Ranged(0, Vec::new())),
+        ProbeReply::Empty => Ok(Probed::Ranged(0, Vec::new(), None)),
     }
 }
 
@@ -3410,6 +3634,13 @@ impl Read for HttpRangeReader {
         let len = self.shared.len;
         if buf.is_empty() || self.pos >= len {
             return Ok(0);
+        }
+        let from = usize::try_from(self.pos).unwrap_or(usize::MAX);
+        if let Some(here) = self.glance.get(from..).filter(|here| !here.is_empty()) {
+            let many = here.len().min(buf.len());
+            buf[..many].copy_from_slice(&here[..many]);
+            self.pos += many as u64;
+            return Ok(many);
         }
         let bs = self.shared.block_size;
         let end = self.pos.saturating_add(buf.len() as u64).min(len);
@@ -4161,7 +4392,7 @@ pub(super) mod tests {
             st.consumer = 1;
             st.boost = Boost {
                 allowed: 2,
-                settled: true,
+                settled: Some(Instant::now()),
                 ..Boost::default()
             };
         }
@@ -4511,6 +4742,166 @@ pub(super) mod tests {
         }
         assert!(got[..] == data[250 * 4096..250 * 4096 + got.len()]);
         assert!(shared.lock().generation > generation);
+    }
+
+    /// A film from its beginning on costs one request, and its index at the
+    /// end another, over a connection that was ready: what follows the first
+    /// bytes is on its way all the while.
+    #[test]
+    fn a_film_goes_on_with_the_answer_it_was_opened_with() {
+        let data = pattern(300 * 4096);
+        let server = TestServer::start(vec![("/b.mkv", data.clone())], ServerOptions::default());
+        let config = HttpConfig {
+            goes_on: true,
+            ..blocks(4096, 64)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b.mkv"), config.clone()).unwrap();
+        let mut head = [0u8; 300];
+        r.read_exact(&mut head).unwrap();
+        assert_eq!(&head[..], &data[..300]);
+        // The index, as a demuxer looks for it; some of it, and the rest.
+        let at = 290 * 4096 + 100;
+        r.seek(SeekFrom::Start(at as u64)).unwrap();
+        let mut index = vec![0u8; 9 * 4096];
+        for part in index.chunks_mut(5000) {
+            r.read_exact(part).unwrap();
+        }
+        assert!(index[..] == data[at..at + index.len()]);
+        // (Nobody asked the stream to go anywhere.)
+        r.seek(SeekFrom::Start(300)).unwrap();
+        r.stats_handle().reads_on();
+        let mut film = vec![0u8; 280 * 4096];
+        for part in film.chunks_mut(30_000) {
+            r.read_exact(part).unwrap();
+        }
+        assert!(film[..] == data[300..300 + film.len()]);
+        let (first, last) = (
+            "bytes=0-",
+            format!("bytes={}-{}", 290 * 4096, data.len() - 1),
+        );
+        assert_eq!(server.state.ranges(), [first, &last]);
+        assert!(!r.opening);
+        // A jump is one request, as ever.
+        r.seek(SeekFrom::Start(3 * 4096)).unwrap();
+        r.stats_handle().reads_on();
+        r.read_exact(&mut head).unwrap();
+        assert_eq!(&head[..], &data[3 * 4096..3 * 4096 + 300]);
+        assert!(
+            server.state.ranges().len() <= 3,
+            "{:?}",
+            server.state.ranges()
+        );
+        drop(r);
+        // Small ones are there at once, and nothing follows.
+        let small = TestServer::start(
+            vec![("/s", data[..5000].to_vec())],
+            ServerOptions::default(),
+        );
+        let mut r = HttpRangeReader::open(&small.url("/s"), config).unwrap();
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert!(all[..] == data[..5000]);
+        assert_eq!(small.state.ranges(), ["bytes=0-"]);
+    }
+
+    /// A film that is gone on with in its middle: a glance at its beginning,
+    /// its index, and the place itself, one after the other.
+    #[test]
+    fn a_film_that_is_gone_on_with_asks_for_little_on_the_way() {
+        let data = pattern(3 << 20);
+        let server = TestServer::start(vec![("/b.mkv", data.clone())], ServerOptions::default());
+        let config = HttpConfig {
+            stream: StreamHints {
+                start_secs: 100.0,
+                ..StreamHints::default()
+            },
+            ..blocks(256 << 10, 16)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b.mkv"), config).unwrap();
+        let mut head = [0u8; 9000];
+        r.read_exact(&mut head).unwrap();
+        assert!(head[..] == data[..head.len()]);
+        let index = data.len() - 1000;
+        r.seek(SeekFrom::Start(index as u64)).unwrap();
+        let mut b = [0u8; 900];
+        r.read_exact(&mut b).unwrap();
+        assert!(b[..] == data[index..index + 900]);
+        r.seek(SeekFrom::Start(1 << 20)).unwrap();
+        r.stats_handle().reads_on();
+        let mut film = vec![0u8; 1 << 20];
+        r.read_exact(&mut film).unwrap();
+        assert!(film[..] == data[1 << 20..2 << 20]);
+        let last = format!("bytes={}-{}", data.len() - (256 << 10), data.len() - 1);
+        let asked = server.state.ranges();
+        assert_eq!(asked, ["bytes=0-65535", &last, "bytes=1048576-"]);
+        // What it did not see of the first block comes when it is read.
+        r.seek(SeekFrom::Start(65_000)).unwrap();
+        r.read_exact(&mut head).unwrap();
+        assert!(head[..] == data[65_000..65_000 + head.len()]);
+    }
+
+    /// Servers that are particular: one that takes a range of everything for
+    /// none, and one that answers one request at a time. Both were played
+    /// before, with their index.
+    #[test]
+    fn particular_servers_are_opened_all_the_same() {
+        let data = pattern(40 << 20);
+        let (whole, single) = (ServerOptions::default(), ServerOptions::default());
+        let whole = ServerOptions {
+            whole_from_zero: true,
+            ..whole
+        };
+        let single = ServerOptions {
+            one_at_a_time: true,
+            ..single
+        };
+        for options in [whole, single] {
+            let server = TestServer::start(vec![("/b.mkv", data.clone())], options);
+            let config = HttpConfig {
+                goes_on: true,
+                ..blocks(64 << 10, 32)
+            };
+            let HttpSource::Ranged(mut r) =
+                open_http_source(&server.url("/b.mkv"), config).unwrap()
+            else {
+                panic!("it knows ranges");
+            };
+            let at = data.len() - 300_000;
+            let mut index = vec![0u8; 200_000];
+            r.seek(SeekFrom::Start(at as u64)).unwrap();
+            r.read_exact(&mut index).unwrap();
+            assert!(index[..] == data[at..at + index.len()]);
+            r.seek(SeekFrom::Start(0)).unwrap();
+            r.stats_handle().reads_on();
+            let mut film = vec![0u8; 6 << 20];
+            r.read_exact(&mut film).unwrap();
+            assert!(film[..] == data[..film.len()]);
+        }
+    }
+
+    /// Whoever opens a source with its index in the middle, or reads on there
+    /// without a word, gets its stream there in the end.
+    #[test]
+    fn what_goes_on_elsewhere_while_it_opens_takes_the_stream_along() {
+        let data = pattern(900 * 4096);
+        let server = TestServer::start(vec![("/b", data.clone())], ServerOptions::default());
+        let config = HttpConfig {
+            goes_on: true,
+            ..blocks(4096, 256)
+        };
+        let mut r = HttpRangeReader::open(&server.url("/b"), config).unwrap();
+        r.seek(SeekFrom::Start(400 * 4096)).unwrap();
+        let mut film = vec![0u8; 300 * 4096];
+        for part in film.chunks_mut(4096) {
+            r.read_exact(part).unwrap();
+        }
+        assert!(film[..] == data[400 * 4096..400 * 4096 + film.len()]);
+        let asked = server.state.ranges();
+        assert!(!r.opening && asked.len() < 12, "{asked:?}");
+        assert!(
+            asked[1..].iter().any(|range| range.ends_with('-')),
+            "{asked:?}"
+        );
     }
 
     #[test]
@@ -5334,13 +5725,13 @@ pub(super) mod tests {
     #[test]
     fn helpers_stay_only_where_they_bring_more() {
         const MB: u64 = 1 << 20;
-        let run = |rate: &dyn Fn(usize) -> u64| {
+        let film = |takes: u64, rate: &dyn Fn(usize) -> u64| {
             let start = Instant::now();
             let (mut boost, mut loaded, mut most) = (Boost::default(), 0, 0);
             let mut at_first = None;
             for tenth in 0..100u32 {
                 let now = start + Duration::from_millis(100) * tenth;
-                let helpers = boost.helpers(now, loaded, 3);
+                let helpers = boost.helpers(now, loaded, takes, 3);
                 if helpers > 0 {
                     at_first.get_or_insert(loaded);
                 }
@@ -5348,11 +5739,12 @@ pub(super) mod tests {
                 loaded += rate(helpers) / 10;
             }
             (
-                boost.helpers(start + Duration::from_secs(10), loaded, 3),
+                boost.helpers(start + Duration::from_secs(10), loaded, takes, 3),
                 most,
                 at_first,
             )
         };
+        let run = |rate: &dyn Fn(usize) -> u64| film(0, rate);
         // The line is what holds it up: one is tried, and stops.
         assert_eq!(
             run(&|_| 4 * MB),
@@ -5362,7 +5754,36 @@ pub(super) mod tests {
         assert_eq!(run(&|n| (n as u64 + 1) * 2 * MB).0, 3);
         // Two of them fill the line.
         assert_eq!(run(&|n| ((n as u64 + 1) * 2 * MB).min(6 * MB)).0, 2);
-        assert_eq!(Boost::default().helpers(Instant::now(), 0, 0), 0);
+        assert_eq!(Boost::default().helpers(Instant::now(), 0, 0, 0), 0);
+        // The stream alone brings twice what the film takes, or not quite.
+        let each = |n: usize| (n as u64 + 1) * 2 * MB;
+        assert_eq!(film(MB - MB / 10, &each).1, 0);
+        assert_eq!(film(MB + MB / 4, &each).0, 3);
+    }
+
+    /// What was found out about the line outlives a jump: one that holds the
+    /// film up by itself is not shared out again each time.
+    #[test]
+    fn helpers_that_brought_nothing_stay_away_after_a_jump() {
+        let now = Instant::now();
+        let found = Boost {
+            allowed: 1,
+            settled: Some(now),
+            since: Some((now, 7)),
+            before: 3.,
+        };
+        let soon = found.again(now + Duration::from_secs(5));
+        assert_eq!(
+            (soon.allowed, soon.settled, soon.since),
+            (1, Some(now), None)
+        );
+        let late = found.again(now + HELP_KNOWN);
+        assert_eq!((late.allowed, late.settled), (0, None));
+        let untold = Boost {
+            settled: None,
+            ..found
+        };
+        assert_eq!(untold.again(now).allowed, 0);
     }
 
     /// Regression: a link that led to a notice after a while gave its bytes

@@ -176,7 +176,31 @@ fn whole(base: &str, n: usize, kind: &str) -> Value {
 fn has_sources() -> bool {
     std::env::var_os("VEYLO_BENCH_SOURCES").is_some()
 }
+/// Where the films are, if it is somewhere else (VEYLO_BENCH_FILMS, as `http://127.0.0.1:18471`: the server of
+/// `examples/waits.rs`, which is far away): three that play, however many are offered, each of so many gigabytes.
+fn films() -> Option<(String, f64)> {
+    let its = std::env::var("VEYLO_BENCH_FILMS").ok()?;
+    let (at, size) = its.split_once(',').unwrap_or((&its, "4.7"));
+    Some((at.to_owned(), size.parse().ok()?))
+}
 fn sources(base: &str, n: usize) -> Value {
+    if let Some((at, size)) = films() {
+        let name = title(n).replace(' ', ".");
+        let streams = [
+            "1080p.WEB-DL.H264.AAC.ITA",
+            "1080p.WEBRip.H264.ITA",
+            "1080p.HDTV.H264",
+        ];
+        let streams = streams.iter().enumerate().map(|(i, rest)| {
+            json!({
+                "name": format!("Bench\n{i}"),
+                "title": format!("{name}.{}.{rest}\n👤 {} 💾 {size} GB", 1980 + n * 13 % 46, 90 - i),
+                "url": format!("{at}/{i}/film.mkv"),
+                "behaviorHints": { "videoSize": (size * 1e9) as u64, "filename": format!("{name}.{rest}.mkv") },
+            })
+        });
+        return json!({ "streams": streams.collect::<Vec<_>>() });
+    }
     let its = [
         ("2160p", "BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos", 68.2),
         ("2160p", "WEB-DL.DV.HDR.H265.DDP5.1.Atmos.ITA.ENG", 24.1),

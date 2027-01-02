@@ -59,6 +59,22 @@ const MOST_LOADED: u64 = 96 << 20;
 /// The film as a maker of stills needs it; see [`crate::engine::PlayerHandle::still_source`].
 #[derive(Clone)]
 pub struct StillSource(Arc<Film>);
+
+/// A bar tells no more places apart than this, and nobody misses more seconds than that.
+const PLACES: f64 = 600.;
+const MISSED: f64 = 8.;
+/// [`StillSource::about`].
+fn about(times: &[f64], secs: f64, length: f64, good: impl Fn(f64) -> bool) -> Option<f64> {
+    let far = (length / PLACES).min(MISSED);
+    if !(far > 0. && secs.is_finite()) {
+        return None;
+    }
+    let from = times.partition_point(|t| *t < secs - far);
+    let to = times.partition_point(|t| *t <= secs + far / 2.).max(from);
+    let away = |t: f64| if t > secs { (t - secs) * 2. } else { secs - t };
+    let there = times[from..to].iter().copied().filter(|t| good(*t));
+    there.min_by(|a, b| away(*a).total_cmp(&away(*b)))
+}
 struct Film {
     track: VideoTrackInfo,
     keys: Arc<KeyIndex>,
@@ -106,6 +122,13 @@ impl StillSource {
     pub fn before(&self, secs: f64) -> usize {
         let after = self.times().partition_point(|t| *t <= secs + 0.001);
         after.saturating_sub(1)
+    }
+    /// The key picture nearest to `secs`, for somebody who only meant somewhere there: a film goes
+    /// on from one at once, and from a place between two only once all from the one before it has
+    /// come and was decoded. No further away than a bar tells from this place, and rather before it
+    /// than after; only one that is `good`.
+    pub fn about(&self, secs: f64, length: f64, good: impl Fn(f64) -> bool) -> Option<f64> {
+        about(self.times(), secs, length, good)
     }
     /// Makes one still by itself, `width` columns or so, on the caller's thread, which waits for
     /// it. The film may be closed by then: what it still has at hand is used, the rest is read.
@@ -827,6 +850,24 @@ mod tests {
     use crate::io::test_server::{ServerOptions, TestServer};
     use crate::io::HttpConfig;
     use crate::TrackKind;
+
+    #[test]
+    fn a_place_on_the_bar_is_the_key_picture_near_it() {
+        let times: Vec<f64> = (0..1440).map(|i| f64::from(i) * 5.).collect();
+        let any = |_: f64| true;
+        // Two hours: eight seconds before it, four after.
+        assert_eq!(about(&times, 3604., 7200., any), Some(3605.));
+        assert_eq!(about(&times, 3603., 7200., any), Some(3600.));
+        assert_eq!(about(&times, 3603., 7200., |t| t != 3600.), Some(3605.));
+        assert_eq!(about(&times, 3600.5, 7200., |t| t != 3600.), Some(3595.));
+        assert_eq!(about(&times, 3602., 7200., |_| false), None);
+        // A clip is told apart better, and a stream without an end not at all.
+        assert_eq!(about(&times, 32.4, 90., any), None);
+        assert_eq!(about(&times, 30.1, 90., any), Some(30.));
+        assert_eq!(about(&times, 30., 0., any), None);
+        assert_eq!(about(&times, f64::NAN, 7200., any), None);
+        assert_eq!(about(&[], 30., 7200., any), None);
+    }
 
     /// Ten seconds in steps of light, one a second, each beginning with a key picture; with sound.
     fn steps(name: &str, video: &[&str]) -> Option<PathBuf> {

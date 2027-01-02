@@ -47,3 +47,29 @@ to 3 million instructions.
 (Of the memory about 85 MB are the graphics driver's here. The pictures of a television's Home come one frame later
 than in 0.49.0: they go to the graphics bit by bit now, so that nothing that moves stands still for them. First frames
 waver by ten milliseconds from one run to the next.)
+
+## Waiting for a film
+
+`crates/veylo-player/examples/waits.rs`, since 0.52.0: a 4K HDR film of 24 Mbit/s (Matroska, its index at the end) from
+a server 60 ms away whose connections begin slowly, as real ones do; with its sound, until the picture moves. The same
+Apple M1, its own video decoder.
+
+| | Play | One gone on with | A press on the bar | 10 s on |
+|---|---|---|---|---|
+| **50 Mbit/s** 0.51.0 | 3.0 s | 4.9 s | 3.2 s | 3.5 s |
+| 0.52.0 | **2.7 s** | **3.6 s** | **2.3 s** | 3.3 s |
+| **80 Mbit/s** 0.51.0 | 2.2 s | 3.6 s | 2.2 s | 1.2 s |
+| 0.52.0 | **1.6 s** | **2.2 s** | **1.2 s** | 1.0 s |
+| **200 Mbit/s** 0.51.0 | 1.5 s | 2.4 s | 1.4 s | 0.4 s |
+| 0.52.0 | **1.1 s** | **1.3 s** | **0.9 s** | 0.4 s |
+
+Over a line that is slower than the film (20 and 28 Mbit/s) nothing changes: what comes is waited for as long as before.
+None of them stood still again on the way.
+
+In the app, from a source that was found to a picture that moves, on a real line and from real servers, three 4K films
+twice each, both versions in turn: **2.4 s before, 1.1 s now**. With a 1080p film of 6 Mbit/s over the made-up line of
+80 Mbit/s, from the press on Play, the choice among three sources included: 1.36 s before, 0.75 s now.
+
+On an LG CX the same 4K film moved 1.7 to 2.0 s after Play before, and 1.5 to 1.6 s with a part of this, of which 0.8 s
+are the set's own. Its interface came at fifty frames a second through all pages, 12 and 17 of 1,130 of them late, each
+3 to 7 ms of work.

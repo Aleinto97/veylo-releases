@@ -195,6 +195,10 @@ impl Lights {
     }
     /// The film came this far. It never goes back: another source tried goes on from here.
     pub fn at(&mut self, step: Step) {
+        #[cfg(feature = "bench")]
+        if step > self.step {
+            crate::bench::note(&format!("{step:?}"));
+        }
         self.step = self.step.max(step);
     }
     pub fn say(&mut self, line: String) {
@@ -223,6 +227,8 @@ impl Lights {
     pub fn open(&mut self, film: bool) {
         if self.going.is_none() {
             self.going = Some((film, 0.));
+            #[cfg(feature = "bench")]
+            crate::bench::note(if film { "Moves" } else { "Over" });
             if film {
                 self.at(Step::Shown);
                 // A line that only just came stays: what the film is says more than a wish.

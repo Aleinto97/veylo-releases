@@ -85,17 +85,23 @@ fn films() -> (u16, Arc<AtomicUsize>) {
         }
         let number = |i: usize| p[i].parse::<u64>().unwrap();
         let (total, kbit) = (number(3) * 1_000_000, number(5));
-        let range = request.split("bytes=0-").nth(1).unwrap_or("0");
-        let end = range.lines().next().unwrap().trim().parse::<usize>();
+        let range = request.split("bytes=").nth(1).unwrap_or("0-0");
+        let range = range
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .split_once('-')
+            .unwrap();
+        let [from, end] = [range.0, range.1].map(|n| n.parse::<usize>().unwrap_or(0));
         let mut body = mkv(p[2], number(4) as f64, p[6].starts_with("hd"));
-        if end == Ok(0) {
-            body.truncate(1);
-        } else if kbit > 0 {
-            body.resize(end.map_or(1, |e| e + 1), 0);
+        if kbit > 0 || body.len() <= from {
+            body.resize(end.max(from) + 1, 0);
         }
+        let body = body.split_off(from);
         let head = format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len() - 1,
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes {from}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            from + body.len() - 1,
             body.len()
         );
         let _ = stream.write_all(head.as_bytes());
@@ -524,8 +530,8 @@ fn debrid() -> (u16, Arc<Mutex<Vec<String>>>) {
             let _ = stream.write_all(&answer("200 OK", "video/mp4", &[0; 9000]));
             return;
         }
-        let head = !request.to_lowercase().contains("range: bytes=0-0");
-        if !head {
+        let checks = request.to_lowercase().contains("range: bytes=0-32767\r");
+        if checks {
             log.lock().unwrap().push(p[4].to_owned());
         }
         let late = u64::from(p[4].contains("LATE")) * 240;
@@ -542,8 +548,8 @@ fn debrid() -> (u16, Arc<Mutex<Vec<String>>>) {
         }
         let total = p[3].parse::<u64>().unwrap() * 1_000_000;
         let mut body = mkv(p[2], 7200., p[4].contains("1080p"));
-        if !head {
-            body.truncate(1);
+        if checks {
+            body.truncate(32768);
         }
         let head = format!(
             "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

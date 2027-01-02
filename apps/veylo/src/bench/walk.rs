@@ -6,19 +6,26 @@
 //! - `press=<words>`, `over=<words>`: what has these words on it (`#2` after them: the second such), pressed or pointed at
 //! - `at=<x>,<y>`, `to=<x>,<y>`: a place, in pixels, pressed or pointed at
 //! - `key=<name>*<times>`, `write=<text>`, `wheel=<points down>`, `side=<points to the right>`
+//! - `drag=<x>,<y>,<x>,<y>*<frames>`: a finger that goes from one place to the other, and lets go there
+//! - `size=<wide>x<high>`: the window (or the phone, held on its side) has another size from now on
 //! - `wait=<frames>`, `rest` (until nothing is on its way), `shot=<name>`
 //! - `film=<name>*<frames>`: every frame of the next step is kept, and so many after it (as the first word: from the
 //!   start of the app on, with a `wait` after it)
 //! - `play`: the film beside the pictures; `words`: all there is to read now
+//! - `moves=<words>`: presses what has these words on it, and waits until a film moves: when it came to what on the way
 //!
 //! At its end it names every line that was shown in English while the app speaks Italian.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::time::Instant;
 
-use egui::{Key, Pos2, Rect, Shape};
+use egui::{Key, Pos2, Rect, Shape, TouchPhase};
 
-use super::{click, presses, tap, wheel, writes, Form, Input, Run, OPEN};
+use super::{click, presses, tap, wheel, writes, Form, Input, Run, NOTES, OPEN};
+
+/// How large a window may be made here.
+pub const MOST: [u32; 2] = [2560, 2400];
 
 /// What is done in each frame.
 type Hand = Box<dyn FnMut(usize, &mut Input)>;
@@ -100,7 +107,7 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
         let film = filmed.take();
         let after = film.as_ref().map_or(0, |(_, after)| *after);
         for frame in 0..frames + after {
-            let (_, own) = run.form.size();
+            let (_, own) = run.size;
             run.input.set_scale(own * run.stage.ctx().zoom_factor());
             hand(frame, &mut run.input);
             run.step(None);
@@ -133,6 +140,39 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
             "to" => {
                 let at = pair(words)?;
                 act(run, 30, Box::new(move |_, input| input.point(at)));
+            }
+            "drag" => {
+                let (places, many) = times(words)?;
+                let (from, to) = places
+                    .match_indices(',')
+                    .nth(1)
+                    .map(|(at, _)| places.split_at(at))
+                    .ok_or("x,y,x,y")?;
+                let (from, to) = (pair(from)?, pair(&to[1..])?);
+                let many = many.max(2);
+                let hand = move |frame: usize, input: &mut Input| {
+                    let part = (frame as f32 / (many - 1) as f32).min(1.);
+                    let at = [0, 1].map(|i| from[i] + (to[i] - from[i]) * part);
+                    let phase = match frame {
+                        0 => TouchPhase::Start,
+                        _ if frame < many => TouchPhase::Move,
+                        _ if frame == many => TouchPhase::End,
+                        _ => return,
+                    };
+                    input.touch(98, phase, at, None);
+                };
+                act(run, many + 1, Box::new(hand));
+            }
+            "size" => {
+                let (wide, high) = words.split_once('x').ok_or("<wide>x<high>")?;
+                let number = |its: &str| its.parse::<u32>().map_err(|why| why.to_string());
+                let size = [number(wide)?, number(high)?];
+                if (0..2).any(|i| size[i] < 64 || size[i] > MOST[i]) {
+                    return Err(format!("no more than {MOST:?}"));
+                }
+                run.size.0 = size;
+                run.stage.ctx().request_repaint();
+                run.settle(2.5);
             }
             "key" => {
                 let (name, many) = times(words)?;
@@ -171,6 +211,34 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
                 (0..240).for_each(|_| _ = run.step(None));
             }
             "shot" => run.shoot(&folder, words),
+            "moves" => {
+                let (at, pressed) = (on(words)?, Instant::now());
+                NOTES.lock().unwrap().clear();
+                let mut hand: Hand = match form {
+                    Form::Phone => Box::new(tap(at)),
+                    _ => Box::new(click(at)),
+                };
+                let (_, own) = run.size;
+                let is_there = || {
+                    let notes = NOTES.lock().unwrap();
+                    notes
+                        .iter()
+                        .any(|(_, what)| matches!(what.as_str(), "Moves" | "Over"))
+                };
+                let mut frame = 0;
+                while !is_there() && pressed.elapsed().as_secs() < 30 {
+                    run.input.set_scale(own * run.stage.ctx().zoom_factor());
+                    hand(frame, &mut run.input);
+                    run.step(None);
+                    frame += 1;
+                }
+                let notes = NOTES.lock().unwrap();
+                let notes = notes.iter().map(|(when, what)| {
+                    let ms = when.saturating_duration_since(pressed).as_millis();
+                    format!("{what} {ms}")
+                });
+                println!("{}", notes.collect::<Vec<_>>().join(", "));
+            }
             "film" => {
                 let (name, many) = times(words)?;
                 filmed.replace(Some((name.to_owned(), many)));

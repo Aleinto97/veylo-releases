@@ -293,22 +293,22 @@ pub(super) struct Peek {
 impl Frames {
     /// The film's stills, once somebody wants them.
     fn stills(&mut self, source: Option<&StillSource>, ctx: &egui::Context) -> bool {
-        if !std::mem::replace(&mut self.asked, true) {
+        // (A film's index may come after its first picture.)
+        if let (Some(source), false) = (source, self.asked) {
+            self.asked = true;
             let ctx = ctx.clone();
-            self.stills = source.map(|source| {
-                let wish = Wish {
-                    width: WIDTH,
-                    keep: KEPT,
-                    make: Box::new(Still::of),
-                    ready: Box::new(move || ctx.request_repaint()),
-                    pack: Some(Pack {
-                        pack: Box::new(Still::pack),
-                        unpack: Box::new(Still::unpack),
-                        most: if crate::is_tv() { PACKED_TV } else { PACKED },
-                    }),
-                };
-                Stills::new(source, wish)
-            });
+            let wish = Wish {
+                width: WIDTH,
+                keep: KEPT,
+                make: Box::new(Still::of),
+                ready: Box::new(move || ctx.request_repaint()),
+                pack: Some(Pack {
+                    pack: Box::new(Still::pack),
+                    unpack: Box::new(Still::unpack),
+                    most: if crate::is_tv() { PACKED_TV } else { PACKED },
+                }),
+            };
+            self.stills = Some(Stills::new(source, wish));
         }
         self.stills.as_ref().is_some_and(|s| !s.hopeless())
     }

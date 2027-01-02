@@ -1030,13 +1030,25 @@ pub(super) fn seek_bar(
     }
     if known {
         // Keyboard focus shows the time at the handle, so remote steps read.
-        if let Some(h) = hover_f.or(scrub).or(focus.then_some(f)) {
-            let hx = x0 + span * h;
+        let at = hover_f.or(scrub).or(focus.then_some(f)).map(|h| {
             let secs = if hover_f.is_none() && scrub.is_none() {
                 gone.unwrap_or(pos)
             } else {
                 f64::from(h) * dur
             };
+            (h, secs)
+        });
+        // It comes and goes in a moment, and goes where it was last.
+        let bubble = id.with("bubble");
+        let time = ui.style().animation_time.min(0.1);
+        let there = ui.ctx().animate_bool_with_time(bubble, at.is_some(), time);
+        let t = t * there;
+        if let Some(at) = at {
+            ui.data_mut(|d| d.insert_temp(bubble, at));
+        }
+        let last = || ui.data(|d| d.get_temp::<(f32, f64)>(bubble));
+        if let Some((h, secs)) = at.or_else(|| last().filter(|_| there > 0.01)) {
+            let hx = x0 + span * h;
             let (text, font) = (clock(secs, long), strong(12. * u));
             let size = figures(p, &text, &font).1;
             // Inside a chapter the bubble names it over the time.
@@ -1049,7 +1061,7 @@ pub(super) fn seek_bar(
             let name_h = name.as_ref().map_or(0., |g| g.size().y + 2. * u);
             let inner = name.as_ref().map_or(size.x, |g| g.size().x.max(size.x));
             // The picture there, where a pointer or a finger points; the keys go by the time.
-            let pointed = hover_f.is_some() || scrub.is_some();
+            let pointed = hover_f.is_some() || scrub.is_some() || at.is_none() && !focus;
             let still = pointed.then(|| peek(secs)).flatten().map(|it| {
                 let w = 236. * u * (it.aspect / 1.778).clamp(0.6, 1.15).sqrt();
                 (it.still, egui::vec2(w, w / it.aspect))

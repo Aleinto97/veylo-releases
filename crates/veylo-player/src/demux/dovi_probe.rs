@@ -39,7 +39,18 @@ impl DoviProbe {
     /// profile; then a demuxer whose track carries the profile of the
     /// first video packet's RPU (when it has one; profiles 5 and 8, the
     /// single-layer ones).
-    pub fn wrap(mut inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+    pub fn wrap(inner: Box<dyn Demuxer>) -> Box<dyn Demuxer> {
+        Self::wrap_at(inner, 0.0, || ())
+    }
+
+    /// The same for a film that is gone on with `at` so many seconds: the
+    /// packet looked at is the one there, which is needed anyway. `reads_on`
+    /// is told when the source was sought.
+    pub fn wrap_at(
+        mut inner: Box<dyn Demuxer>,
+        at: f64,
+        reads_on: impl FnOnce(),
+    ) -> Box<dyn Demuxer> {
         let Some(track) = inner.info().video.as_ref() else {
             return inner;
         };
@@ -47,6 +58,15 @@ impl DoviProbe {
             return inner;
         }
         let (track_id, nal_length_size) = (track.track_id, track.nal_length_size);
+        let length = inner.info().duration_secs;
+        let within = at > 0.0 && (length <= 0.0 || at < length);
+        if within && !inner.is_live() && inner.begins_at() <= 0.0 {
+            match inner.seek(at) {
+                Ok(()) => reads_on(),
+                // (The player is told when it goes there itself.)
+                Err(_) => _ = inner.seek(0.0),
+            }
+        }
         let mut buffered = VecDeque::new();
         let mut error = None;
         let mut profile = None;
@@ -102,6 +122,10 @@ impl Demuxer for DoviProbe {
 
     fn line_index(&self) -> Option<std::sync::Arc<dyn crate::LineIndex>> {
         self.inner.line_index()
+    }
+
+    fn index_later(&self) -> Option<crate::IndexLater> {
+        self.inner.index_later()
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {

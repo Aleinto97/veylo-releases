@@ -304,6 +304,17 @@ fn open_format(
     format: ContainerFormat,
     access: Access,
 ) -> Result<Box<dyn Demuxer>> {
+    open_format_beside(reader, format, access, None)
+}
+
+/// The same for a film that is played from its beginning, whose index may be
+/// read `beside` it meanwhile.
+fn open_format_beside(
+    reader: Box<dyn ReadSeek>,
+    format: ContainerFormat,
+    access: Access,
+    beside: Option<mkv::Beside>,
+) -> Result<Box<dyn Demuxer>> {
     // Without an index at its front such a source is sought by reading on.
     let sought = |d: Box<dyn Demuxer>| match access {
         Access::Anywhere => d,
@@ -312,7 +323,7 @@ fn open_format(
     match format {
         ContainerFormat::Mp4 => Ok(Box::new(mp4::Mp4Demuxer::open_with(reader, access)?)),
         ContainerFormat::Matroska => {
-            let d = mkv::MkvDemuxer::open_with(reader, access)?;
+            let d = mkv::MkvDemuxer::open_from_the_start(reader, access, beside)?;
             Ok(if d.has_index() {
                 Box::new(d)
             } else {
@@ -395,6 +406,7 @@ pub(crate) fn open_http(
     let origin =
         veylo_base::url::Url::parse(url).map_err(|_| PlayerError::Network("invalid URL".into()))?;
     let kept = config.clone();
+    let goes_on = config.goes_on;
     match open_http_source(url, config)? {
         HttpSource::Ranged(mut reader) => {
             let stats = reader.stats_handle();
@@ -409,7 +421,15 @@ pub(crate) fn open_http(
                     drop(reader);
                     open_manifest(format, found, &origin, &kept, &text)
                 }
-                _ => Ok((open_format(reader, format, Access::Anywhere)?, Some(stats))),
+                _ => {
+                    let beside = goes_on.then(|| {
+                        let (reader, notes) = stats.side_reader(false);
+                        let expect = Box::new(move |bytes| notes.expect(bytes)) as Box<_>;
+                        (Box::new(reader) as Box<dyn ReadSeek>, expect)
+                    });
+                    let film = open_format_beside(reader, format, Access::Anywhere, beside)?;
+                    Ok((film, Some(stats)))
+                }
             }
         }
         HttpSource::Sequential(mut reader) => {

@@ -374,6 +374,16 @@ pub trait LineIndex: Send + Sync {
     ) -> Result<Vec<Packet>>;
 }
 
+/// What a film's index tells, where that came only after the film was opened
+/// ([`Demuxer::index_later`]).
+pub struct Indexed {
+    pub keys: Option<demux::keys::KeyIndex>,
+    pub spoken: Option<Spoken>,
+    pub lines: Option<std::sync::Arc<dyn LineIndex>>,
+}
+/// Gives it once it is here; asked from time to time, and once more at most after that.
+pub type IndexLater = Box<dyn Fn() -> Option<Indexed> + Send + Sync>;
+
 /// One container chapter (Matroska Chapters, MP4 Nero `chpl`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterInfo {
@@ -733,6 +743,11 @@ pub trait Demuxer: Send {
     }
     /// Where those lines are, to read some of them beside the film.
     fn line_index(&self) -> Option<std::sync::Arc<dyn LineIndex>> {
+        None
+    }
+    /// The last three of a file that is played from its beginning while its index is still on its
+    /// way: until it is here they say nothing, and this tells when.
+    fn index_later(&self) -> Option<IndexLater> {
         None
     }
     /// A live stream still going on: opened again, its times start anew.

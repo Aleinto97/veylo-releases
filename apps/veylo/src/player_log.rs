@@ -15,6 +15,8 @@ struct PlayerLog {
     /// Up to this level, and `chatty` for the parts of the LG player a test build listens to.
     most: Level,
     chatty: Level,
+    /// Every part of it is as chatty.
+    whole: bool,
     /// How often each line of code spoke; none is counted where every line is wanted.
     said: Option<Mutex<HashMap<(String, u32), u32>>>,
     began: Instant,
@@ -24,8 +26,13 @@ struct PlayerLog {
 /// there is to go by, to its notes too.
 pub fn listen() {
     static LOG: OnceLock<PlayerLog> = OnceLock::new();
-    let log =
-        LOG.get_or_init(|| PlayerLog::new(cfg!(feature = "webos"), cfg!(feature = "webos-dev")));
+    // (The benchmark hears it all if somebody asks: VEYLO_BENCH_TOLD.)
+    let told = cfg!(feature = "bench") && std::env::var_os("VEYLO_BENCH_TOLD").is_some();
+    let (notes, all) = (cfg!(feature = "webos"), cfg!(feature = "webos-dev"));
+    let log = LOG.get_or_init(|| PlayerLog {
+        whole: told,
+        ..PlayerLog::new(notes || told, all || told)
+    });
     log::listen(log, log.most.max(log.chatty));
 }
 
@@ -35,6 +42,7 @@ impl PlayerLog {
         Self {
             most,
             chatty: if all { Level::Trace } else { most },
+            whole: false,
             said: (!notes).then(Default::default),
             began: Instant::now(),
         }
@@ -52,7 +60,7 @@ impl PlayerLog {
     }
     fn hears(&self, part: &str, level: Level) -> bool {
         let heard = ["veylo_player::hwdec::starfish", "veylo_player::io"];
-        let most = match heard.iter().any(|of| part.starts_with(of)) {
+        let most = match self.whole || heard.iter().any(|of| part.starts_with(of)) {
             true => self.chatty,
             false => self.most,
         };

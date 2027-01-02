@@ -91,7 +91,7 @@ async fn probe_accepts_only_real_film_sized_sources() {
     let probe = |path: &str| {
         let url = format!("{}{path}", upstream.base);
         let p = &p;
-        async move { p.probe(&url, &json!({})).await.unwrap() }
+        async move { p.probe(&url, &json!({})).await.unwrap().verdict }
     };
     let film = probe("/film.mkv").await;
     assert_eq!(film["ok"], true);
@@ -140,8 +140,9 @@ async fn probe_drains_its_answer_so_the_connection_is_reused() {
     });
     let p = MediaProxy::new();
     for _ in 0..3 {
-        let v = p.probe(&url, &json!({})).await.unwrap();
-        assert_eq!(v["ok"], true, "{v}");
+        let checked = p.probe(&url, &json!({})).await.unwrap();
+        assert_eq!(checked.verdict["ok"], true, "{checked:?}");
+        assert_eq!(checked.head, b"\0", "how the film begins");
     }
     assert_eq!(accepted.load(SeqCst), 1);
 }
@@ -180,7 +181,8 @@ async fn a_checked_link_keeps_its_referer_but_no_secret_on_another_host() {
     let v = MediaProxy::new()
         .probe(&format!("{}/film", site.base), &headers)
         .await
-        .unwrap();
+        .unwrap()
+        .verdict;
     assert_eq!(v["ok"], true, "{v}");
     let seen = seen.lock().unwrap();
     assert!(seen.contains("referer: https://site.example/") && seen.contains("player/1"));
@@ -209,10 +211,13 @@ async fn a_browsers_own_headers_are_left_out() {
     let v = MediaProxy::new()
         .probe(&format!("{}/film", site.base), &headers)
         .await
-        .unwrap();
+        .unwrap()
+        .verdict;
     assert_eq!(v["ok"], true, "{v}");
     let seen = seen.lock().unwrap();
-    assert!(seen.contains("referer: https://site.example/") && seen.contains("range: bytes=0-0\r"));
+    assert!(
+        seen.contains("referer: https://site.example/") && seen.contains("range: bytes=0-32767\r")
+    );
     for other in ["evil", "gzip", "keep-alive", "bytes=0-\r"] {
         assert!(!seen.contains(other), "{other}: {seen}");
     }

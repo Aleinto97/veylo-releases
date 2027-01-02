@@ -35,7 +35,11 @@ use std::path::Path;
 use std::sync::Arc;
 use veylo_base::{inflate, log};
 
-use super::keys::{KeyFile, KeyIndex};
+mod index;
+pub(crate) use index::Beside;
+use index::{Cues, Later, Told};
+
+use super::keys::KeyIndex;
 use super::{
     avcc_nal_length_size, capped_len, chapters_from, dovi_base, dovi_profile, flac_streaminfo,
     h273_matrix, h273_transfer, hvcc_nal_length_size, is_eof, make_aac_config, reduce_ratio,
@@ -43,8 +47,8 @@ use super::{
 };
 use crate::swdec::vc1;
 use crate::{
-    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, Line, LineIndex,
-    LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken,
+    AudioCodec, AudioTrackInfo, ChapterInfo, ColorRange, Demuxer, HdrMetadata, IndexLater,
+    LineIndex, LinesWanted, MediaInfo, Packet, PcmFormat, PlayerError, ReadSeek, Result, Spoken,
     SubtitleCodec, SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
 };
 
@@ -1240,7 +1244,9 @@ pub struct MkvDemuxer {
     audio_choices: Vec<Selected>,
     /// Every text subtitle track, in `info.subtitle_tracks` order.
     subtitle_choices: Vec<Selected>,
-    cues: Arc<Vec<CueEntry>>,
+    cues: Cues,
+    /// That index is still on its way, and where it stands in the file.
+    later: Option<(Arc<Later>, u64)>,
     scan: Option<ScanIndex>,
     /// Size above which an uncued file is bisected rather than indexed.
     exact_scan_max: u64,
@@ -1423,7 +1429,18 @@ impl MkvDemuxer {
 
     /// [`MkvDemuxer::open_reader`] of a source that may not be readable from
     /// everywhere.
-    pub(crate) fn open_with(mut reader: Box<dyn ReadSeek>, access: Access) -> Result<Self> {
+    pub(crate) fn open_with(reader: Box<dyn ReadSeek>, access: Access) -> Result<Self> {
+        Self::open_from_the_start(reader, access, None)
+    }
+
+    /// [`MkvDemuxer::open_with`] of a film that will be played from its
+    /// beginning: what may be read `beside` it (its index, from its end) is
+    /// not waited for.
+    pub(crate) fn open_from_the_start(
+        mut reader: Box<dyn ReadSeek>,
+        access: Access,
+        beside: Option<Beside>,
+    ) -> Result<Self> {
         let len = access.length(&mut *reader)?;
         let mut rd = Reader {
             r: BufReader::with_capacity(READ_BUFFER, reader),
@@ -1509,6 +1526,7 @@ impl MkvDemuxer {
         }
 
         // Follow SeekHead for elements stored after the first cluster.
+        let mut cues_later = None;
         for (id, at) in seeks {
             let slot = match id {
                 INFO => &mut info_body,
@@ -1525,6 +1543,10 @@ impl MkvDemuxer {
             // would be loaded for what stands behind it.)
             let behind = access != Access::Anywhere && first_cluster.is_some_and(|c| at > c);
             if slot.is_some() || at >= segment_end || behind {
+                continue;
+            }
+            if id == CUES && beside.is_some() && first_cluster.is_some_and(|c| at > c) {
+                cues_later.get_or_insert(at);
                 continue;
             }
             rd.seek(at)?;
@@ -1677,6 +1699,7 @@ impl MkvDemuxer {
             audio_choices,
             subtitle_choices,
             cues: Arc::default(),
+            later: None,
             scan: None,
             exact_scan_max: EXACT_SCAN_MAX,
             pos: first_cluster,
@@ -1691,10 +1714,19 @@ impl MkvDemuxer {
                 .unwrap_or(0);
             if d.ticks_to_secs(first) > FAR_START_SECS {
                 d.body.origin = first;
-                for c in &mut cues {
-                    c.time = c.time.saturating_sub(first as u64);
-                }
             }
+        }
+        if let Some(at) = cues_later {
+            // (A film that begins far from nought, or does not say how long
+            // it is, needs its index to be told of.)
+            let plain = d.body.origin == 0 && stated.is_finite() && stated > 0.0;
+            match beside.filter(|_| plain) {
+                Some(beside) => d.later = Some((Later::read(beside, at, len, d.body), at)),
+                None => cues = index::cues_at(&mut d.rd, at, segment_start).unwrap_or_default(),
+            }
+        }
+        for c in &mut cues {
+            c.time = c.time.saturating_sub(d.body.origin as u64);
         }
         d.cues = Arc::new(cues);
         let start = d.ticks_to_secs(d.body.origin);
@@ -1770,7 +1802,30 @@ impl MkvDemuxer {
 
     /// Whether the file says where its pictures are.
     pub(crate) fn has_index(&self) -> bool {
-        !self.cues.is_empty()
+        !self.cues.is_empty() || self.later.is_some()
+    }
+
+    /// Waits for the index, if it is still on its way. One that did not come
+    /// is looked for where it stands, as if nobody had.
+    fn settle_index(&mut self) {
+        let Some((later, at)) = self.later.take() else {
+            return;
+        };
+        let start = self.body.segment_start;
+        self.cues = later.wait().unwrap_or_else(|| {
+            let cues = index::cues_at(&mut self.rd, at, start);
+            Arc::new(cues.unwrap_or_default())
+        });
+    }
+
+    /// What the file's header says, for what is made of its index.
+    fn told(&self) -> Told {
+        Told {
+            body: self.body,
+            video: self.video.clone(),
+            subtitle_tracks: self.info.subtitle_tracks.clone(),
+            subtitle_choices: self.subtitle_choices.clone(),
+        }
     }
 
     /// Reads the pictures of [`Keys`] alone, its header left unread.
@@ -1801,6 +1856,7 @@ impl MkvDemuxer {
             audio_choices: Vec::new(),
             subtitle_choices: Vec::new(),
             cues,
+            later: None,
             scan: None,
             exact_scan_max: 0,
             pos: body.first_cluster,
@@ -2489,56 +2545,23 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn key_index(&self) -> Option<KeyIndex> {
-        let video = self.video.clone()?;
-        let ours =
-            |c: &&CueEntry| u64::from(c.track) == video.number && i64::try_from(c.time).is_ok();
-        let mut cues: Vec<CueEntry> = self.cues.iter().filter(ours).copied().collect();
-        cues.dedup_by_key(|c| c.time);
-        let times = cues.iter().map(|c| self.ticks_to_secs(c.time as i64));
-        Some(KeyIndex {
-            times: times.collect(),
-            file: KeyFile::Matroska(Box::new(Keys {
-                video,
-                body: self.body,
-                cues,
-            })),
-        })
+        let is_here = self.later.is_none();
+        is_here.then(|| self.told().keys(&self.cues)).flatten()
     }
 
     fn spoken(&self) -> Option<Spoken> {
-        let known = |t: &SubtitleTrackInfo| self.cues.iter().any(|c| c.track == t.track_id);
-        if !self.info.subtitle_tracks.iter().any(known) {
-            return None;
-        }
-        let (cues, scale) = (Arc::clone(&self.cues), self.body.scale);
-        let secs = move |t: u64| Self::ticks_to_secs_with(scale, i64::try_from(t).unwrap_or(0));
-        Some(Arc::new(move |track| {
-            let ours = cues.iter().filter(|c| c.track == track);
-            let line = |c: &CueEntry| Line {
-                from: secs(c.time),
-                to: secs(c.time.saturating_add(c.lasts.into())),
-            };
-            ours.map(line).collect()
-        }))
+        self.told().spoken(&self.cues)
     }
 
     fn line_index(&self) -> Option<Arc<dyn LineIndex>> {
-        let codec = |s: &Selected| {
-            let all = self.info.subtitle_tracks.iter();
-            let info = all.clone().find(|t| u64::from(t.track_id) == s.number)?;
-            Some((s.clone(), info.codec.clone()))
-        };
-        let lines = Lines {
-            tracks: self.subtitle_choices.iter().filter_map(codec).collect(),
-            video: self
-                .video
-                .as_ref()
-                .and_then(|v| u32::try_from(v.number).ok()),
-            body: self.body,
-            cues: Arc::clone(&self.cues),
-        };
-        let known = |t: &SubtitleTrackInfo| lines.knows(t.track_id);
-        (self.info.subtitle_tracks.iter().any(known)).then(|| Arc::new(lines) as Arc<dyn LineIndex>)
+        self.told().lines(&self.cues)
+    }
+
+    fn index_later(&self) -> Option<IndexLater> {
+        let (later, told) = (Arc::clone(&self.later.as_ref()?.0), self.told());
+        Some(Box::new(move || {
+            Some(told.of(&later.now()?.unwrap_or_default()))
+        }))
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
@@ -2567,6 +2590,7 @@ impl Demuxer for MkvDemuxer {
             // (No need to look for the beginning.)
             (self.body.first_cluster, 0.0)
         } else {
+            self.settle_index();
             self.seek_point(target, target_secs)?
         };
         let cluster = if (self.body.segment_start..self.body.segment_end).contains(&cluster) {
@@ -3869,6 +3893,112 @@ pub(crate) mod tests {
         demux.seek(38.0).unwrap();
         let p = demux.next_packet().unwrap().unwrap();
         assert_eq!((p.kind, p.data[0]), (TrackKind::Video, 38));
+    }
+
+    /// [`uncued_file`] with its index behind everything else, as most
+    /// programs write it, and where that begins.
+    fn index_last(secs: u8, size: usize) -> (Vec<u8>, u64) {
+        let plain = uncued_file(secs, size);
+        let head = el(EBML, &text(DOC_TYPE, "matroska"));
+        let segment = elements(&plain).into_iter().find(|(id, _)| *id == SEGMENT);
+        let segment = segment.expect("a segment").1;
+        let seek_head = |at: u64| {
+            let seek = [
+                el(SEEK_ID, &CUES.to_be_bytes()),
+                el(SEEK_POSITION, &at.to_be_bytes()),
+            ];
+            el(SEEK_HEAD, &el(SEEK, &cat(&seek)))
+        };
+        let before = seek_head(0).len() as u64;
+        let (mut points, mut at, mut time) = (Vec::new(), before, 0);
+        for (id, body) in elements(segment) {
+            if id == CLUSTER {
+                let track = cat(&[uint(CUE_TRACK, 1), uint(CUE_CLUSTER_POSITION, at)]);
+                let point = [uint(CUE_TIME, time), el(CUE_TRACK_POSITIONS, &track)];
+                points.extend(el(CUE_POINT, &cat(&point)));
+                time += 1000;
+            }
+            at += el(id, body).len() as u64;
+        }
+        let cues = el(CUES, &points);
+        let body = cat(&[seek_head(at), segment.to_vec(), cues.clone()]);
+        let file = cat(&[head, el(SEGMENT, &body)]);
+        let begins = (file.len() - cues.len()) as u64;
+        (file, begins)
+    }
+
+    /// Who plays a film from its beginning does not wait for an index at its
+    /// end: that comes beside it, and a jump waits for it.
+    #[test]
+    fn a_film_is_played_while_its_index_is_on_its_way() {
+        use std::io::Cursor;
+        use std::sync::mpsc;
+        /// A server that says nothing until it is let, or fails then.
+        struct Slow(Cursor<Vec<u8>>, mpsc::Receiver<()>, bool);
+        impl Read for Slow {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.1.recv();
+                match self.2 {
+                    true => Err(ErrorKind::ConnectionReset.into()),
+                    false => self.0.read(into),
+                }
+            }
+        }
+        impl Seek for Slow {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let (file, index_at) = index_last(40, 30_000);
+        let plain = open_bytes(file.clone()).key_index().expect("an index");
+        assert_eq!(plain.times.len(), 40);
+        for fails in [false, true] {
+            let (let_it, is_let) = mpsc::channel();
+            let (told, expected) = mpsc::channel();
+            let slow = Slow(Cursor::new(file.clone()), is_let, fails);
+            let expect = Box::new(move |bytes| told.send(bytes).unwrap());
+            let (film, read) = counting_reader(file.clone());
+            let beside: Beside = (Box::new(slow), expect);
+            let mut demux =
+                MkvDemuxer::open_from_the_start(Box::new(film), Access::Anywhere, Some(beside))
+                    .unwrap();
+            assert!(
+                read.load(Ordering::Relaxed) < index_at,
+                "only its beginning"
+            );
+            assert!(demux.has_index() && (demux.info().duration_secs - 40.0).abs() < 1e-9);
+            assert_eq!(expected.recv().unwrap(), file.len() as u64 - index_at);
+            let later = demux.index_later().expect("it is on its way");
+            assert!(later().is_none() && demux.key_index().is_none());
+            // (The beginning is known.)
+            demux.seek(0.0).unwrap();
+            assert_eq!(demux.next_packet().unwrap().unwrap().data[0], 0);
+            drop(let_it);
+            demux.seek(30.0).unwrap();
+            assert_eq!(demux.next_packet().unwrap().unwrap().data[0], 30);
+            assert_eq!(demux.key_index().unwrap().times, plain.times);
+            assert!(demux.index_later().is_none());
+            let told = later().expect("it came, or it did not").keys;
+            let times = told.expect("there is a picture track").times;
+            assert_eq!(times.len(), if fails { 0 } else { 40 });
+        }
+        // Without a stated length the index says how long it is: then it is waited for.
+        let (silent, is_let) = mpsc::channel::<()>();
+        drop(silent);
+        let mut untold = file.clone();
+        let at = file
+            .windows(2)
+            .position(|w| *w == DURATION.to_be_bytes()[2..]);
+        untold[at.unwrap()] = 0x42;
+        let slow = Slow(Cursor::new(untold.clone()), is_let, false);
+        let beside: Beside = (Box::new(slow), Box::new(|_| {}));
+        let demux = MkvDemuxer::open_from_the_start(
+            Box::new(Cursor::new(untold)),
+            Access::Anywhere,
+            Some(beside),
+        );
+        let demux = demux.unwrap();
+        assert!(demux.index_later().is_none() && demux.info().duration_secs >= 39.0);
     }
 
     /// Embedded fonts and cover art are of no use to the player: opening

@@ -627,6 +627,8 @@ pub struct Session {
     subtitle_language: Option<String>,
     /// The preferred audio and subtitle languages were looked at (once per session).
     languages_applied: bool,
+    /// The sound alone was: the subtitles wait for the film's index.
+    sound_chosen: bool,
     /// Paused last frame: pausing writes progress at once.
     was_paused: bool,
     /// This session asked the engine for zero-copy pictures.
@@ -832,6 +834,7 @@ impl Session {
                 .or_else(|| Some(backend::DEFAULT_LANGUAGE.to_owned())),
             subtitle_language: online::preferred_language_key(),
             languages_applied: false,
+            sound_chosen: false,
             was_paused: false,
             dmabuf,
             moments: moments::Moments::begin(resume.max(0.)),
@@ -1527,7 +1530,17 @@ impl Session {
             return;
         }
         let Some(handle) = &self.handle else { return };
-        self.languages_applied = true;
+        // Which subtitles hold the foreign parts only is told by the film's index: where that is
+        // still on its way the sound is chosen now, and they are then.
+        let again = std::mem::replace(&mut self.sound_chosen, true);
+        self.languages_applied = !handle.index_on_its_way();
+        if !self.languages_applied {
+            // (A television draws nothing by itself while a film plays.)
+            ctx.request_repaint_after(Duration::from_millis(100));
+            if again {
+                return;
+            }
+        }
         let source = self.source.as_ref();
         let pref = source.and_then(|(m, _)| backend::track_pref(m));
         let pref = pref.unwrap_or_default();
@@ -1548,10 +1561,10 @@ impl Session {
             (None, Some(l)) => config::preferred_audio_track(&own, on, l),
             (None, None) => None,
         };
-        if let Some(id) = sound {
+        if let Some(id) = sound.filter(|_| !again) {
             let _ = handle.send(Cmd::SelectAudio(id));
         }
-        if s.using_external_subtitle {
+        if s.using_external_subtitle || !self.languages_applied {
             return;
         }
         if let Some(tag) = wanted {
@@ -1566,6 +1579,7 @@ impl Session {
             hears: self.audio_language.as_deref(),
             again: self.say_again,
             forced_file: false,
+            stills: None,
         };
         let mut subtitles = s.subtitle_tracks.clone();
         for t in &mut subtitles {
@@ -1731,6 +1745,7 @@ impl Session {
             hears: self.audio_language.as_deref(),
             again: self.say_again,
             forced_file: self.online.holds_forced(),
+            stills: handle.still_source(),
         };
         // The frames somebody may want next are made while the film plays.
         if self.seen && !s.buffering && !s.ended && !self.in_pip {
