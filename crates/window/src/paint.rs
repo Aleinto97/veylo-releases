@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::Arc;
 
-use egui::epaint::{ClippedPrimitive, ImageData, ImageDelta, Mesh, Primitive, Vertex};
+use egui::epaint::{Does, Drawing, ImageData, ImageDelta, Vertex};
 use egui::{
     ColorImage, PaintCallbackInfo, Rect, TextureFilter, TextureId, TextureOptions, TextureWrapMode,
     TexturesDelta,
@@ -32,7 +32,7 @@ pub trait Paint {
         &mut self,
         size: [u32; 2],
         pixels_per_point: f32,
-        all: &[ClippedPrimitive],
+        all: &Drawing,
         pictures: &mut TexturesDelta,
     );
     /// What was drawn, from the top.
@@ -180,7 +180,7 @@ impl Paint for Painter {
         &mut self,
         size: [u32; 2],
         pixels_per_point: f32,
-        all: &[ClippedPrimitive],
+        all: &Drawing,
         pictures: &mut TexturesDelta,
     ) {
         // SAFETY: as above.
@@ -191,40 +191,65 @@ impl Paint for Painter {
                 }
             }
             self.begin(size, pixels_per_point);
-            for one in all {
-                match &one.primitive {
-                    Primitive::Mesh(mesh) => {
-                        self.cut(size, pixels_per_point, one.clip_rect);
-                        self.mesh(mesh);
+            self.fill(all);
+            // (What is so already is not said again: every word to a driver costs time.)
+            let (mut part, mut picture) = (None, None);
+            for one in &all.calls {
+                match &one.does {
+                    Does::Triangles(id, its) => {
+                        let Some(known) = self.pictures.get(id) else {
+                            continue;
+                        };
+                        let cut = cut(size, pixels_per_point, one.clip_rect);
+                        if cut[2] <= cut[0] || cut[3] <= cut[1] {
+                            continue;
+                        }
+                        if part.replace(cut) != Some(cut) {
+                            self.cut(size, cut);
+                        }
+                        if picture.replace(*known) != Some(*known) {
+                            self.gl.bind_texture(is::TEXTURE_2D, *known);
+                        }
+                        self.gl.draw_elements(
+                            is::TRIANGLES,
+                            its.len() as i32,
+                            is::UNSIGNED_INT,
+                            (its.start * size_of::<u32>()) as *const c_void,
+                        );
                     }
-                    Primitive::Callback(callback) => {
+                    Does::Callback(callback) => {
                         if !callback.rect.is_positive() {
                             continue;
                         }
-                        self.cut(size, pixels_per_point, one.clip_rect);
+                        self.cut(size, cut(size, pixels_per_point, one.clip_rect));
                         let info = PaintCallbackInfo {
                             viewport: callback.rect,
                             clip_rect: one.clip_rect,
                             pixels_per_point,
                             screen_size_px: size,
                         };
-                        let part = info.viewport_in_pixels();
+                        let part_of = info.viewport_in_pixels();
                         self.gl.viewport(
-                            part.left_px,
-                            part.from_bottom_px,
-                            part.width_px,
-                            part.height_px,
+                            part_of.left_px,
+                            part_of.from_bottom_px,
+                            part_of.width_px,
+                            part_of.height_px,
                         );
                         if let Some(draw) = callback.callback.downcast_ref::<Callback>() {
                             (draw.0)(info, self);
                         }
                         // (Whatever they set.)
                         self.begin(size, pixels_per_point);
+                        (part, picture) = (None, None);
                     }
-                    Primitive::Clear(rect) => {
-                        self.cut(size, pixels_per_point, one.clip_rect.intersect(*rect));
+                    Does::Clear(rect) => {
+                        self.cut(
+                            size,
+                            cut(size, pixels_per_point, one.clip_rect.intersect(*rect)),
+                        );
                         self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
                         self.gl.clear(is::COLOR_BUFFER_BIT);
+                        part = None;
                     }
                 }
             }
@@ -315,8 +340,7 @@ impl Painter {
     ///
     /// # Safety
     /// The context is current.
-    unsafe fn cut(&self, [wide, high]: [u32; 2], pixels_per_point: f32, to: Rect) {
-        let [left, top, right, bottom] = cut([wide, high], pixels_per_point, to);
+    unsafe fn cut(&self, [_, high]: [u32; 2], [left, top, right, bottom]: [i32; 4]) {
         // SAFETY: the caller's. (It counts from below.)
         unsafe {
             self.gl.scissor(
@@ -327,40 +351,29 @@ impl Painter {
             );
         }
     }
+    /// All corners of a frame go there at once, and the order they are drawn in.
+    ///
     /// # Safety
-    /// The context is current.
-    unsafe fn mesh(&self, mesh: &Mesh) {
-        debug_assert!(mesh.is_valid());
-        let Some(picture) = self.pictures.get(&mesh.texture_id) else {
-            return;
-        };
-        let bytes = |many: usize, each: usize| (many * each) as isize;
+    /// The context is current, and its array bound.
+    unsafe fn fill(&self, all: &Drawing) {
+        debug_assert!(
+            (all.indices.iter()).all(|index| (*index as usize) < all.vertices.len()),
+            "every index is one of the corners"
+        );
+        let (corners, order) = (
+            size_of_val(&all.vertices[..]),
+            size_of_val(&all.indices[..]),
+        );
         // SAFETY: as many bytes as there are; a vertex lies as it was said to, and every index is one of them (that is
-        // what the interface makes a mesh of).
+        // what the interface makes triangles of).
         unsafe {
-            self.gl.bind_buffer(is::ARRAY_BUFFER, self.vertices);
-            let size = bytes(mesh.vertices.len(), size_of::<Vertex>());
-            self.gl.buffer_data(
-                is::ARRAY_BUFFER,
-                size,
-                mesh.vertices.as_ptr().cast(),
-                is::STREAM_DRAW,
-            );
-            self.gl.bind_buffer(is::ELEMENT_ARRAY_BUFFER, self.indices);
-            let size = bytes(mesh.indices.len(), size_of::<u32>());
-            self.gl.buffer_data(
-                is::ELEMENT_ARRAY_BUFFER,
-                size,
-                mesh.indices.as_ptr().cast(),
-                is::STREAM_DRAW,
-            );
-            self.gl.bind_texture(is::TEXTURE_2D, *picture);
-            self.gl.draw_elements(
-                is::TRIANGLES,
-                mesh.indices.len() as i32,
-                is::UNSIGNED_INT,
-                std::ptr::null(),
-            );
+            let gl = &self.gl;
+            let (from, how) = (all.vertices.as_ptr().cast(), is::STREAM_DRAW);
+            gl.bind_buffer(is::ARRAY_BUFFER, self.vertices);
+            gl.buffer_data(is::ARRAY_BUFFER, corners as isize, from, how);
+            gl.bind_buffer(is::ELEMENT_ARRAY_BUFFER, self.indices);
+            let from = all.indices.as_ptr().cast();
+            gl.buffer_data(is::ELEMENT_ARRAY_BUFFER, order as isize, from, how);
         }
     }
     /// A picture that is new, or a part of one that is there.
@@ -368,8 +381,7 @@ impl Painter {
     /// # Safety
     /// The context is current.
     unsafe fn set(&mut self, id: TextureId, change: &ImageDelta) {
-        let ImageData::Color(image) = &change.image;
-        let [wide, high] = image.resolution();
+        let [wide, high] = change.whole;
         if wide.max(high) > self.most || wide * high == 0 {
             veylo_base::log::warn!(
                 "a picture of {wide} x {high}: the graphics take none larger than {}",
@@ -377,8 +389,12 @@ impl Painter {
             );
             return;
         }
+        let (inside, what) = match &change.image {
+            ImageData::Color(_) => (is::RGBA8, is::RGBA),
+            ImageData::Cover(_) => (is::R8, is::RED),
+        };
         let gl = &self.gl;
-        // SAFETY: the caller's; as many bytes as the size says, four to a point.
+        // SAFETY: the caller's; as many bytes as the size says.
         unsafe {
             let picture = *self.pictures.entry(id).or_insert_with(|| {
                 let mut picture = 0;
@@ -387,41 +403,29 @@ impl Painter {
             });
             gl.active_texture(is::TEXTURE0);
             gl.bind_texture(is::TEXTURE_2D, picture);
-            for (which, how) in ways(&change.options) {
-                gl.texture_parameter(is::TEXTURE_2D, which, how);
-            }
             gl.pixel_store(is::UNPACK_ALIGNMENT, 1);
-            let (wide, high) = (wide as i32, high as i32);
-            let from = image.pixels().as_ptr().cast();
-            match change.pos {
-                Some([x, y]) => {
-                    let (what, kind) = (is::RGBA, is::UNSIGNED_BYTE);
-                    gl.texture_part(
-                        is::TEXTURE_2D,
-                        0,
-                        x as i32,
-                        y as i32,
-                        wide,
-                        high,
-                        what,
-                        kind,
-                        from,
-                    );
+            let (kind, from) = (is::UNSIGNED_BYTE, change.bytes().as_ptr().cast());
+            let size @ [_, lines] = change.size();
+            let is_whole = change.pos.is_none() && lines == high;
+            if change.pos.is_none() {
+                for (which, how) in ways(&change.options) {
+                    gl.texture_parameter(is::TEXTURE_2D, which, how);
                 }
-                None => {
-                    let (what, kind) = (is::RGBA, is::UNSIGNED_BYTE);
-                    gl.texture_image(
-                        is::TEXTURE_2D,
-                        0,
-                        is::RGBA8,
-                        wide,
-                        high,
-                        0,
-                        what,
-                        kind,
-                        from,
-                    );
+                if let ImageData::Cover(_) = change.image {
+                    // (White, and so much of it.)
+                    for part in 0..4 {
+                        let which = is::TEXTURE_SWIZZLE_R + part;
+                        gl.texture_parameter(is::TEXTURE_2D, which, is::RED as i32);
+                    }
                 }
+                let all = if is_whole { from } else { std::ptr::null() };
+                let [wide, high] = [wide, high].map(|side| side as i32);
+                gl.texture_image(is::TEXTURE_2D, 0, inside, wide, high, 0, what, kind, all);
+            }
+            if !is_whole {
+                let [x, y] = change.pos.unwrap_or_default().map(|side| side as i32);
+                let [wide, high] = size.map(|side| side as i32);
+                gl.texture_part(is::TEXTURE_2D, 0, x, y, wide, high, what, kind, from);
             }
             if change.options.mipmap_mode.is_some() {
                 gl.generate_mipmap(is::TEXTURE_2D);

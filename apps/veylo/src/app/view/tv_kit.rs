@@ -690,8 +690,7 @@ pub(in crate::app) fn episode_card(
     let scale = 1. + (CARD_GROWN - 1.) * ease_out(lift);
     let r = Rect::from_center_size(r.center(), r.size() * scale);
     let radius = CARD_CORNER * u;
-    shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
-    p.rect_filled(r, radius, SEAT);
+    art::seat(p, r, radius, (C::from_black_alpha(110), 18, 6), still);
     if let Some(tex) = still {
         art::cover(p, r, tex, radius.round() as u8);
     }

@@ -13,7 +13,7 @@ mod linux;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod paint;
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(all(target_os = "linux", not(target_abi = "eabi")), windows, test))]
 mod places;
 pub mod stage;
 #[cfg(any(target_os = "android", test))]

@@ -7,6 +7,8 @@ extern crate veylo_lang;
 mod addons;
 mod awake;
 mod backend;
+#[cfg(feature = "bench")]
+mod bench;
 mod brain;
 mod engine;
 mod gist;
@@ -173,6 +175,10 @@ pub fn run() {
         return;
     }
     veylo_player::pool::settle_the_allocator();
+    #[cfg(feature = "bench")]
+    if bench::asked(&args) {
+        return;
+    }
     // Before anything asks for the data folder.
     #[cfg(feature = "webos")]
     webos::prepare();
@@ -383,11 +389,9 @@ fn no_window() -> &'static str {
          maker of the graphics card (Intel, AMD or NVIDIA) usually fixes this."
     )
 }
-fn launch() {
-    if !ready() {
-        return;
-    }
-    let create: veylo_window::Create<'_> = Box::new(|cc| {
+/// Makes the app, once there is a window.
+fn made() -> veylo_window::Create<'static> {
+    Box::new(|cc| {
         gpu::profile::install(&cc.egui_ctx);
         // (Letters that the app's own typefaces lack are the system's.)
         cc.egui_ctx.set_other_fonts(egui::text::Others {
@@ -398,7 +402,13 @@ fn launch() {
         });
         let presenter = presenter::VideoPresenter::init(cc);
         Ok(picture_test::wrap(app::App::new(cc, presenter)))
-    });
+    })
+}
+fn launch() {
+    if !ready() {
+        return;
+    }
+    let create = made();
     #[cfg(feature = "webos")]
     if let Err(e) = webos::run(create) {
         start_failed(tr!("Veylo could not open its window."), Some(&e));

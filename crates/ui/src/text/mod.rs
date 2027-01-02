@@ -1,5 +1,6 @@
 //! Text: which typefaces there are, what is asked of a text, and how it lies when it is set.
 
+mod ahead;
 mod faces;
 mod laid;
 mod letters;

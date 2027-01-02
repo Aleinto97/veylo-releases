@@ -1,0 +1,364 @@
+//! A made-up world for the benchmark: four add-ons with twelve shelves, their posters and pages, all on this machine
+//! and the same each time. Nothing of it is anybody's film.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use veylo_base::json;
+use veylo_base::json::Value;
+use veylo_player::pictures::Picture;
+
+/// (Always the same one: what is kept on disk of a picture is known by its address.)
+pub const PORT: u16 = 18470;
+pub const ADDONS: usize = 4;
+const SHELVES: usize = 3;
+pub const TITLES: usize = 40;
+const SCENES: usize = 24;
+
+/// When somebody asked last, in milliseconds since [`began`], and how often.
+static LAST: AtomicU64 = AtomicU64::new(0);
+pub static ASKED: AtomicU64 = AtomicU64::new(0);
+fn began() -> Instant {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BEGAN.get_or_init(Instant::now)
+}
+/// For how many milliseconds nobody asked for anything.
+pub fn quiet_for() -> u64 {
+    (began().elapsed().as_millis() as u64).saturating_sub(LAST.load(Ordering::Relaxed))
+}
+
+const FIRST: [&str; 20] = [
+    "The Silent",
+    "Midnight",
+    "A Winter's",
+    "Return to the",
+    "Golden",
+    "The Last",
+    "Beyond the",
+    "Paper",
+    "Electric",
+    "The Cartographer's",
+    "Seven",
+    "Under the Copper",
+    "Lost",
+    "The Glass",
+    "Northern",
+    "A Brief",
+    "The Extraordinarily Long and Winding",
+    "Red",
+    "Ten Thousand",
+    "An Ordinary",
+];
+const SECOND: [&str; 21] = [
+    "Harbour",
+    "Orchard",
+    "Station",
+    "Lighthouse",
+    "Letters",
+    "Garden",
+    "Engine",
+    "Horizon",
+    "Kingdom",
+    "River",
+    "Parade",
+    "Constellation",
+    "Afternoon",
+    "Machine",
+    "Island",
+    "Promise",
+    "Theatre",
+    "Crossing",
+    "Winter",
+    "Architects of the Forgotten Shore",
+    "Signal",
+];
+const WORDS: [&str; 24] = [
+    "a",
+    "young",
+    "pilot",
+    "finds",
+    "the",
+    "map",
+    "of",
+    "city",
+    "that",
+    "nobody",
+    "remembers",
+    "and",
+    "has",
+    "one",
+    "night",
+    "to",
+    "bring",
+    "her",
+    "brother",
+    "home",
+    "before",
+    "winter",
+    "closes",
+    "harbour",
+];
+const GENRES: [&str; 8] = [
+    "Drama",
+    "Adventure",
+    "Comedy",
+    "Science Fiction",
+    "Thriller",
+    "Mystery",
+    "Family",
+    "Animation",
+];
+
+fn title(n: usize) -> String {
+    format!(
+        "{} {}",
+        FIRST[n * 7 % FIRST.len()],
+        SECOND[n * 5 % SECOND.len()]
+    )
+}
+fn about(n: usize) -> String {
+    let words: Vec<_> = (0..34)
+        .map(|i| WORDS[(n * 11 + i * i + i * 5) % WORDS.len()])
+        .collect();
+    let mut text = words.join(" ");
+    text[..1].make_ascii_uppercase();
+    text + "."
+}
+/// Which title of them all this is.
+fn number(addon: usize, shelf: usize, place: usize) -> usize {
+    (addon * SHELVES + shelf) * TITLES + place
+}
+fn kind(shelf: usize) -> &'static str {
+    ["movie", "series", "movie"][shelf % 3]
+}
+fn short(base: &str, n: usize, kind: &str) -> Value {
+    json!({
+        "id": format!("tt9{n:06}"),
+        "type": kind,
+        "name": title(n),
+        "poster": format!("{base}/poster/{n}.jpg"),
+        "background": format!("{base}/scene/{n}.jpg"),
+        "logo": format!("{base}/logo/{n}.png"),
+        "description": about(n),
+        "releaseInfo": format!("{}", 1980 + n * 13 % 46),
+        "imdbRating": format!("{}.{}", 5 + n % 4, n * 3 % 10),
+        "runtime": format!("{} min", 84 + n * 7 % 70),
+        "genres": [GENRES[n % 8], GENRES[(n * 3 + 1) % 8]],
+        "cast": [title(n + 1), title(n + 2), title(n + 3)],
+        "director": [title(n + 4)],
+    })
+}
+fn whole(base: &str, n: usize, kind: &str) -> Value {
+    let mut its = short(base, n, kind);
+    if kind == "series" {
+        let videos = (1..=3).flat_map(|season| (1..=8).map(move |episode| (season, episode)));
+        let videos = videos.map(|(season, episode)| {
+            json!({
+                "id": format!("tt9{n:06}:{season}:{episode}"),
+                "season": season,
+                "episode": episode,
+                "title": title(n + season * 8 + episode),
+                "overview": about(n + season * 8 + episode),
+                "released": format!("20{:02}-03-{:02}T00:00:00.000Z", 10 + season, episode),
+                "thumbnail": format!("{base}/scene/{}.jpg", n + episode),
+            })
+        });
+        its["videos"] = Value::Array(videos.collect());
+    }
+    its
+}
+fn manifest(addon: usize) -> Value {
+    let catalogs = (0..SHELVES).map(|shelf| {
+        json!({
+            "type": kind(shelf),
+            "id": format!("shelf{shelf}"),
+            "name": format!("{} {}", SECOND[addon * SHELVES + shelf], ["films", "series", "nights"][shelf]),
+        })
+    });
+    json!({
+        "id": format!("veylo.bench.{addon}"),
+        "version": "1.0.0",
+        "name": format!("Bench {addon}"),
+        "description": "A made-up world",
+        "resources": ["catalog", "meta"],
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt9"],
+        "catalogs": catalogs.collect::<Vec<_>>(),
+    })
+}
+
+/// Something like a poster: a sky of two colours, hills before it, a sun, and grain as film has.
+fn drawn(seed: usize, wide: usize, high: usize) -> Vec<u8> {
+    let part = |i: usize| ((seed * 2_654_435_761 + i * 40_503) % 997) as f32 / 997.;
+    let colour = |i: usize| [part(i), part(i + 1), part(i + 2)].map(|v| 30. + 200. * v);
+    let (above, below, hill, sun) = (colour(1), colour(5), colour(9), colour(13));
+    let (sun_at, large) = ([part(20), 0.15 + 0.3 * part(21)], 0.06 + 0.12 * part(22));
+    let (turns, lift) = (2. + 5. * part(23), 0.5 + 0.3 * part(24));
+    let its = Picture::drawn(wide, high, |x, y| {
+        let (u, v) = (x as f32 / wide as f32, y as f32 / high as f32);
+        let mut point: [f32; 3] = std::array::from_fn(|i| above[i] + (below[i] - above[i]) * v);
+        let far = ((u - sun_at[0]).powi(2) + ((v - sun_at[1]) * high as f32 / wide as f32).powi(2))
+            .sqrt();
+        if far < large {
+            point = sun;
+        }
+        for layer in 0..3 {
+            let edge = lift
+                + 0.13 * layer as f32
+                + 0.05 * (u * turns * (layer + 1) as f32 + part(30 + layer) * 6.).sin();
+            if v > edge {
+                point = hill.map(|v| v * (0.8 - 0.25 * layer as f32));
+            }
+        }
+        let grain = ((x * 7919 + y * 104_729 + x * y * 31) % 23) as f32 - 11.;
+        let [r, g, b] = point.map(|v| (v + grain).clamp(0., 255.) as u8);
+        [r, g, b, 255]
+    });
+    let bytes = its
+        .bytes
+        .chunks_exact(4)
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    Picture::new(wide, high, 3, bytes).map_or_else(Vec::new, |its| its.as_jpeg(86))
+}
+fn logo(seed: usize) -> Vec<u8> {
+    Picture::drawn(480, 160, |x, y| {
+        let bar = x * 9 / 480;
+        let is_on = x % 53 < 34 && y > 20 + (bar * 13 + seed * 7) % 40 && y < 140;
+        [245, 240, 230, if is_on { 255 } else { 0 }]
+    })
+    .as_png()
+}
+/// Every picture of the world, in this folder. (Made once: it takes some seconds.)
+pub fn paint(folder: &Path) {
+    let _ = std::fs::create_dir_all(folder);
+    let next = AtomicU64::new(0);
+    let all = ADDONS * SHELVES * TITLES;
+    let put = |name: String, make: &dyn Fn() -> Vec<u8>| {
+        let path = folder.join(name);
+        if !path.exists() {
+            let _ = std::fs::write(path, make());
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed) as usize;
+                match n {
+                    n if n < all => put(format!("poster-{n}"), &|| drawn(n + 1, 500, 750)),
+                    n if n < all + SCENES => {
+                        put(format!("scene-{}", n - all), &|| drawn(n * 3, 1280, 720))
+                    }
+                    n if n < all + 2 * SCENES => {
+                        put(format!("logo-{}", n - all - SCENES), &|| logo(n))
+                    }
+                    _ => break,
+                }
+            });
+        }
+    });
+}
+
+fn answer(path: &str, folder: &Path) -> Option<(&'static str, Vec<u8>)> {
+    let base = format!("http://127.0.0.1:{PORT}");
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let of = |name: &str| name.split('.').next()?.parse::<usize>().ok();
+    let said = |its: Value| Some(("application/json", json::to_vec(&its)));
+    let file = |name: String| std::fs::read(folder.join(name)).ok();
+    match parts[..] {
+        ["poster", name] => Some(("image/jpeg", file(format!("poster-{}", of(name)?))?)),
+        ["scene", name] => Some(("image/jpeg", file(format!("scene-{}", of(name)? % SCENES))?)),
+        ["logo", name] => Some(("image/png", file(format!("logo-{}", of(name)? % SCENES))?)),
+        [addon, "manifest.json"] => said(manifest(addon.parse().ok()?)),
+        [addon, "catalog", kind, shelf] => {
+            let shelf = of(shelf.strip_prefix("shelf")?)?;
+            let first = number(addon.parse().ok()?, shelf, 0);
+            let metas = (first..first + TITLES).map(|n| short(&base, n, kind));
+            said(json!({ "metas": metas.collect::<Vec<_>>() }))
+        }
+        [_, "meta", kind, id] => {
+            let n = of(id.strip_prefix("tt9")?)?;
+            said(json!({ "meta": whole(&base, n, kind) }))
+        }
+        _ => None,
+    }
+}
+fn one(mut stream: TcpStream, folder: &Path) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    loop {
+        let mut first = String::new();
+        if reader.by_ref().take(1 << 14).read_line(&mut first)? == 0 {
+            return Ok(());
+        }
+        let mut line = String::new();
+        while reader.by_ref().take(1 << 14).read_line(&mut line)? > 2 {
+            line.clear();
+        }
+        LAST.store(began().elapsed().as_millis() as u64, Ordering::Relaxed);
+        ASKED.fetch_add(1, Ordering::Relaxed);
+        let path = first.split(' ').nth(1).unwrap_or_default();
+        let (status, kind, body) = match answer(path, folder) {
+            Some((kind, body)) => ("200 OK", kind, body),
+            None => ("404 Not Found", "text/plain", Vec::new()),
+        };
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&body)?;
+    }
+}
+/// Answers from now on.
+pub fn open(folder: PathBuf) -> std::io::Result<()> {
+    began();
+    let at = TcpListener::bind(("127.0.0.1", PORT))?;
+    let folder = Arc::new(folder);
+    std::thread::Builder::new()
+        .name("world".into())
+        .spawn(move || {
+            for stream in at.incoming().flatten() {
+                let folder = folder.clone();
+                let _ = std::thread::Builder::new()
+                    .name("world".into())
+                    .spawn(move || one(stream, &folder));
+            }
+        })?;
+    Ok(())
+}
+/// What the store knows at first: these add-ons and no others, and what somebody began to watch and keeps.
+pub async fn settle_in() -> veylo_base::error::Result<()> {
+    use crate::backend::exec;
+    let known = exec(json!({"op": "addons"})).await?;
+    let known = known["addons"].as_array().cloned().unwrap_or_default();
+    for addon in known {
+        exec(json!({"op": "remove_addon", "url": addon["manifest_url"]})).await?;
+    }
+    let base = format!("http://127.0.0.1:{PORT}");
+    for addon in 0..ADDONS {
+        let url = format!("{base}/{addon}/manifest.json");
+        exec(json!({"op": "install_addon", "url": url, "allow_http": true})).await?;
+    }
+    for i in 0..30 {
+        let (addon, shelf) = (i % ADDONS, i % SHELVES);
+        let (n, kind) = (number(addon, shelf, i), kind(shelf));
+        let meta = short(&base, n, kind);
+        let (id, url) = (meta["id"].clone(), format!("{base}/{addon}/manifest.json"));
+        exec(json!({
+            "op": "set_library", "type": kind, "id": id, "addon_url": url, "saved": true, "meta": meta
+        }))
+        .await?;
+        if i < 8 && kind == "movie" {
+            exec(json!({
+                "op": "progress", "type": kind, "id": id, "addon_url": url, "video_id": id, "meta": meta,
+                "position_ms": 600_000 * (i + 1), "duration_ms": 6_600_000
+            }))
+            .await?;
+        }
+    }
+    Ok(())
+}

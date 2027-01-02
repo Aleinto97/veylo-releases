@@ -15,7 +15,8 @@ mod hand;
 mod hand;
 
 type Told = Arc<Mutex<Vec<Event>>>;
-/// Red, green and blue beside each other, half of a white over them, and a picture of four points.
+/// Red, green and blue beside each other, half of a white over them, a picture of four points, and one that comes line by
+/// line.
 struct Test {
     window: usize,
     step: u32,
@@ -23,6 +24,7 @@ struct Test {
     told: Told,
     pictures: Arc<Mutex<Vec<Arc<ColorImage>>>>,
     points: Option<egui::TextureHandle>,
+    later: Option<egui::TextureHandle>,
     failed: Arc<Mutex<Option<String>>>,
 }
 fn rect(points: [f32; 4]) -> Rect {
@@ -67,6 +69,26 @@ impl App for Test {
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let place = rect([0.0, 60.0, 40.0, 40.0]);
         painter.image(points.id(), place, whole, Color32::WHITE);
+        let later = self.later.get_or_insert_with(|| {
+            // (Two points with each frame.)
+            ctx.options_mut(|options| options.picture_bytes_a_frame = 8);
+            let all = [
+                [Color32::WHITE, Color32::BLUE],
+                [Color32::GREEN; 2],
+                [Color32::BLUE, Color32::RED],
+            ];
+            let image = ColorImage::new([2, 3], all.concat());
+            ctx.load_texture_gently("later", image, TextureOptions::NEAREST)
+        });
+        let is_here = later.is_here();
+        if is_here {
+            painter.image(
+                later.id(),
+                rect([50.0, 60.0, 40.0, 60.0]),
+                whole,
+                Color32::WHITE,
+            );
+        }
         // Nothing of this is seen outside of its part.
         let cut = painter.with_clip_rect(rect([100.0, 60.0, 10.0, 10.0]));
         cut.rect_filled(rect([80.0, 60.0, 100.0, 40.0]), 0.0, Color32::YELLOW);
@@ -76,9 +98,11 @@ impl App for Test {
         let has = |is: &dyn Fn(&Event) -> bool| told.iter().any(is);
         match self.step {
             0 => {
-                let pictures = Arc::clone(&self.pictures);
-                ctx.request_screenshot(move |image| pictures.lock().unwrap().push(image));
-                self.wait_for(true, "");
+                if is_here {
+                    let pictures = Arc::clone(&self.pictures);
+                    ctx.request_screenshot(move |image| pictures.lock().unwrap().push(image));
+                }
+                self.wait_for(is_here, "a picture that comes line by line never came");
             }
             1 => {
                 let is_there = !self.pictures.lock().unwrap().is_empty();
@@ -235,6 +259,7 @@ pub fn a_window_is_drawn_in_and_tells_what_happens_to_it() {
                 told,
                 pictures,
                 points: None,
+                later: None,
                 failed,
             }))
         }),
@@ -269,6 +294,11 @@ pub fn a_window_is_drawn_in_and_tells_what_happens_to_it() {
             (30.0, 70.0, [0, 255, 0, 255]),
             (10.0, 90.0, [0, 0, 255, 255]),
             (30.0, 90.0, [255, 255, 255, 255]),
+            (60.0, 70.0, [255, 255, 255, 255]),
+            (80.0, 70.0, [0, 0, 255, 255]),
+            (60.0, 90.0, [0, 255, 0, 255]),
+            (60.0, 110.0, [0, 0, 255, 255]),
+            (80.0, 110.0, [255, 0, 0, 255]),
             (105.0, 65.0, [255, 255, 0, 255]),
             // Beside what is cut out, and where nothing is.
             (95.0, 65.0, [0, 0, 0, 255]),

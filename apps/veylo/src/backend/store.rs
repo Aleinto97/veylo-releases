@@ -1426,6 +1426,10 @@ pub(super) fn media_json(m: &Media) -> Value {
     Value::Object(o)
 }
 
+/// A file of the app's own folder, written in a moment ([`flush_writes`]: now).
+pub(crate) fn keep_soon(name: &str, text: String) {
+    write_soon(backend().data_dir.join(name), text);
+}
 /// Files written behind the UI: each keeps only its latest content, and a later write always
 /// lands after an earlier one. For state saved often that nothing reads back at once.
 pub(super) fn write_soon(path: std::path::PathBuf, text: String) {

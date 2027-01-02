@@ -26,6 +26,7 @@ type Films = Vec<Film>;
 type Rows = BTreeMap<usize, (String, Films)>;
 mod finder;
 mod going;
+mod letters;
 mod places;
 mod recall;
 mod revised;
@@ -884,6 +885,7 @@ pub struct App {
     tv: view::Tv,
     /// The language the kept words (shelves, facts, counts) were made in.
     spoken: crate::lang::Lang,
+    letters: letters::Letters,
 }
 impl App {
     pub fn new(
@@ -893,6 +895,7 @@ impl App {
         #[cfg(any(windows, target_os = "linux"))]
         crate::instance::open();
         view::setup(&cc.egui_ctx);
+        let letters = letters::Letters::begin(&cc.egui_ctx);
         let (tx, rx) = channel::unbounded();
         let jobs = Jobs(tx, cc.egui_ctx.clone());
         #[cfg(target_os = "android")]
@@ -1039,6 +1042,7 @@ impl App {
             wheel: Default::default(),
             tv: Default::default(),
             spoken: crate::lang::current(),
+            letters,
         };
         // (Any name a file may have, in whatever encoding.)
         if let Some(path) = std::env::args_os()
@@ -3534,6 +3538,10 @@ impl crate::shell::App for App {
         if let Some(target) = crate::webos::take_open() {
             self.open_video(target, "Test clip".into());
         }
+        #[cfg(feature = "bench")]
+        if let Some(film) = crate::bench::film_to_open() {
+            self.open_video(film, "Test clip".into());
+        }
         // A set's memory is the film's for as long as it plays (see `art::Cache::let_go`).
         let small = crate::is_tv() || cfg!(target_os = "android");
         let plays = self.player.is_some() && self.lights.is_none();
@@ -3610,6 +3618,7 @@ impl crate::shell::App for App {
                 }
             });
         self.lights(ctx);
+        self.letters.write(ctx, false);
         // A glide whose wheel no list took has reached the end of its list.
         let unconsumed = ctx.input(|i| i.smooth_scroll_delta);
         self.touch.after_frame(unconsumed);
@@ -3638,6 +3647,8 @@ impl crate::shell::App for App {
         self.start_anew();
     }
     fn on_exit(&mut self, _gl: Option<&crate::shell::Gl>) {
+        let ctx = self.jobs.1.clone();
+        self.letters.write(&ctx, true);
         self.leave();
         #[cfg(not(target_os = "android"))]
         if let Some(ready) = self.update_ready.take() {

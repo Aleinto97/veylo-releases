@@ -625,15 +625,6 @@ impl App {
                     );
                     let r = Rect::from_min_size(outer.min + vec2(0., 6.), size);
                     let p = ui.painter();
-                    shadow(
-                        p,
-                        r,
-                        14.,
-                        C::from_black_alpha((92. + 72. * hot) as u8),
-                        22,
-                        10,
-                    );
-                    p.rect_filled(r, 14., SEAT);
                     let picture = if f.backdrop().is_empty() {
                         &f.poster
                     } else {
@@ -642,12 +633,16 @@ impl App {
                     let status = self.known(f);
                     let next = self.next_up(&status).map(|n| n.picture.clone());
                     let next = next.and_then(|n| self.art.get(ui.ctx(), &n, 640));
-                    if let Some(left) = self.left_at(ui.ctx(), &status, 640) {
-                        left.paint(p, r, 14);
-                    } else if let Some((tex, _)) =
-                        next.or_else(|| self.art.get(ui.ctx(), picture, 640))
-                    {
-                        art::cover(p, r, &tex, 14);
+                    let left = self.left_at(ui.ctx(), &status, 640);
+                    let other = || next.or_else(|| self.art.get(ui.ctx(), picture, 640));
+                    let other = left.is_none().then(other).flatten().map(|(tex, _)| tex);
+                    let ink = C::from_black_alpha((92. + 72. * hot) as u8);
+                    let over = left.as_ref().map(|l| &l.picture).or(other.as_ref());
+                    art::seat(p, r, 14., (ink, 22, 10), over);
+                    if let Some(left) = &left {
+                        left.paint(p, r, 14, 0.);
+                    } else if let Some(tex) = &other {
+                        art::cover(p, r, tex, 14);
                     }
                     // Bottom scrim so the title and play line stay legible.
                     let veil =

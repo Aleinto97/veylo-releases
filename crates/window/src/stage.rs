@@ -2,7 +2,9 @@
 //! window.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use egui::epaint::Drawing;
 use egui::{
     FullOutput, PlatformOutput, RawInput, ScreenshotCallback, TexturesDelta, ViewportCommand,
 };
@@ -23,6 +25,8 @@ pub struct Stage {
     kept: RawInput,
     /// Changes of the pictures that were not painted yet.
     textures: TexturesDelta,
+    /// The frame as it was drawn last: its room is used again.
+    drawing: Drawing,
     /// Who wants the next frame as a picture.
     wanted: Vec<ScreenshotCallback>,
 }
@@ -67,6 +71,7 @@ impl Stage {
             gl,
             kept: RawInput::default(),
             textures: TexturesDelta::default(),
+            drawing: Drawing::default(),
             wanted: Vec::new(),
         })
     }
@@ -101,12 +106,19 @@ impl Stage {
             ..
         } = output;
         self.textures.append(textures_delta);
-        let shapes = self.ctx.tessellate(shapes, scale);
-        let color = self.app.clear_color(&self.ctx.global_style().visuals);
+        self.ctx.draw(shapes, &mut self.drawing);
+        // (What covers everything in one colour is the ground of it all, and is painted only once.)
+        let color = self.drawing.ground.map_or_else(
+            || self.app.clear_color(&self.ctx.global_style().visuals),
+            |ground| ground.to_array().map(|part| f32::from(part) / 255.),
+        );
         // SAFETY: the context is current, says whoever made this.
         unsafe {
             self.painter.clear(size, color);
-            self.painter.paint(size, scale, &shapes, &mut self.textures);
+            let (since, bytes) = (Instant::now(), self.textures.bytes());
+            self.painter
+                .paint(size, scale, &self.drawing, &mut self.textures);
+            self.learn(bytes, since.elapsed());
         }
         self.keep_wanted(&mut commands);
         if !self.wanted.is_empty() {
@@ -117,6 +129,23 @@ impl Stage {
             }
         }
         Wishes { output, commands }
+    }
+    /// How much of the pictures that come gently goes to the graphics with the next frame: what this machine does in
+    /// a few milliseconds, by what it did just now.
+    fn learn(&self, bytes: usize, took: Duration) {
+        const FOR: f64 = 0.004;
+        const SOME: usize = 1 << 18;
+        const RANGE: [usize; 2] = [1 << 19, 1 << 24];
+        if bytes < SOME {
+            return;
+        }
+        let could = bytes as f64 * FOR / took.as_secs_f64().max(1e-6);
+        self.ctx.options_mut(|options| {
+            let now = options.picture_bytes_a_frame;
+            // (One that was held up by something else counts for half.)
+            let next = (now as f64 + could.min(RANGE[1] as f64)) / 2.;
+            options.picture_bytes_a_frame = (next as usize).clamp(RANGE[0], RANGE[1]);
+        });
     }
     /// One that nobody sees: the app thinks, and draws nothing. What came in stays for one that is seen.
     pub fn think(&mut self, input: RawInput) -> Wishes {

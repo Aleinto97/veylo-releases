@@ -156,6 +156,13 @@ pub(super) fn setup(ctx: &Context) {
         // Every tooltip wears the shared glass (see `glass::tip_style`).
         tip_style(s);
     });
+    // What a screen's interval has room for, beside everything else, on the slowest of its kind, until it is known what
+    // this one can do: a picture of the size of a television's screen comes in some frames instead of holding up one.
+    let most = match (super::super::is_tv(), cfg!(target_os = "android")) {
+        (true, _) | (_, true) => 2 << 20,
+        _ => 4 << 20,
+    };
+    ctx.options_mut(|o| o.picture_bytes_a_frame = most);
     if super::super::is_tv() {
         // The floor of a television's zoom; `App::update` raises it to the screen's height
         // (see `tv_zoom`).
@@ -651,17 +658,10 @@ impl App {
         let r = Rect::from_center_size(seat.center(), seat.size() * scale);
         let from = motion::painted(ui.ctx(), ui.layer_id());
         let p = ui.painter();
-        shadow(
-            p,
-            r,
-            POSTER_RADIUS,
-            C::from_black_alpha((70. + 70. * hot) as u8),
-            22,
-            10,
-        );
-        p.rect_filled(r, POSTER_RADIUS, SEAT);
         let size = art::poster_size(ui.ctx().pixels_per_point());
         let poster = self.art.poster(ui.ctx(), f, size).map(|(t, _)| t);
+        let ink = C::from_black_alpha((70. + 70. * hot) as u8);
+        art::seat(p, r, POSTER_RADIUS, (ink, 22, 10), poster.as_ref());
         if let Some(tex) = &poster {
             art::cover(p, r, tex, POSTER_RADIUS as u8);
         } else {

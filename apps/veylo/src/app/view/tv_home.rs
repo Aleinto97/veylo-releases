@@ -1210,6 +1210,11 @@ impl App {
         let draw = |p: &Painter, tex: &egui::TextureHandle, keep: Vec2, alpha: f32| {
             let uv = art::cover_uv(tex.aspect_ratio(), frame.aspect_ratio(), keep.x, keep.y);
             let alpha = alpha * up;
+            if corner == 0. {
+                // (The shades below are worked into it.)
+                let ink = |_, _| white_alpha(alpha);
+                return art::sheet(p, frame, &[0., 1.], &[0., 1.], Some((tex, uv)), ink);
+            }
             p.add(
                 egui::epaint::RectShape::filled(frame, corner, white_alpha(alpha))
                     .with_texture(tex.id(), uv),
@@ -1368,22 +1373,26 @@ impl App {
             _ => None,
         };
         let glow = glow.unwrap_or(lamp);
-        shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
-        p.rect_filled(r, radius, SEAT);
+        // The rest of the row steps back: all of a card is painted as it is under that much dark.
+        let dim = 0.3 * (1. - lift);
+        let ink = |c: C| art::dimmed(c, dim);
+        let picture = left.as_ref().map(|l| &l.picture);
+        let picture = picture.or(art.as_ref().map(|(tex, _)| tex));
+        art::seat(p, r, radius, (C::from_black_alpha(110), 18, 6), picture);
         if let Some(left) = &left {
-            left.paint(p, r, radius.round() as u8);
+            left.paint(p, r, radius.round() as u8, dim);
         } else if let Some((tex, _)) = &art {
-            art::cover(p, r, tex, radius.round() as u8);
+            art::cover_dim(p, r, tex, radius.round() as u8, dim);
         } else {
             let mut job = heading(&m.title(), head(24. * u), white(0.6));
             job.wrap.max_width = (r.width() - 24. * u).max(24.);
             job.wrap.max_rows = 4;
             job.halign = Align::Center;
             let name = p.layout_job(job);
-            p.galley(
+            p.galley_with_override_text_color(
                 pos2(r.center().x, r.center().y - name.size().y * 0.5),
                 name,
-                white(0.6),
+                ink(white(0.6)),
             );
         }
         if wide {
@@ -1407,34 +1416,25 @@ impl App {
                 1,
             );
             let ly = r.bottom() - 26. * u - line.size().y;
-            p.galley(
+            p.galley_with_override_text_color(
                 pos2(r.left() + 20. * u, ly - name.size().y - 2. * u),
                 name,
-                WHITE,
+                ink(WHITE),
             );
-            p.galley(pos2(r.left() + 20. * u, ly), line, white(0.82));
+            p.galley_with_override_text_color(pos2(r.left() + 20. * u, ly), line, ink(white(0.82)));
         }
         if backend::in_progress(&status) {
             let track = Rect::from_min_max(
                 r.left_bottom() + vec2(14. * u, -10. * u),
                 r.right_bottom() + vec2(-14. * u, -6. * u),
             );
-            p.rect_filled(track, 2. * u, white(0.25));
+            p.rect_filled(track, 2. * u, ink(white(0.25)));
             let mut lit = track;
             lit.set_width(track.width() * backend::progress_fraction(&status) as f32);
-            p.rect_filled(lit, 2. * u, lamp);
+            p.rect_filled(lit, 2. * u, ink(lamp));
         }
-        p.rect_stroke(
-            r,
-            radius,
-            Stroke::new(1.0_f32, edge().lerp_to_gamma(white(0.5), lift)),
-            StrokeKind::Inside,
-        );
-        // The rest of the row steps back.
-        let dim = 0.3 * (1. - lift);
-        if dim > 0.005 {
-            p.rect_filled(r, radius, C::from_black_alpha((dim * 255.).round() as u8));
-        }
+        let line = ink(edge().lerp_to_gamma(white(0.5), lift));
+        p.rect_stroke(r, radius, Stroke::new(1.0_f32, line), StrokeKind::Inside);
         Drawn {
             pane: Pane {
                 rect: r,

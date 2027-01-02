@@ -2,15 +2,15 @@
 
 use crate::file::Numbers;
 use crate::set::row::{Row, MULTIPLIED};
-use crate::set::rules::Work;
+use crate::set::rules::{Part, Work};
 use crate::set::tables::{covered, sort};
 
 /// Only marks are passed over.
 const OVER_MARKS: u32 = 8;
 
-pub fn apply(work: &mut Work, kind: u16, part: &[u8]) -> Option<()> {
+pub fn apply(work: &mut Work, kind: u16, part: &[u8], its: &Part) -> Option<()> {
     let glyph = work.piece().glyph;
-    let at = covered(part.to16(2)?, glyph)?;
+    let at = its.place(part, glyph)?;
     match kind {
         1 => {
             let format = part.u16(4)?;
@@ -21,7 +21,7 @@ pub fn apply(work: &mut Work, kind: u16, part: &[u8]) -> Option<()> {
             shift(work.row, work.at, part, value, format);
             work.at += 1;
         }
-        2 => pair(work, part, at)?,
+        2 => pair(work, part, at, its.sorts.as_ref())?,
         3 => join(work, part, at)?,
         4 => on_letter(work, part, at)?,
         5 => on_ligature(work, part, at)?,
@@ -53,7 +53,7 @@ fn shift(row: &mut Row, i: usize, table: &[u8], at: usize, format: u16) {
     piece.dy += dy;
     piece.advance += advance;
 }
-fn pair(work: &mut Work, part: &[u8], at: usize) -> Option<()> {
+fn pair(work: &mut Work, part: &[u8], at: usize, known: Option<&[Box<[u16]>; 2]>) -> Option<()> {
     let other = work.near(work.at, false, work.flags)?;
     let glyph = work.row.pieces[other].glyph;
     let formats = [part.u16(4)?, part.u16(6)?];
@@ -67,8 +67,11 @@ fn pair(work: &mut Work, part: &[u8], at: usize) -> Option<()> {
             (its(i)? == glyph).then_some((set, 4 + wide * i))?
         }
         2 => {
-            let sorts = [part.to16(8)?, part.to16(10)?];
-            let (a, b) = (sort(sorts[0], work.piece().glyph), sort(sorts[1], glyph));
+            let of = |which: usize, glyph: u16| match known {
+                Some(known) => known[which].get(usize::from(glyph)).copied(),
+                None => Some(sort(part.to16(8 + 2 * which)?, glyph)),
+            };
+            let (a, b) = (of(0, work.piece().glyph)?, of(1, glyph)?);
             let many = [part.u16(12)?, part.u16(14)?];
             if a >= many[0] || b >= many[1] {
                 return None;

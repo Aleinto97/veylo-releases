@@ -12,9 +12,10 @@ unsafe extern "C" {
     fn MTLCreateSystemDefaultDevice() -> Id;
 }
 
-/// `MTLPixelFormatBGRA8Unorm`, `MTLPixelFormatRGBA8Unorm`
+/// `MTLPixelFormatBGRA8Unorm`, `MTLPixelFormatRGBA8Unorm`, `MTLPixelFormatR8Unorm`
 pub const BGRA8: usize = 80;
 pub const RGBA8: usize = 70;
+pub const R8: usize = 10;
 /// `MTLStorageModeShared`: the processor and the graphics both see it.
 pub const SHARED: usize = 0;
 /// `MTLLoadAction...`

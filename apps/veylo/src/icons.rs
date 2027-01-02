@@ -2,7 +2,9 @@
 //! The table in `icons_data.rs` is generated from `tools/lucide_icons.txt`; this
 //! module turns its SVG path data into polylines once and strokes them with egui.
 #![allow(dead_code)] // the whole set is generated; a screen uses what it needs
-use egui::{epaint::Mesh, pos2, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
+use egui::emath::TSTransform;
+use egui::epaint::{Mesh, StampShape};
+use egui::{pos2, vec2, Color32, Id, Painter, Pos2, Rect, Shape, Stroke};
 use std::{
     collections::HashMap,
     f32::consts::{PI, TAU},
@@ -362,7 +364,27 @@ fn fill(mesh: &mut Mesh, points: &[Pos2], colour: Color32) {
 
 /// Draw `icon` inside the square `rect`. `solid` fills a fillable icon's closed shapes.
 pub fn paint(p: &Painter, rect: Rect, icon: &'static Icon, colour: Color32, solid: bool) {
-    paint_as(p, rect, icon, colour, solid, 1., |q| q);
+    let k = rect.width().min(rect.height()) / 24.;
+    let solid = solid && icon.fillable;
+    // (Its lines are the same wherever it stands: they are made once for its size.)
+    let name = Id::unique(("icon", icon.prims.as_ptr() as usize, k.to_bits(), solid));
+    let stamp = p.ctx().stamp(name, || {
+        let white = Stroke::new(width(k), Color32::WHITE);
+        lines(icon, white, solid, 1., |q| (q.to_vec2() * k).to_pos2())
+    });
+    let origin = rect.center() - vec2(12., 12.) * k;
+    p.add(StampShape {
+        stamp,
+        to: TSTransform::from_translation(origin.to_vec2()),
+        color: colour,
+    });
+    rounds(p, icon, Stroke::new(width(k), colour), solid, k, |q| {
+        origin + q.to_vec2() * k
+    });
+}
+/// How thick its lines are where a unit of its box is `k` points.
+fn width(k: f32) -> f32 {
+    (STROKE * k).max(1.25)
 }
 /// [`paint`] with every point moved by `to`, and only the first `drawn` (0..1) of each open line:
 /// a tick on its way, from the end a hand would start at.
@@ -378,31 +400,55 @@ pub fn paint_as(
     let k = rect.width().min(rect.height()) / 24.;
     let origin = rect.center() - vec2(12., 12.) * k;
     let place = |q: Pos2| to(origin + q.to_vec2() * k);
-    let stroke = Stroke::new((STROKE * k).max(1.25), colour);
+    let stroke = Stroke::new(width(k), colour);
     let solid = solid && icon.fillable;
+    p.extend(lines(icon, stroke, solid, drawn, place));
+    rounds(p, icon, stroke, solid, k, place);
+}
+/// What of an icon is written as paths.
+fn lines(
+    icon: &'static Icon,
+    stroke: Stroke,
+    solid: bool,
+    drawn: f32,
+    place: impl Fn(Pos2) -> Pos2,
+) -> Vec<Shape> {
     let mut mesh = Mesh::default();
+    let mut all = vec![];
     for c in outlines(icon).iter() {
         let mut points: Vec<Pos2> = c.points.iter().map(|q| place(*q)).collect();
         if solid && c.closed {
-            fill(&mut mesh, &points, colour);
+            fill(&mut mesh, &points, stroke.color);
         }
         if drawn < 1. && !c.closed {
             points = part_of(points, drawn);
         }
-        p.add(if c.closed {
+        all.push(if c.closed {
             Shape::closed_line(points, stroke)
         } else {
             Shape::line(points, stroke)
         });
     }
     if !mesh.is_empty() {
-        p.add(Shape::mesh(mesh));
+        all.push(Shape::mesh(mesh));
     }
+    all
+}
+/// And what are circles and boxes.
+fn rounds(
+    p: &Painter,
+    icon: &'static Icon,
+    stroke: Stroke,
+    solid: bool,
+    k: f32,
+    place: impl Fn(Pos2) -> Pos2,
+) {
     for prim in icon.prims {
         match *prim {
             Prim::Circle(x, y, r) => {
                 if solid || r < 1. {
-                    p.circle_filled(place(pos2(x, y)), r * k + stroke.width * 0.5, colour);
+                    let reach = r * k + stroke.width * 0.5;
+                    p.circle_filled(place(pos2(x, y)), reach, stroke.color);
                 } else {
                     p.circle_stroke(place(pos2(x, y)), r * k, stroke);
                 }
@@ -410,7 +456,7 @@ pub fn paint_as(
             Prim::Rect(x, y, w, h, radius) => {
                 let r = Rect::from_min_size(place(pos2(x, y)), vec2(w, h) * k);
                 if solid {
-                    p.rect_filled(r, radius * k, colour);
+                    p.rect_filled(r, radius * k, stroke.color);
                 }
                 p.rect_stroke(r, radius * k, stroke, egui::StrokeKind::Middle);
             }

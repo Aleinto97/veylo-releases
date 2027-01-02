@@ -130,7 +130,11 @@ impl Face {
     }
     /// The glyph of a letter; none where the typeface does not have it.
     pub fn glyph(&self, c: char) -> Option<u16> {
-        self.letters.glyph(self.file().get(self.cmap.clone())?, c)
+        let look = |c: char| self.letters.glyph(self.file().get(self.cmap.clone())?, c);
+        match self.kept.quick(look).get(c as usize) {
+            Some(known) => *known,
+            None => look(c),
+        }
     }
     /// See [`Letters::chosen`].
     pub fn glyph_chosen(&self, c: char, by: char) -> Option<Option<u16>> {

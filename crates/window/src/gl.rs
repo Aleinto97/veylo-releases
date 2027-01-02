@@ -136,6 +136,8 @@ pub mod is {
     pub const ONE_MINUS_DST_ALPHA: u32 = 0x0305;
     pub const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
     pub const RENDERER: u32 = 0x1f01;
+    pub const RED: u32 = 0x1903;
+    pub const R8: i32 = 0x8229;
     pub const REPEAT: i32 = 0x2901;
     pub const RGBA: u32 = 0x1908;
     pub const RGBA8: i32 = 0x8058;
@@ -146,6 +148,8 @@ pub mod is {
     pub const TEXTURE_2D: u32 = 0x0de1;
     pub const TEXTURE_MAG_FILTER: u32 = 0x2800;
     pub const TEXTURE_MIN_FILTER: u32 = 0x2801;
+    /// (And those of green, blue and alpha.)
+    pub const TEXTURE_SWIZZLE_R: u32 = 0x8e42;
     pub const TEXTURE_WRAP_S: u32 = 0x2802;
     pub const TEXTURE_WRAP_T: u32 = 0x2803;
     pub const TRIANGLES: u32 = 0x0004;

@@ -51,8 +51,8 @@ pub use output::{
 };
 pub use painter::Painter;
 pub use picture::{
-    ColorImage, ImageData, ImageDelta, TextureFilter, TextureHandle, TextureId, TextureManager,
-    TextureOptions, TextureWrapMode, TexturesDelta,
+    ColorImage, CoverImage, ImageData, ImageDelta, TextureFilter, TextureHandle, TextureId,
+    TextureManager, TextureOptions, TextureWrapMode, TexturesDelta,
 };
 pub use response::{InnerResponse, Response};
 pub use scroll::{ScrollArea, ScrollAreaOutput};
@@ -66,32 +66,6 @@ pub use text_edit::TextEdit;
 pub use ui::{Ui, UiBuilder, Widget};
 pub use widgets::{Button, Label, RichText, Spinner, WidgetText};
 
-/// What whoever draws is given for a screen of these shapes. (Its letters are in the picture of `fonts` by then.)
-pub(crate) fn triangles(
-    fonts: &text::Fonts,
-    shapes: Vec<epaint::ClippedShape>,
-) -> Vec<epaint::ClippedPrimitive> {
-    let letters = fonts.font_image_resolution();
-    draw::Drawer::new(fonts.pixels_per_point, letters, fonts.discs()).all(shapes)
-}
-#[doc(hidden)]
-pub mod compared {
-    //! (For a comparison with what was in its place before.)
-    pub fn drawn(
-        fonts: &mut crate::text::Fonts,
-        shapes: Vec<crate::epaint::ClippedShape>,
-    ) -> (Vec<crate::epaint::ClippedPrimitive>, crate::TexturesDelta) {
-        let mut changes = crate::TexturesDelta::default();
-        if let Some(change) = fonts.take_change() {
-            changes.push(crate::TextureId::default(), change);
-        }
-        (crate::triangles(fonts, shapes), changes)
-    }
-    pub fn begin(fonts: &mut crate::text::Fonts, side: usize, pixels_per_point: f32) {
-        fonts.begin(side, pixels_per_point);
-    }
-}
-
 pub mod emath {
     pub use crate::math::{
         easing, exponential_smooth_factor, lerp, pos2, remap, remap_clamp, vec2, Align, Align2,
@@ -102,13 +76,13 @@ pub mod epaint {
     pub use crate::color::Color32;
     pub use crate::math::{pos2, vec2, Pos2, Rect, Vec2};
     pub use crate::picture::{
-        ColorImage, ImageData, ImageDelta, TextureFilter, TextureId, TextureManager,
+        ColorImage, CoverImage, ImageData, ImageDelta, TextureFilter, TextureId, TextureManager,
         TextureOptions, TextureWrapMode, TexturesDelta,
     };
     pub use crate::shape::{
-        shape_transform, CircleShape, ClippedPrimitive, ClippedShape, CornerRadius, Margin, Mesh,
-        PaintCallback, PaintCallbackInfo, PathShape, Primitive, RectShape, Shadow, Shape, Stroke,
-        StrokeKind, TextShape, Vertex, ViewportInPixels, WHITE_UV,
+        shape_transform, Call, CircleShape, ClippedShape, CornerRadius, Does, Drawing, Margin,
+        Mesh, PaintCallback, PaintCallbackInfo, PathShape, RectShape, Shadow, Shape, Sheet, Stamp,
+        StampShape, Stroke, StrokeKind, TextShape, Vertex, ViewportInPixels, WHITE_UV,
     };
     pub use crate::text;
 }

@@ -20,8 +20,8 @@ pub(in crate::app) struct LeftAt {
     drawn: Instant,
 }
 impl LeftAt {
-    /// Covers `r` with it.
-    pub fn paint(&self, p: &Painter, r: Rect, round: u8) {
+    /// Covers `r` with it, `dim` (0..1) of its light gone.
+    pub fn paint(&self, p: &Painter, r: Rect, round: u8, dim: f32) {
         let ctx = p.ctx();
         let t = if still(ctx) {
             1.
@@ -29,12 +29,12 @@ impl LeftAt {
             (ctx.input(|i| i.time) - self.since) as f32 / COMES_UP
         };
         let Some(under) = self.under.as_ref().filter(|_| t < 1.) else {
-            return art::cover(p, r, &self.picture, round);
+            return art::cover_dim(p, r, &self.picture, round, dim);
         };
-        art::cover(p, r, under, round);
+        art::cover_dim(p, r, under, round, dim);
         let mut p = p.clone();
         p.multiply_opacity(motion::smooth(t));
-        art::cover(&p, r, &self.picture, round);
+        art::cover_dim(&p, r, &self.picture, round, dim);
         ctx.request_repaint();
     }
 }

@@ -508,7 +508,7 @@ impl App {
             let shape = frame.aspect_ratio();
             if let Some((old, keep)) = &under {
                 let uv = art::cover_uv(old.aspect_ratio(), shape, keep.x, keep.y);
-                art::sheet(&p, frame, &[0., 1.], rows, Some((old.id(), uv)), |_, y| {
+                art::sheet(&p, frame, &[0., 1.], rows, Some((old, uv)), |_, y| {
                     white(mask(y))
                 });
             }
@@ -517,7 +517,7 @@ impl App {
                 .data(|d| d.get_temp::<(egui::TextureHandle, Vec2)>(current));
             let keep = keep.map_or(vec2(scene.focus.x, 0.3), |(_, k)| k);
             let uv = art::cover_uv(tex.aspect_ratio(), shape, keep.x, keep.y);
-            art::sheet(&p, frame, &[0., 1.], rows, Some((tex.id(), uv)), |_, y| {
+            art::sheet(&p, frame, &[0., 1.], rows, Some((tex, uv)), |_, y| {
                 white(mask(y) * shown)
             });
         }

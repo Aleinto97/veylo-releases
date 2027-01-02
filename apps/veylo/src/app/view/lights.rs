@@ -388,8 +388,8 @@ impl Lights {
                 let tint = C::from_gray(grey).gamma_multiply(seen);
                 p.image(tex.id(), r, art::full(), tint);
                 let stops = [0., edge - EDGE, edge + EDGE, 1.].map(|x| x.clamp(0., 1.));
-                let id = Some((tex.id(), art::full()));
-                art::sheet(&p, r, &stops, &[0., 1.], id, |x, _| {
+                let its = Some((tex, art::full()));
+                art::sheet(&p, r, &stops, &[0., 1.], its, |x, _| {
                     let a = 1. - smooth((x - edge + EDGE) / (2. * EDGE));
                     C::from_white_alpha((255. * a * on * seen) as u8)
                 });
