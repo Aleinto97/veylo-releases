@@ -301,6 +301,12 @@ fn one(mut stream: TcpStream, folder: &Path) -> std::io::Result<()> {
         LAST.store(began().elapsed().as_millis() as u64, Ordering::Relaxed);
         ASKED.fetch_add(1, Ordering::Relaxed);
         let path = first.split(' ').nth(1).unwrap_or_default();
+        // (VEYLO_BENCH_SLOW=400: so many milliseconds until an answer, as over a line.)
+        static SLOW: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            let said = std::env::var("VEYLO_BENCH_SLOW").ok();
+            said.and_then(|ms| ms.parse().ok()).unwrap_or(0)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(*SLOW));
         let (status, kind, body) = match answer(path, folder) {
             Some((kind, body)) => ("200 OK", kind, body),
             None => ("404 Not Found", "text/plain", Vec::new()),

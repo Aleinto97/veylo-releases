@@ -115,6 +115,10 @@ impl Kept {
         let bytes = fs::read(&path).ok().filter(|b| !b.is_empty())?;
         Some((age, bytes))
     }
+    /// Whether something is saved for `url`, whatever its age. Blocking, as all here.
+    pub fn has(&self, url: &str) -> bool {
+        self.marked(url).exists() || self.dir.join(self.name(url)).exists()
+    }
     /// Forgets what was saved for `url` (it could not be read).
     pub fn forget(&self, url: &str) {
         let _ = fs::remove_file(self.dir.join(self.name(url)));

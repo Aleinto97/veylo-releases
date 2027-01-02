@@ -310,7 +310,9 @@ impl App {
         }
         if pool.is_empty() && shelves.is_empty() && resume.is_empty() {
             self.accent = MIST;
+            let seen = self.loading_seen(ui.ctx());
             inset(ui, |ui| {
+                ui.multiply_opacity(if self.channel.is_some() { 1. } else { seen });
                 ui.add_space(134.);
                 title(
                     ui,
@@ -326,40 +328,8 @@ impl App {
                     if btn(ui, word!("Show all"), true) {
                         self.choose(None);
                     }
-                } else if self.loading_since.elapsed() < Duration::from_secs(12) {
-                    line(ui, tr!("Loading your catalogs…"));
-                    let (r, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width().min(420.), 3.),
-                        Sense::hover(),
-                    );
-                    ui.painter().rect_filled(r, 2, white(0.08));
-                    let period = self.loading_since.elapsed().as_secs_f32() * 2.2;
-                    let fraction = if self.reduce_motion {
-                        0.
-                    } else {
-                        (1. - period.cos()) * 0.39
-                    };
-                    let lit = Rect::from_min_size(
-                        r.min + vec2(r.width() * fraction, 0.),
-                        vec2(r.width() * 0.22, 3.),
-                    );
-                    ui.painter().rect_filled(lit, 2, MIST);
-                    ui.ctx().request_repaint_after(if self.reduce_motion {
-                        Duration::from_secs(1)
-                    } else {
-                        Duration::from_millis(60)
-                    });
                 } else {
-                    line(
-                        ui,
-                        tr!("No titles available. Check your connection or providers."),
-                    );
-                    if btn(ui, word!("Try again"), true) {
-                        self.refresh()
-                    }
-                    if btn(ui, word!("Settings"), false) {
-                        self.go(Page::Settings)
-                    }
+                    self.no_catalogs(ui);
                 }
             });
             return;
@@ -470,6 +440,12 @@ impl App {
                 for (name, films) in shelves {
                     self.shelf(ui, say(name), films);
                 }
+                if shelves.is_empty() && pool.is_empty() {
+                    let seen = self.loading_seen(ui.ctx());
+                    ui.multiply_opacity(seen);
+                    ui.add_space(26.);
+                    self.no_catalogs(ui);
+                }
                 ui.add_space(30.);
             });
             return;
@@ -563,22 +539,71 @@ fn swipe(ui: &Ui, area: Rect) -> Option<isize> {
     None
 }
 impl App {
+    /// How much is seen of the words that say that the catalogs are on their way: nothing at first,
+    /// for as a rule what the last time showed is there before anybody could read them.
+    pub(super) fn loading_seen(&self, ctx: &Context) -> f32 {
+        const LATE: f32 = 0.4;
+        let gone = self.loading_since.elapsed().as_secs_f32();
+        let seen = ((gone - LATE) / 0.25).clamp(0., 1.);
+        if seen < 1. {
+            ctx.request_repaint_after(Duration::from_secs_f32((LATE - gone).max(0.)));
+        }
+        seen
+    }
+    /// What stands where the catalogs' titles will: that they are on their way, or that none came.
+    fn no_catalogs(&mut self, ui: &mut Ui) {
+        if self.loading_since.elapsed() < Duration::from_secs(12) {
+            line(ui, tr!("Loading your catalogs…"));
+            let size = vec2(ui.available_width().min(420.), 3.);
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(r, 2, white(0.08));
+            let period = self.loading_since.elapsed().as_secs_f32() * 2.2;
+            let fraction = if self.reduce_motion {
+                0.
+            } else {
+                (1. - period.cos()) * 0.39
+            };
+            let lit = Rect::from_min_size(
+                r.min + vec2(r.width() * fraction, 0.),
+                vec2(r.width() * 0.22, 3.),
+            );
+            ui.painter().rect_filled(lit, 2, MIST);
+            ui.ctx().request_repaint_after(if self.reduce_motion {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            });
+            return;
+        }
+        line(
+            ui,
+            tr!("No titles available. Check your connection or providers."),
+        );
+        ui.add_space(10.);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            if btn(ui, word!("Try again"), true) {
+                self.refresh()
+            }
+            if btn(ui, word!("Settings"), false) {
+                self.go(Page::Settings)
+            }
+        });
+    }
     /// The ways to narrow the picks, as a row of small pills.
     fn filters(&mut self, ui: &mut Ui, channels: &[(Option<usize>, String)]) {
         let chosen = self.channel;
         let mut pick = None;
-        scroller(ui, ScrollArea::horizontal())
-            .id_salt("filters")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.;
-                    for (id, name) in channels {
-                        if tab(ui, name, *id == chosen) {
-                            pick = Some(*id);
-                        }
+        shelf_scroll(ui, "filters", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                for (id, name) in channels {
+                    if tab(ui, name, *id == chosen) {
+                        pick = Some(*id);
                     }
-                });
+                }
             });
+        });
         if let Some(id) = pick {
             self.choose(id);
         }
@@ -1741,38 +1766,36 @@ impl App {
                 ui.label(hint);
                 return;
             }
-            scroller(ui, ScrollArea::horizontal())
-                .id_salt("picks-leaning-row")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.;
-                        if !leaning.is_empty() {
-                            ui.label(RichText::new(tr!("Leaning")).size(13.5).color(GREY));
-                            for tag_word in leaning {
-                                mood_tag(ui, tag_word);
-                            }
-                        } else {
-                            ui.label(hint);
+            shelf_scroll(ui, "picks-leaning-row", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    if !leaning.is_empty() {
+                        ui.label(RichText::new(tr!("Leaning")).size(13.5).color(GREY));
+                        for tag_word in leaning {
+                            mood_tag(ui, tag_word);
                         }
-                        for (label, _) in &moods {
-                            let p_chip = Pill::new(say(label))
-                                .icon(&icons::SPARKLES)
-                                .size(Size::Small)
-                                .look(Look::Solid);
-                            if activate(
-                                pill_with_keycap(
-                                    ui,
-                                    lamp,
-                                    p_chip,
-                                    Some(KeyHint::PlainIcon(&icons::CLOSE)),
-                                )
-                                .tip(tr!("Tap to remove mood")),
-                            ) {
-                                *toggle_mood_off = Some(label.clone());
-                            }
+                    } else {
+                        ui.label(hint);
+                    }
+                    for (label, _) in &moods {
+                        let p_chip = Pill::new(say(label))
+                            .icon(&icons::SPARKLES)
+                            .size(Size::Small)
+                            .look(Look::Solid);
+                        if activate(
+                            pill_with_keycap(
+                                ui,
+                                lamp,
+                                p_chip,
+                                Some(KeyHint::PlainIcon(&icons::CLOSE)),
+                            )
+                            .tip(tr!("Tap to remove mood")),
+                        ) {
+                            *toggle_mood_off = Some(label.clone());
                         }
-                    });
+                    }
                 });
+            });
         };
 
         let size = if compact { Size::Small } else { Size::Normal };
@@ -2515,27 +2538,25 @@ impl App {
         let mut open: Option<Film> = None;
         let mut play: Option<Film> = None;
         let mut remove: Option<Film> = None;
-        scroller(ui, ScrollArea::horizontal())
-            .id_salt("duel-shortlist-rich")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.;
-                    for m in &list {
-                        let pct = self.reading.match_pct(self.brain.as_ref(), &self.duel, m);
-                        let star = best_wins >= 2 && self.duel.wins(m) == best_wins;
-                        let (open_m, play_m, rm_m) = self.shortlist_card(ui, m, pct, star, lamp);
-                        if open_m {
-                            open = Some(m.clone());
-                        }
-                        if play_m {
-                            play = Some(m.clone());
-                        }
-                        if rm_m {
-                            remove = Some(m.clone());
-                        }
+        shelf_scroll(ui, "duel-shortlist-rich", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                for m in &list {
+                    let pct = self.reading.match_pct(self.brain.as_ref(), &self.duel, m);
+                    let star = best_wins >= 2 && self.duel.wins(m) == best_wins;
+                    let (open_m, play_m, rm_m) = self.shortlist_card(ui, m, pct, star, lamp);
+                    if open_m {
+                        open = Some(m.clone());
                     }
-                });
+                    if play_m {
+                        play = Some(m.clone());
+                    }
+                    if rm_m {
+                        remove = Some(m.clone());
+                    }
+                }
             });
+        });
         if let Some(m) = open {
             self.open(m);
         } else if let Some(m) = play {
@@ -2910,7 +2931,7 @@ impl App {
             tr!("Play")
         };
         let keep_w = pill_with_keycap_width(ui, tr!("Keep"), true, size, keep_hint);
-        let play_w = pill_with_keycap_width(ui, play_label, true, size, None);
+        let play_w = pill_with_keycap_width(ui, play_label, false, size, None);
         let mut action_widths = vec![keep_w, play_w];
         if !clips.is_empty() {
             action_widths.push(orb_alloc);

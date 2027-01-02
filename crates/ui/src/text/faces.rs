@@ -57,6 +57,8 @@ pub struct Fonts {
     open: Vec<Open>,
     by_name: BTreeMap<String, u32>,
     by_place: Map<Place, u32>,
+    /// Which typeface of the system has an emoji in colours. None: nobody.
+    colours: Map<char, Option<u32>>,
     families: Map<FontFamily, Family>,
     letters: Letters,
     ahead: Ahead,
@@ -79,6 +81,42 @@ fn is_ignored(c: char) -> bool {
         '\u{534d}' | '\u{5350}' | '\u{e0ff}' | '\u{effd}' | '\u{f0ff}' | '\u{f200}'
     )
 }
+/// Whether these letters, of which one sign is made, are to be seen as an emoji, in colours: some always are, others
+/// where a mark after them says so, and none where another one says that it is a letter.
+pub(super) fn is_emoji(letters: &str) -> bool {
+    /// Those that are without a mark, from one to another (Unicode's `Emoji_Presentation`).
+    #[rustfmt::skip]
+    const ALWAYS: &[(u32, u32)] = &[
+        (0x231a, 0x231b), (0x23e9, 0x23ec), (0x23f0, 0x23f0), (0x23f3, 0x23f3), (0x25fd, 0x25fe), (0x2614, 0x2615),
+        (0x2648, 0x2653), (0x267f, 0x267f), (0x2693, 0x2693), (0x26a1, 0x26a1), (0x26aa, 0x26ab), (0x26bd, 0x26be),
+        (0x26c4, 0x26c5), (0x26ce, 0x26ce), (0x26d4, 0x26d4), (0x26ea, 0x26ea), (0x26f2, 0x26f3), (0x26f5, 0x26f5),
+        (0x26fa, 0x26fa), (0x26fd, 0x26fd), (0x2705, 0x2705), (0x270a, 0x270b), (0x2728, 0x2728), (0x274c, 0x274c),
+        (0x274e, 0x274e), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27b0, 0x27b0), (0x27bf, 0x27bf),
+        (0x2b1b, 0x2b1c), (0x2b50, 0x2b50), (0x2b55, 0x2b55), (0x1f004, 0x1f004), (0x1f0cf, 0x1f0cf),
+        (0x1f18e, 0x1f18e), (0x1f191, 0x1f19a), (0x1f1e6, 0x1f1ff), (0x1f201, 0x1f201), (0x1f21a, 0x1f21a),
+        (0x1f22f, 0x1f22f), (0x1f232, 0x1f236), (0x1f238, 0x1f23a), (0x1f250, 0x1f251), (0x1f300, 0x1f320),
+        (0x1f32d, 0x1f335), (0x1f337, 0x1f37c), (0x1f37e, 0x1f393), (0x1f3a0, 0x1f3ca), (0x1f3cf, 0x1f3d3),
+        (0x1f3e0, 0x1f3f0), (0x1f3f4, 0x1f3f4), (0x1f3f8, 0x1f43e), (0x1f440, 0x1f440), (0x1f442, 0x1f4fc),
+        (0x1f4ff, 0x1f53d), (0x1f54b, 0x1f54e), (0x1f550, 0x1f567), (0x1f57a, 0x1f57a), (0x1f595, 0x1f596),
+        (0x1f5a4, 0x1f5a4), (0x1f5fb, 0x1f64f), (0x1f680, 0x1f6c5), (0x1f6cc, 0x1f6cc), (0x1f6d0, 0x1f6d2),
+        (0x1f6d5, 0x1f6d8), (0x1f6dc, 0x1f6df), (0x1f6eb, 0x1f6ec), (0x1f6f4, 0x1f6fc), (0x1f7e0, 0x1f7eb),
+        (0x1f7f0, 0x1f7f0), (0x1f90c, 0x1f93a), (0x1f93c, 0x1f945), (0x1f947, 0x1f9ff), (0x1fa70, 0x1faff),
+    ];
+    let mut letters = letters.chars();
+    let Some(first) = letters.next().filter(|first| *first >= '\u{203c}') else {
+        return false;
+    };
+    match letters.next() {
+        Some('\u{fe0f}') => true,
+        Some('\u{fe0e}') => false,
+        _ => {
+            let at = ALWAYS.partition_point(|(_, last)| *last < first as u32);
+            ALWAYS
+                .get(at)
+                .is_some_and(|(from, _)| *from <= first as u32)
+        }
+    }
+}
 impl Fonts {
     /// `side`: the largest picture that the graphics take.
     pub fn new(side: usize, definitions: FontDefinitions) -> Self {
@@ -89,6 +127,7 @@ impl Fonts {
             open: Vec::new(),
             by_name: BTreeMap::new(),
             by_place: Map::default(),
+            colours: Map::default(),
             families: Map::default(),
             letters: Letters::new(side),
             ahead: Ahead::default(),
@@ -194,14 +233,7 @@ impl Fonts {
         let found = faces.into_iter().find(has).or_else(|| {
             let is_even = *name == FontFamily::Monospace;
             let (place, face) = self.others.as_ref()?.system.with(c_or_space, is_even)?;
-            let key = *self.by_place.entry(place).or_insert_with(|| {
-                self.open.push(Open {
-                    face,
-                    scale: 1.,
-                    is_ours: false,
-                });
-                self.open.len() as u32 - 1
-            });
+            let key = self.open_of_system(place, face);
             let family = self.families.get_mut(name)?;
             if !family.faces.contains(&key) {
                 family.faces.push(key);
@@ -210,6 +242,29 @@ impl Fonts {
         });
         self.family(name).of.insert(c, found);
         found
+    }
+    /// The typeface of the system that has a letter in colours. (The app's own have one for most of them, too: without.)
+    pub(super) fn coloured(&mut self, c: char) -> Option<u32> {
+        if let Some(known) = self.colours.get(&c) {
+            return *known;
+        }
+        let others = self.others.as_ref();
+        let found = others.and_then(|others| others.system.with(c, false));
+        let found =
+            found.filter(|(_, face)| face.glyph(c).is_some_and(|its| face.is_coloured(its)));
+        let found = found.map(|(place, face)| self.open_of_system(place, face));
+        self.colours.insert(c, found);
+        found
+    }
+    fn open_of_system(&mut self, place: Place, face: Arc<Face>) -> u32 {
+        *self.by_place.entry(place).or_insert_with(|| {
+            self.open.push(Open {
+                face,
+                scale: 1.,
+                is_ours: false,
+            });
+            self.open.len() as u32 - 1
+        })
     }
     /// The one that draws the box for a letter that nobody has.
     pub(super) fn first_face(&mut self, name: &FontFamily) -> Option<u32> {
@@ -334,4 +389,30 @@ fn key(job: &LayoutJob) -> u64 {
         section.leading_space.to_bits().hash(&mut key);
     }
     key.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_emoji_is_told_from_a_letter() {
+        let always = ["👋", "🎬", "🍿", "⭐", "🇮🇹", "👩‍🚀", "🫠", "⌚"];
+        assert!(always.into_iter().all(is_emoji));
+        assert!(is_emoji("⚙\u{fe0f}") && is_emoji("❤\u{fe0f}"));
+        let never = [
+            "a",
+            "1",
+            "1\u{fe0f}\u{20e3}",
+            "è",
+            "★",
+            "⚙",
+            "❤",
+            "…",
+            "中",
+            "⭐\u{fe0e}",
+            "",
+        ];
+        assert!(!never.into_iter().any(is_emoji));
+    }
 }

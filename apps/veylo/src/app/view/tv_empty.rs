@@ -116,7 +116,10 @@ impl App {
                 }
             }
         }
-        let p = ui.painter_at(screen);
+        let mut p = ui.painter_at(screen);
+        if loading && self.page != Page::Library {
+            p.multiply_opacity(self.loading_seen(&ctx));
+        }
         let at_px = |x: f32, y: f32| pos2(screen.left() + x * u, screen.top() + y * u);
         p.text(
             at_px(LEFT, 380.),

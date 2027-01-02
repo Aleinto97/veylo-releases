@@ -1061,11 +1061,36 @@ pub(crate) fn shelf_target(offset: f32, visible: f32, content: f32, dir: f32) ->
 pub(crate) fn shelf_more(offset: f32, visible: f32, content: f32) -> (bool, bool) {
     (offset > 2., offset + visible < content - 2.)
 }
-/// How far a sideways row's clip reaches past its column on each side, so a lifted card
-/// or its focus ring at the edge is not cut.
-const BLEED: f32 = 8.;
+/// How far a sideways row reaches past its column on each side: to the window's edge where there
+/// is only the page's margin on the way, so that its cards come in and go out there; else so far
+/// that a lifted card or its focus ring at the edge is not cut.
+fn reach(ui: &Ui, column: Rect) -> [f32; 2] {
+    const LEAST: f32 = 8.;
+    /// The widest margin a page has.
+    const MARGIN: f32 = 48.;
+    let window = ui.ctx().content_rect();
+    let bars = system_insets(ui.ctx());
+    let side = |free: f32, bar: f32| match free {
+        free if free > LEAST && free <= MARGIN + bar + 1. => free,
+        _ => LEAST,
+    };
+    [
+        side(column.left() - window.left(), bars.left),
+        side(window.right() - column.right(), bars.right),
+    ]
+}
+/// That much, as the margin that keeps the cards in their column.
+fn margin([left, right]: [f32; 2]) -> Margin {
+    let [left, right] = [left, right].map(|side| side.round() as i8);
+    Margin {
+        left,
+        right,
+        top: 0,
+        bottom: 0,
+    }
+}
 /// A sideways row of cards in a scroll area with no bar. With a mouse in hand, an end with
-/// more past it darkens under the pointer and says so, and a press there pages the row (a jump
+/// more past it steps back under the pointer and says so, and a press there pages the row (a jump
 /// under Reduce motion). A finger swipes, a remote steps.
 pub(crate) fn shelf_scroll<R>(
     ui: &mut Ui,
@@ -1081,9 +1106,11 @@ pub(crate) fn shelf_scroll<R>(
     let ctx = ui.ctx().clone();
     let base = Id::unique(&salt);
     let go_id = base.with("shelf-go");
+    let column = ui.available_rect_before_wrap();
+    let reach = reach(ui, column).map(f32::round);
     let mut area = scroller(ui, ScrollArea::horizontal())
         .id_salt(salt)
-        .content_margin(Margin::symmetric(BLEED as i8, 0));
+        .content_margin(margin(reach));
     if let Some(go) = ctx.data(|d| d.get_temp::<Go>(go_id)) {
         let now = ctx.input(|i| i.time);
         let (x, landed) = if still(&ctx) {
@@ -1098,37 +1125,57 @@ pub(crate) fn shelf_scroll<R>(
             ctx.request_repaint();
         }
     }
-    // The row is laid out `BLEED` wider on both sides with that much margin inside, so its
-    // cards stay in the column while the clip reaches past it.
-    let wide = ui.available_rect_before_wrap().expand2(vec2(BLEED, 0.));
+    // The row is laid out so much wider with that much margin inside: its cards stay in the
+    // column while they are seen past it.
+    let within = |r: Rect| {
+        let x = r.left() + reach[0]..=(r.right() - reach[1]).max(r.left() + reach[0]);
+        Rect::from_x_y_ranges(x, r.y_range())
+    };
+    let wide = Rect::from_x_y_ranges(
+        column.left() - reach[0]..=column.right() + reach[1],
+        column.y_range(),
+    );
     let mut row = ui.new_child(UiBuilder::new().max_rect(wide).layout(*ui.layout()));
+    let first = ui.painter().many();
     let out = area.show(&mut row, add);
-    ui.advance_cursor_after_rect(row.min_rect().shrink2(vec2(BLEED, 0.)));
+    let cards = first..ui.painter().many();
+    ui.advance_cursor_after_rect(within(row.min_rect()));
     if hand(&ctx) != Hand::Mouse {
         return out.inner;
     }
     // The row is as tall as its cards: the viewport's own height is what was left of the
     // page when it was laid out, which is nothing far down a long page.
     let view = Rect::from_min_size(
-        out.inner_rect.min + vec2(BLEED, 0.),
-        vec2(out.inner_rect.width() - 2. * BLEED, out.content_size.y),
+        out.inner_rect.min,
+        vec2(out.inner_rect.width(), out.content_size.y),
     );
+    let view = within(view);
     let (offset, visible, content) = (
         out.state.clamped_offset().x,
         view.width(),
         out.content_size.x,
     );
     let (left, right) = shelf_more(offset, visible, content);
+    let all = Rect::from_x_y_ranges(out.inner_rect.x_range(), view.y_range());
     let over = ctx
         .input(|i| i.pointer.hover_pos())
-        .is_some_and(|p| view.contains(p));
-    if over && (left || right) && view.height() > 80. {
+        .is_some_and(|p| all.contains(p));
+    let (over, time) = (over && view.height() > 80., ui.style().animation_time);
+    let near = ctx.animate_bool_with_time(base.with("shelf-near"), over, time);
+    if near > 0. && (left || right) {
         // How far the end reaches into the row: less than half a card.
-        const END: f32 = 84.;
-        let span = view.x_range().expand(BLEED);
-        for (shown, dir, name, x) in [
-            (left, -1., tr!("Scroll left"), span.min..=span.min + END),
-            (right, 1., tr!("Scroll right"), span.max - END..=span.max),
+        const END: f32 = 76.;
+        let span = out.inner_rect.x_range();
+        let mut ends = egui::epaint::Ends {
+            at: [span.min, span.max],
+            wide: END + reach[0].max(reach[1]),
+            gone: [0.; 2],
+        };
+        let (from, to) = (span.min + ends.wide, span.max - ends.wide);
+        let mut words = vec![];
+        for (end, shown, dir, name, x) in [
+            (0, left, -1., tr!("Scroll left"), span.min..=from),
+            (1, right, 1., tr!("Scroll right"), to..=span.max),
         ] {
             if !shown {
                 continue;
@@ -1139,15 +1186,13 @@ pub(crate) fn shelf_scroll<R>(
                 .interact(r, id, Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-            let hot = ctx.animate_bool_with_time(id, resp.hovered(), ui.style().animation_time);
+            let hot = ctx.animate_bool_with_time(id, resp.hovered(), time);
             let p = ui.painter();
-            // Dark enough at the very end for a word to be read over any poster.
-            let deep = egui::lerp(0.42..=0.9, hot);
-            crate::art::sheet(p, r, &[0., 0.3, 0.62, 1.], &[0., 1.], None, |x, _| {
-                let x = if dir < 0. { 1. - x } else { x };
-                let a = crate::art::ramp(&[(0., 0.), (0.3, 0.34), (0.7, 0.92), (1., 1.)], x);
-                C::from_black_alpha((255. * deep * a) as u8)
-            });
+            // The cards step back from the end, so far that a word has its place there.
+            let beyond = [offset, content - visible - offset][end];
+            let much = near * (beyond / 28.).clamp(0., 1.);
+            ends.gone[end] = much * egui::lerp(0.55..=1., hot);
+            ends.at[end] -= dir * 44. * much * hot;
             if hot > 0. {
                 let g = p.layout_no_wrap(tr!("More").to_owned(), strong(13.), WHITE);
                 let at = if dir < 0. {
@@ -1155,7 +1200,7 @@ pub(crate) fn shelf_scroll<R>(
                 } else {
                     Align2::RIGHT_CENTER.align_size_within_rect(g.size(), r.shrink2(vec2(12., 0.)))
                 };
-                p.galley(at.min, g, white(hot));
+                words.push((at.min, g, white(hot * much)));
             }
             if activate(resp) {
                 let from = offset;
@@ -1165,6 +1210,11 @@ pub(crate) fn shelf_scroll<R>(
                 ctx.data_mut(|d| d.insert_temp(go_id, Go { from, to, start }));
                 ctx.request_repaint();
             }
+        }
+        let p = ui.painter();
+        p.end_softly(cards, ends);
+        for (at, word, ink) in words {
+            p.galley(at, word, ink);
         }
     }
     out.inner
@@ -1346,7 +1396,8 @@ pub(crate) fn picture(
     rise: f32,
 ) {
     let uv = crate::art::cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, rise);
-    p.add(egui::epaint::RectShape::filled(r, corners, C::WHITE).with_texture(tex.id(), uv));
+    let light = C::WHITE.gamma_multiply(crate::art::risen(p, tex));
+    p.add(egui::epaint::RectShape::filled(r, corners, light).with_texture(tex.id(), uv));
 }
 /// A run of shade from top to bottom, baked once into a small texture so that it can be
 /// laid over a picture with the picture's rounded corners (a mesh would spill past them).
@@ -1874,24 +1925,29 @@ pub(crate) fn field(
 /// A row of pills that scrolls sideways when it runs out of room. The scrolling area
 /// reaches a little past its box, so a focus ring at either end is not cut off.
 pub(crate) fn pill_strip(ui: &mut Ui, salt: &str, width: f32, add: impl FnOnce(&mut Ui)) {
-    const BLEED: f32 = 8.;
+    const ABOVE: f32 = 8.;
     let (r, _) = ui.allocate_exact_size(vec2(width, 38.), Sense::hover());
-    let mut child = ui.new_child(UiBuilder::new().max_rect(r.expand(BLEED)).id_salt(salt));
+    let reach = reach(ui, r);
+    let wide = Rect::from_min_max(r.min - vec2(reach[0], ABOVE), r.max + vec2(reach[1], ABOVE));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(wide).id_salt(salt));
     scroller(&child, ScrollArea::horizontal())
         .id_salt(salt)
         .auto_shrink([false, false])
         .show(&mut child, |ui| {
-            Frame::NONE
-                .inner_margin(Margin::same(BLEED as i8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.;
-                        add(ui);
-                    });
+            let margin = Margin {
+                top: ABOVE as i8,
+                bottom: ABOVE as i8,
+                ..margin(reach)
+            };
+            Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    add(ui);
                 });
+            });
         });
 }
-/// A row of cards that scrolls sideways (its clip reaches past the column: see [`BLEED`]).
+/// A row of cards that scrolls sideways (it reaches past its column: see [`reach`]).
 pub(crate) fn strip(ui: &mut Ui, salt: &str, gap: f32, add: impl FnOnce(&mut Ui)) {
     shelf_scroll(ui, salt, |ui| {
         ui.horizontal_top(|ui| {
@@ -2437,9 +2493,18 @@ pub(crate) fn orb_tip(ui: &egui::Ui, resp: &egui::Response, r: egui::Rect, tip: 
     let show = if resp.has_focus() {
         true
     } else if resp.hovered() {
-        let since = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(key, || now));
+        // (Asked before: the context has one lock for all.)
+        let pressed = resp.clicked();
+        let since = ctx.data_mut(|d| {
+            let since = d.get_temp_mut_or_insert_with(key, || now);
+            if pressed {
+                // Who pressed it knows what it does; what it opened is not to be hidden.
+                *since = f64::INFINITY;
+            }
+            *since
+        });
         let wait = 0.35 - (now - since);
-        if wait > 0. {
+        if wait > 0. && wait.is_finite() {
             ctx.request_repaint_after_secs(wait as f32);
         }
         wait <= 0.

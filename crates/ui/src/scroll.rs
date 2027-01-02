@@ -5,6 +5,7 @@
 //! as by a rubber band.
 
 use std::hash::Hash;
+use std::ops::Range;
 
 use crate::color::Color32;
 use crate::context::Context;
@@ -14,7 +15,7 @@ use crate::input::MouseWheelSource;
 use crate::math::{easing, lerp, remap, remap_clamp, GuiRounding, Rangef, Rect, Vec2};
 use crate::names::Id;
 use crate::response::Response;
-use crate::shape::{Margin, Mesh, Shape};
+use crate::shape::{Ends, Margin, Mesh, Shape};
 use crate::ui::{Ui, UiBuilder};
 
 /// Where it is, between two frames.
@@ -217,6 +218,7 @@ impl ScrollArea {
         (clip.min[way], clip.max[way]) = (place.min[way], place.max[way]);
         part.set_clip_rect(clip.intersect(ui.clip_rect()));
         part.scrolls = true;
+        let first = ui.painter().many();
         let wanted = ctx.now(|now| std::mem::take(&mut now.scroll_to));
         let inner = Frame::NONE
             .inner_margin(self.margin)
@@ -282,7 +284,12 @@ impl ScrollArea {
             }
         }
         ui.advance_cursor_after_rect(whole);
-        shade(ui, inner_rect, way, state.offset, most);
+        if way == 0 {
+            let beyond = [state.offset, most - state.offset];
+            end_softly(ui, inner_rect, beyond, first..ui.painter().many());
+        } else {
+            shade(ui, inner_rect, way, state.offset, most);
+        }
         let is_hovered = is_under && ctx.dragged_id().is_none();
         let is_near = glow(&ctx, id.with("near"), is_hovered, is_dragged || is_turned);
         if is_too_large && self.has_bar {
@@ -488,6 +495,30 @@ fn asked(part: &Ui, way: usize, offset: f32) -> Option<(f32, crate::style::Scrol
         how = target.how;
     }
     (delta != 0.).then_some((delta, how))
+}
+/// A row that goes on beyond an edge goes away towards it, these shapes of its layer. (Not where the
+/// window ends: that is no edge of it.)
+fn end_softly(ui: &Ui, place: Rect, beyond: [f32; 2], shapes: Range<usize>) {
+    /// How long before the edge.
+    const WIDE: f32 = 28.;
+    let window = ui.ctx().content_rect();
+    let is_within = [
+        place.min.x > window.min.x + 0.5,
+        place.max.x < window.max.x - 0.5,
+    ];
+    let gone = [0, 1].map(|end| match is_within[end] {
+        true => (beyond[end] / WIDE).clamp(0., 1.),
+        false => 0.,
+    });
+    if gone == [0.; 2] {
+        return;
+    }
+    let ends = Ends {
+        at: [place.min.x, place.max.x],
+        wide: WIDE,
+        gone,
+    };
+    ui.painter().end_softly(shapes, ends);
 }
 /// Darker where it goes on beyond the edge.
 fn shade(ui: &Ui, place: Rect, way: usize, offset: f32, most: f32) {

@@ -22,6 +22,12 @@ Apple M1, its own graphics, 1920 x 1080 (phone: 1080 x 2400); three runs of each
 | **Computer** 0.49.0 | 1,253 | 192 | 442 ms | 2.32 ms | 2.68 s | 4,826 M | 1,400,000 | 5,322 |
 | 0.50.0 | 1,250 | 192 | **239 ms** | **1.33 ms** | **1.93 s** | **2,330 M** | **616,000** | **2,795** |
 
+0.51.0 was a round for the eye, and measured against 0.50.0 on another evening, one after the other, so here are the
+differences: instructions **-23 %** on a phone and **-7 %** on a computer (the cards of a shelf that are far from what
+is seen only take their room), the same on a television; requests for memory -10 %, -6 % and the same. The time of the
+processor went the same way (phone 150 to 129 ms, computer 299 to 294 ms, television 190 to 180 ms), the graphics do
+as much as before. More goes to the graphics for a phone's posters (+15 %): they come as sharp as its screen now.
+
 (Which frames are the same as the one before is counted since 0.50.0; what stands beside 0.49.0 is what its pages did
 under that count.) "Screens painted" is how often every point of the screen was painted in all frames together: what a television's
 graphics have most to do with. The heaviest frame of a television (its Search opened for the first time) went from 37

@@ -364,13 +364,54 @@ const CAPTION: f32 = 28.;
 fn poster_height(width: f32) -> f32 {
     (width * 1.5).round()
 }
+/// The size a poster is fetched at, one on all pages of a screen: for the largest it is drawn on a
+/// shelf, under the hand.
+fn poster_side(ctx: &Context) -> u32 {
+    art::poster_size(poster_height(156.) * LIFT * ctx.pixels_per_point())
+}
 /// The height a whole card takes: room for the lift above and below the artwork, then
 /// the line of facts.
 fn card_height(width: f32) -> f32 {
     poster_height(width) + 8. + CAPTION
 }
-/// Space between two rows of cards in a grid.
-const GRID_LEAD: f32 = 10.;
+/// Space between two rows of cards in a grid: a line of facts is nearer to its own poster than to
+/// the next row's.
+const GRID_LEAD: f32 = 12.;
+/// Space between two posters beside each other.
+const BESIDE: f32 = 16.;
+/// How many posters stand beside each other in a column this wide, and how wide each is then: about
+/// as wide as on a shelf, and so that they fill the column.
+fn grid_of(column: f32, usual: f32) -> (usize, f32) {
+    let many = ((column + BESIDE) / (usual + BESIDE)).round().max(2.);
+    let wide = ((column + BESIDE) / many - BESIDE).floor();
+    (many as usize, wide)
+}
+/// Posters in as many columns as fit. Only the rows on screen are built.
+fn poster_grid(ui: &mut Ui, name: &str, items: &[Film], mut card: impl FnMut(&mut Ui, &Film, f32)) {
+    let w = ui.available_width();
+    let (many, width) = grid_of(w, poster_width(ui));
+    let gap = (w - width * many as f32) / (many - 1) as f32;
+    let high = card_height(width);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, 0.);
+        for (i, row) in items.chunks(many).enumerate() {
+            let outer = Rect::from_min_size(ui.next_widget_position(), vec2(w, high + GRID_LEAD));
+            if !ui.is_rect_visible(outer.expand(high)) {
+                ui.allocate_space(outer.size());
+                continue;
+            }
+            ui.push_id((name, i), |ui| {
+                let size = outer.size();
+                ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Min), |ui| {
+                    for f in row {
+                        card(ui, f, width);
+                    }
+                })
+            });
+            ui.add_space(GRID_LEAD);
+        }
+    });
+}
 /// Whether a poster is a BetterPosters picture: those are stamped with the genre, the
 /// rating and badges ("In Theaters", "#3 Today", "Oscar Nominee") inside the image. The
 /// catalogs name them by URL (`btttr.cc/poster/...`, `poster-q`, `poster-n`).
@@ -571,7 +612,8 @@ impl App {
                 for _ in 0..posters {
                     let size = vec2(width, card_height(width));
                     let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let r = Rect::from_min_size(r.min + vec2(0., 6.), vec2(width, width * 1.5));
+                    let size = vec2(width, poster_height(width));
+                    let r = Rect::from_min_size(r.min + vec2(0., 4.), size);
                     ui.painter().rect_filled(r, POSTER_RADIUS, white(0.05));
                 }
             });
@@ -584,14 +626,51 @@ impl App {
         ui.add_space(26.);
         ui.label(heading(name, head(20.), WHITE));
         ui.add_space(4.);
-        let width = poster_width(ui);
-        shelf_scroll(ui, (name, items[0].id.as_str()), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.;
-                for f in items {
-                    self.poster(ui, f, width);
+        let salt = (name, items[0].id.as_str());
+        shelf_scroll(ui, salt, |ui| self.poster_row(ui, items));
+    }
+    /// The posters of a shelf beside each other. Those far from what is seen only take their room:
+    /// of the others the keyboard finds the next ones, and the one it is on stays there.
+    fn poster_row(&mut self, ui: &mut Ui, items: &[Film]) {
+        /// So many are there beyond what is seen, and so many after them are fetched.
+        const BEYOND: usize = 2;
+        let (width, side) = (poster_width(ui), poster_side(ui.ctx()));
+        let (high, step) = (card_height(width), width + BESIDE);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = BESIDE;
+            let screen = ui.ctx().content_rect();
+            let at = ui.next_widget_position();
+            let place = |x: f32| ((x - at.x) / step).max(0.) as usize;
+            let first = place(screen.left()).saturating_sub(BEYOND);
+            let last = (place(screen.right()) + 1 + BEYOND).min(items.len());
+            let is_near = at.y < screen.bottom() + screen.height()
+                && at.y + high > screen.top() - screen.height();
+            let mut here = if is_near { first.min(last)..last } else { 0..0 };
+            if let Some(on) = ui.memory(|m| m.focused()) {
+                if let Some(i) = (0..items.len()).find(|i| ui.id_ahead(*i) == on) {
+                    // (With those beside it: they are where the keyboard goes next.)
+                    let its = i.saturating_sub(BEYOND)..(i + 1 + BEYOND).min(items.len());
+                    here = match here.is_empty() {
+                        true => its,
+                        false => here.start.min(its.start)..here.end.max(its.end),
+                    };
                 }
-            });
+            }
+            let room = |ui: &mut Ui, many: usize| {
+                if many > 0 {
+                    ui.allocate_space(vec2(many as f32 * step - BESIDE, high));
+                    ui.skip_ids(many - 1);
+                }
+            };
+            room(ui, here.start);
+            for f in &items[here.clone()] {
+                self.poster(ui, f, width);
+            }
+            room(ui, items.len() - here.end);
+            if is_near {
+                let next = items[here.end..].iter().take(BEYOND);
+                next.for_each(|f| self.art.ahead(f, side));
+            }
         });
     }
     /// The poster card every page uses: the artwork with rounded corners and a thin rim,
@@ -631,6 +710,8 @@ impl App {
         let (outer, resp) = ui.allocate_exact_size(vec2(width, card_height(width)), Sense::click());
         if !ui.is_rect_visible(outer.expand(24.)) {
             reveal(&resp);
+            // The next ones along the shelf, and the shelf below.
+            self.art.ahead(f, poster_side(ui.ctx()));
             return false;
         }
         resp.widget_info(|| {
@@ -658,15 +739,15 @@ impl App {
         let r = Rect::from_center_size(seat.center(), seat.size() * scale);
         let from = motion::painted(ui.ctx(), ui.layer_id());
         let p = ui.painter();
-        let size = art::poster_size(ui.ctx().pixels_per_point());
+        let size = poster_side(ui.ctx());
         let poster = self.art.poster(ui.ctx(), f, size).map(|(t, _)| t);
         let ink = C::from_black_alpha((70. + 70. * hot) as u8);
         art::seat(p, r, POSTER_RADIUS, (ink, 22, 10), poster.as_ref());
-        if let Some(tex) = &poster {
-            art::cover(p, r, tex, POSTER_RADIUS as u8);
-        } else {
+        let named = self.art.name_seen(ui.ctx(), f, size, poster.as_ref());
+        if named > 0. {
             // No picture: the film's name, centred, in the display face at 60 % white.
-            let mut job = heading(&f.title(), head(18.), white(0.6));
+            let ink = white(0.6 * named);
+            let mut job = heading(&f.title(), head(18.), ink);
             job.wrap.max_width = (width - 24.).max(24.);
             job.wrap.max_rows = 4;
             job.halign = Align::Center;
@@ -674,8 +755,11 @@ impl App {
             p.galley(
                 pos2(r.center().x, r.center().y - name.size().y * 0.5),
                 name,
-                white(0.6),
+                ink,
             );
+        }
+        if let Some(tex) = &poster {
+            art::cover(p, r, tex, POSTER_RADIUS as u8);
         }
         let status = self.known(f);
         if backend::in_progress(&status) {
@@ -701,7 +785,7 @@ impl App {
         let (year, score) = caption_facts(f);
         facts(
             p,
-            pos2(outer.left() + 1., outer.bottom() - 10.),
+            pos2(outer.left() + 1., seat.bottom() + 19.),
             year,
             score,
             13.,
@@ -786,30 +870,7 @@ impl App {
         confirmed
     }
     fn grid(&mut self, ui: &mut Ui, items: &[Film]) {
-        let w = ui.available_width();
-        let gap = 16.;
-        let width = poster_width(ui);
-        let n = (((w + gap) / (width + gap)).floor() as usize).max(2);
-        let row_height = card_height(width) + GRID_LEAD;
-        for (i, row) in items.chunks(n).enumerate() {
-            let outer = Rect::from_min_size(ui.next_widget_position(), vec2(w, row_height));
-            if !ui.is_rect_visible(outer.expand(row_height)) {
-                ui.allocate_space(outer.size());
-                continue;
-            }
-            ui.push_id(i, |ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(w, row_height),
-                    Layout::left_to_right(Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for f in row {
-                            self.poster(ui, f, width);
-                        }
-                    },
-                )
-            });
-        }
+        poster_grid(ui, "grid", items, |ui, f, width| self.poster(ui, f, width));
     }
 }
 #[cfg(test)]
@@ -856,6 +917,18 @@ mod poster_tests {
         assert_eq!(poster_width_for(1920., true), 176.);
         assert_eq!(poster_height(156.), 234.);
         assert_eq!(card_height(156.), 234. + 8. + CAPTION);
+    }
+    #[test]
+    fn a_grid_fills_its_column_with_posters_about_as_wide_as_on_a_shelf() {
+        for column in (280..3000).step_by(7) {
+            let usual = if column < 900 { 140. } else { 156. };
+            let (many, wide) = grid_of(column as f32, usual);
+            let gap = (column as f32 - wide * many as f32) / (many - 1) as f32;
+            assert!((BESIDE..BESIDE + 3.).contains(&gap), "{column}: {gap}");
+            let widest = if column < 900 { 1.4 } else { 1.15 };
+            let fits = usual / 1.25..usual * widest;
+            assert!(fits.contains(&wide), "{column}: {wide}");
+        }
     }
     #[test]
     fn tagged_posters_are_the_betterposters_pictures() {

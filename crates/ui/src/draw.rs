@@ -9,7 +9,7 @@ use crate::color::Color32;
 use crate::math::{pos2, remap, vec2, GuiRounding, Pos2, Rect, Rot2, Vec2};
 use crate::picture::TextureId;
 use crate::shape::{
-    Call, CircleShape, ClippedShape, CornerRadius, Does, Drawing, Mesh, PathShape, RectShape,
+    Call, CircleShape, ClippedShape, CornerRadius, Does, Drawing, Ends, Mesh, PathShape, RectShape,
     Shape, Sheet, Stamp, StampShape, Stroke, StrokeKind, TextShape, Vertex, WHITE_UV,
 };
 use crate::text::{Disc, Fonts};
@@ -421,6 +421,28 @@ fn lay(
     }
 }
 
+/// What of an area (without corners that are bent inwards) lies to one side of a line from top to bottom: to the right
+/// of it, or to the left where `way` is -1.
+fn cut(area: &[Vertex], line: f32, way: f32, out: &mut Vec<Vertex>) {
+    out.clear();
+    let far = |its: &Vertex| (its.pos.x - line) * way;
+    for (i, a) in area.iter().enumerate() {
+        let b = &area[(i + 1) % area.len()];
+        let (here, next) = (far(a), far(b));
+        if here >= 0. {
+            out.push(*a);
+        }
+        if (here > 0. && next < 0.) || (here < 0. && next > 0.) {
+            let t = here / (here - next);
+            out.push(Vertex {
+                pos: pos2(line, a.pos.y + (b.pos.y - a.pos.y) * t),
+                uv: a.uv + (b.uv - a.uv) * t,
+                color: a.color.lerp_to_gamma(b.color, t),
+            });
+        }
+    }
+}
+
 /// Makes triangles for a screen. (It is kept from one frame to the next, with all its room.)
 pub(crate) struct Drawer {
     pixels_per_point: f32,
@@ -429,6 +451,9 @@ pub(crate) struct Drawer {
     /// All there is to be seen.
     screen: Rect,
     clip: Rect,
+    /// Where what is drawn now goes away towards an edge.
+    ends: Vec<Ends>,
+    ending: Ending,
     /// One point of the picture of the letters, and of that of those which have colours of their own.
     letter: Vec2,
     coloured: Vec2,
@@ -444,6 +469,14 @@ pub(crate) struct Drawer {
     /// What became of those that were laid down as one in the last frame: most are the same in the next.
     laid: Vec<Laid>,
 }
+/// What is needed to let something end softly.
+#[derive(Default)]
+struct Ending {
+    its: Vec<u32>,
+    before: Vec<Vertex>,
+    rest: Vec<Vertex>,
+    ending: Vec<Vertex>,
+}
 struct Laid {
     sheets: Vec<Arc<Sheet>>,
     mesh: Mesh,
@@ -456,6 +489,8 @@ impl Default for Drawer {
             soft: 1.,
             screen: Rect::NOTHING,
             clip: Rect::EVERYTHING,
+            ends: Vec::new(),
+            ending: Ending::default(),
             letter: Vec2::ZERO,
             coloured: Vec2::ZERO,
             discs: Vec::new(),
@@ -521,6 +556,14 @@ impl Drawer {
         match shape {
             Shape::Noop => {}
             Shape::Vec(all) => all.into_iter().for_each(|its| self.one(its, to)),
+            Shape::Ending(its) => {
+                self.lay(to);
+                let (shape, ends) = *its;
+                self.ends.push(ends);
+                self.one(shape, to);
+                self.lay(to);
+                self.ends.pop();
+            }
             Shape::Callback(its) => {
                 self.lay(to);
                 let does = Does::Callback(its);
@@ -579,6 +622,7 @@ impl Drawer {
                     _ => None,
                 };
                 self.triangles(shape, id);
+                self.end_softly(from);
                 let end = self.mesh.indices.len();
                 if end > from {
                     self.call(id, place, from..end, to);
@@ -586,8 +630,9 @@ impl Drawer {
                 if let Some(its) = coloured {
                     let mut mesh = std::mem::take(&mut self.mesh);
                     self.text(&its, true, &mut mesh);
-                    let last = mesh.indices.len();
                     self.mesh = mesh;
+                    self.end_softly(end);
+                    let last = self.mesh.indices.len();
                     if last > end {
                         self.call(TextureId::COLOURED, place, end..last, to);
                     }
@@ -629,12 +674,73 @@ impl Drawer {
                 }
             }
         }
+        self.end_softly(from);
         let end = self.mesh.indices.len();
         self.call(id, rect.expand(self.soft), from..end, to);
         self.clip = clip;
         // (Its room stays for the next ones.)
         self.sheets = sheets;
         self.sheets.clear();
+    }
+    /// The triangles from here on go away towards the edges of [`Self::ends`]: they are cut where that begins, and
+    /// less and less is left of them from there to the edge, where they end.
+    fn end_softly(&mut self, from: usize) {
+        for i in 0..self.ends.len() {
+            let ends = self.ends[i];
+            for (end, way) in [(0, 1.), (1, -1.)] {
+                if ends.gone[end] > 0. {
+                    self.end_at(from, &ends, end, way);
+                }
+            }
+        }
+    }
+    fn end_at(&mut self, from: usize, ends: &Ends, end: usize, way: f32) {
+        let edge = ends.at[end];
+        let Mesh {
+            vertices, indices, ..
+        } = &mut self.mesh;
+        let Ending {
+            its,
+            before,
+            rest,
+            ending,
+        } = &mut self.ending;
+        its.clear();
+        its.extend(indices.drain(from..));
+        let Some(first) = its.iter().min() else {
+            return;
+        };
+        let own = *first as usize..vertices.len();
+        // How far within the edge: where it goes away, and beside that.
+        let within = |x: f32| (x - edge) * way;
+        for three in its.chunks_exact(3) {
+            let corners = [0, 1, 2].map(|i| vertices[three[i] as usize]);
+            let [a, b, c] = corners.map(|its| within(its.pos.x));
+            let (least, most) = (a.min(b).min(c), a.max(b).max(c));
+            if least >= ends.wide || (least >= 0. && most <= ends.wide) {
+                indices.extend_from_slice(three);
+            } else if most > 0. {
+                let begins = edge + way * ends.wide;
+                cut(&corners, begins, way, before);
+                cut(&corners, begins, -way, rest);
+                cut(rest, edge, way, ending);
+                for its in ending.iter_mut() {
+                    its.color = its.color.gamma_multiply(ends.left(end, its.pos.x));
+                }
+                for part in [&*before, &*ending] {
+                    let first = vertices.len() as u32;
+                    vertices.extend_from_slice(part);
+                    let others = 2..part.len().max(2) as u32;
+                    indices.extend(others.flat_map(|i| [first, first + i - 1, first + i]));
+                }
+            }
+        }
+        // (Those that lie in it as a whole keep their corners.)
+        for its in &mut vertices[own] {
+            if (0.0..ends.wide).contains(&within(its.pos.x)) {
+                its.color = its.color.gamma_multiply(ends.left(end, its.pos.x));
+            }
+        }
     }
     /// Whether this is one colour all over the screen, and nothing is seen through it.
     fn covers_all(&self, shape: &Shape) -> Option<Color32> {
@@ -714,7 +820,8 @@ impl Drawer {
             | Shape::Vec(_)
             | Shape::Sheet(_)
             | Shape::Callback(_)
-            | Shape::Clear(_) => {}
+            | Shape::Clear(_)
+            | Shape::Ending(_) => {}
         }
         self.mesh = mesh;
     }
@@ -1252,6 +1359,40 @@ mod tests {
             let most = Rect::from_min_max(pos2(4., 4.), pos2(20., 20.)).expand(4.);
             assert!(most.contains_rect(all), "{all:?}");
         }
+    }
+    /// What goes on beyond an edge goes away towards it, and the rest is as it was.
+    #[test]
+    fn a_row_ends_softly_where_it_is_cut_off() {
+        let ends = Ends {
+            at: [20., 120.],
+            wide: 20.,
+            gone: [0.5, 1.],
+        };
+        let whole = Shape::rect_filled(
+            Rect::from_min_max(pos2(0., 10.), pos2(200., 40.)),
+            6,
+            Color32::from_white_alpha(200),
+        );
+        let sheet = Sheet {
+            rect: Rect::from_min_max(pos2(0., 10.), pos2(200., 40.)),
+            picture: None,
+            is_opaque: false,
+            across: vec![0., 1.],
+            down: vec![0., 1.],
+            colors: vec![Color32::from_white_alpha(200); 4],
+        };
+        for shape in [whole, sheet.into()] {
+            let mesh = drawn(Shape::Ending(Box::new((shape, ends))));
+            let at = |x: f32| cover(&mesh, pos2(x, 24.7)) * 255. / 200.;
+            for (x, left) in [(10.3, 0.), (30.3, 0.757), (60.3, 1.), (110.3, 0.485)] {
+                assert!((at(x) - left).abs() < 0.02, "{x}: {}", at(x));
+            }
+            assert!(at(119.).abs() < 0.07 && at(125.3) == 0.);
+            assert!(mesh.is_valid());
+        }
+        assert!(ends.touches(Rect::from_min_max(pos2(99., 0.), pos2(101., 9.))));
+        assert!(!ends.touches(Rect::from_min_max(pos2(41., 0.), pos2(99., 9.))));
+        assert!(!ends.touches(Rect::NOTHING));
     }
     #[test]
     fn a_circle_has_its_size() {

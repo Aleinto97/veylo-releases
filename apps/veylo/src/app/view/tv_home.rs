@@ -1326,6 +1326,17 @@ impl App {
                 self.art.get(ctx, b, 300);
             }
         }
+        // And the posters that come in next: along this shelf, and of the one below.
+        const SEEN: usize = 8;
+        let side = tv_poster_side(ctx);
+        let wide = shelves[shelf].wide;
+        let along = row.iter().filter(|_| !wide).skip(card + 1).take(SEEN + 4);
+        let below = shelves.get(shelf + 1).filter(|next| !next.wide);
+        let first = below.map_or(0, |next| self.card_kept(&next.name));
+        let below = below.into_iter().flat_map(|next| &*next.films);
+        for m in along.chain(below.skip(first).take(SEEN)) {
+            self.art.ahead(m, side);
+        }
     }
     /// The card a shelf of this page was left on.
     fn card_kept(&self, name: &str) -> usize {
@@ -1364,8 +1375,7 @@ impl App {
         } else if wide && !m.backdrop().is_empty() {
             self.art.get(ctx, m.backdrop(), size)
         } else {
-            let size = art::poster_size(ctx.pixels_per_point());
-            self.art.poster(ctx, m, size)
+            self.art.poster(ctx, m, tv_poster_side(ctx))
         };
         let glow = match (&left, &art) {
             (Some(left), _) => left.light,
@@ -1379,11 +1389,13 @@ impl App {
         let picture = left.as_ref().map(|l| &l.picture);
         let picture = picture.or(art.as_ref().map(|(tex, _)| tex));
         art::seat(p, r, radius, (C::from_black_alpha(110), 18, 6), picture);
-        if let Some(left) = &left {
-            left.paint(p, r, radius.round() as u8, dim);
-        } else if let Some((tex, _)) = &art {
-            art::cover_dim(p, r, tex, radius.round() as u8, dim);
-        } else {
+        // (A wide one has its name at the foot.)
+        let side = tv_poster_side(ctx);
+        let named = match wide {
+            true => 0.,
+            false => self.art.name_seen(ctx, m, side, picture),
+        };
+        if named > 0. {
             let mut job = heading(&m.title(), head(24. * u), white(0.6));
             job.wrap.max_width = (r.width() - 24. * u).max(24.);
             job.wrap.max_rows = 4;
@@ -1392,8 +1404,13 @@ impl App {
             p.galley_with_override_text_color(
                 pos2(r.center().x, r.center().y - name.size().y * 0.5),
                 name,
-                ink(white(0.6)),
+                ink(white(0.6 * named)),
             );
+        }
+        if let Some(left) = &left {
+            left.paint(p, r, radius.round() as u8, dim);
+        } else if let Some((tex, _)) = &art {
+            art::cover_dim(p, r, tex, radius.round() as u8, dim);
         }
         if wide {
             // The name and how much is left, over a shade at the foot of the picture.
@@ -1446,6 +1463,10 @@ impl App {
             glow,
         }
     }
+}
+/// The size a television's posters are fetched at: for one in the light.
+fn tv_poster_side(ctx: &Context) -> u32 {
+    art::poster_size(POSTER.y * FOCUS_SCALE * unit(ctx) * ctx.pixels_per_point())
 }
 /// A card as it was drawn: its picture where it stands, and the colour it lights the room with.
 pub(super) struct Drawn {

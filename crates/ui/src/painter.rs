@@ -1,14 +1,15 @@
 //! Draws into a layer, and only within a part of the screen.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::color::Color32;
 use crate::context::Context;
-use crate::layers::ShapeIdx;
+use crate::layers::{GraphicLayers, PaintList, ShapeIdx};
 use crate::math::{Align2, Pos2, Rangef, Rect};
 use crate::names::LayerId;
 use crate::picture::TextureId;
-use crate::shape::{shape_transform, ClippedShape, CornerRadius, Shape, Stroke, StrokeKind};
+use crate::shape::{shape_transform, ClippedShape, CornerRadius, Ends, Shape, Stroke, StrokeKind};
 use crate::text::{FontId, Galley, LayoutJob};
 
 #[derive(Clone)]
@@ -95,6 +96,25 @@ impl Painter {
         let shape = self.seen(shape);
         self.ctx
             .graphics_mut(|all| all.entry(self.layer).set(at, self.clip, shape));
+    }
+    /// How many shapes its layer has so far.
+    pub fn many(&self) -> usize {
+        let next = |all: &GraphicLayers| all.get(self.layer).map(PaintList::next_idx);
+        self.ctx.graphics(next).map_or(0, |next| next.0)
+    }
+    /// These shapes of its layer go away towards these edges.
+    pub fn end_softly(&self, shapes: Range<usize>, ends: Ends) {
+        self.ctx.graphics_mut(|all| {
+            let list = all.entry(self.layer);
+            for at in shapes {
+                list.mutate_shape(ShapeIdx(at), |its| {
+                    if ends.touches(its.shape.visual_bounding_rect().intersect(its.clip_rect)) {
+                        let shape = std::mem::replace(&mut its.shape, Shape::Noop);
+                        its.shape = Shape::Ending(Box::new((shape, ends)));
+                    }
+                });
+            }
+        });
     }
     pub fn for_each_shape(&self, look: impl FnMut(&ClippedShape)) {
         self.ctx.graphics(|all| {

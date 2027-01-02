@@ -60,6 +60,13 @@ impl GraphicLayers {
     pub fn get_mut(&mut self, layer: LayerId) -> Option<&mut PaintList> {
         self.0.get_mut(&layer)
     }
+    /// The layers that have anything in them, by what they are for.
+    pub fn in_order(&self) -> Vec<(LayerId, &PaintList)> {
+        let all = self.0.iter().filter(|(_, list)| !list.is_empty());
+        let mut all: Vec<_> = all.map(|(layer, list)| (*layer, list)).collect();
+        all.sort_by_key(|(layer, _)| layer.order);
+        all
+    }
     /// All shapes from the lowest to the highest. `order`: of the layers that are known.
     pub(crate) fn take(&mut self, order: &[LayerId]) -> Vec<ClippedShape> {
         self.0.retain(|_, list| !list.is_empty());

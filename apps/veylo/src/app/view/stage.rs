@@ -913,11 +913,7 @@ impl App {
                     &film.poster
                 };
                 if let Some((tex, _)) = self.art.get(ui.ctx(), still_url, decode_w) {
-                    let uv = art::cover_uv(tex.aspect_ratio(), card.aspect_ratio(), 0.5, 0.35);
-                    p.add(
-                        egui::epaint::RectShape::filled(card, 6, C::WHITE)
-                            .with_texture(tex.id(), uv),
-                    );
+                    picture(&p, card, &tex, 6, 0.35);
                 } else {
                     let name = limited(&p, &film.title(), head(11.5), WHITE, frame_w - 10., 2);
                     p.galley(card.center() - name.size() * 0.5, name, WHITE);

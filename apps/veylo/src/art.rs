@@ -1,9 +1,14 @@
-use crate::{backend, kept::Kept};
+use crate::{
+    backend,
+    glass::{ease_out, still},
+    kept::Kept,
+};
 use egui::{
     pos2, vec2, Color32 as C, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId,
 };
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -37,6 +42,8 @@ struct Entry {
     /// When it was last asked for: eviction's clock. Kept apart from `at` so a failure that
     /// is still on screen is not evicted (and fetched again at once) after `IN_USE`.
     used: Instant,
+    /// The frame it was last asked for in, before it came.
+    asked: u64,
     art: Option<Art>,
     pending: bool,
     /// The last answer was none. It counts until a picture comes: what stands in for this one stays
@@ -107,14 +114,12 @@ fn decodes() -> usize {
     }
 }
 
-/// The pixel box to fetch a poster at for this display: posters are drawn about 156
-/// points wide (lifted 1.048 under the hand), so 300 px is sharp at 1x and 440 at 2x.
-pub fn poster_size(pixels_per_point: f32) -> u32 {
-    if pixels_per_point > 1.35 {
-        440
-    } else {
-        300
-    }
+/// The pixel box (its longer side) to fetch a poster at that is drawn `high` pixels high. In few
+/// steps, none beyond what the services' usual poster gives; nobody sees a twentieth too little.
+pub fn poster_size(high: f32) -> u32 {
+    let steps = [300, 360, 440].into_iter();
+    let mut enough = steps.filter(|side| *side as f32 * 1.06 >= high);
+    enough.next().unwrap_or(500)
 }
 
 /// One cached picture as eviction sees it.
@@ -171,6 +176,8 @@ pub struct Cache {
     hosts: HashMap<String, Host>,
     /// RGBA bytes held by `items`.
     bytes: usize,
+    /// Counts the frames (see [`Entry::asked`]).
+    frame: u64,
     /// The last eviction left the cache over its budget (everything was in use).
     over: bool,
     scenes: HashMap<TextureId, Scene>,
@@ -185,7 +192,14 @@ pub struct Cache {
     disk: Option<Kept>,
     /// Whether a picture may be asked for at an address.
     allowed: fn(&str) -> bool,
+    /// Those that were fetched before anybody saw their place (see [`Cache::ahead`]), and whose turn
+    /// it is among them.
+    early: HashSet<(usize, u32)>,
+    early_slots: Arc<task::Semaphore>,
 }
+/// How many are fetched at once before they are needed: the others of a server's places are for those
+/// that are missing on screen.
+const EARLY: usize = 2;
 impl Default for Cache {
     fn default() -> Self {
         let (tx, rx) = veylo_base::channel::unbounded();
@@ -200,6 +214,7 @@ impl Default for Cache {
             pending: 0,
             hosts: HashMap::new(),
             bytes: 0,
+            frame: 0,
             over: false,
             scenes: HashMap::new(),
             tx,
@@ -212,6 +227,8 @@ impl Default for Cache {
             decodes: Arc::new(task::Semaphore::new(decodes())),
             disk,
             allowed: crate::addons::may_show,
+            early: HashSet::new(),
+            early_slots: Arc::new(task::Semaphore::new(EARLY)),
         }
     }
 }
@@ -295,6 +312,8 @@ impl Cache {
         self.count
     }
     pub fn collect(&mut self) {
+        self.frame += 1;
+        RISING.with_borrow_mut(|all| all.retain(|(_, since, _)| since.is_some()));
         let none = self.rx.is_empty() && self.landing.is_empty();
         if none && !self.over && self.count <= MAX_ENTRIES {
             return;
@@ -305,7 +324,14 @@ impl Cache {
         let is_here = |done: &Done| done.1.as_ref().map_or(true, |((tex, _), _)| tex.is_here());
         let here: Vec<Done> = self.landing.extract_if(.., |done| is_here(done)).collect();
         for ((url, size), done) in here {
+            let before = self.frame - 1;
             if let Some(e) = self.entry_mut(&url, size) {
+                // Its place is on screen and stood empty until now: it comes up there.
+                let waited = e.asked >= before && e.art.is_none() && e.missing.is_none();
+                if let (true, Ok(((tex, _), _))) = (waited, &done) {
+                    let named = named_after(e.at.elapsed());
+                    RISING.with_borrow_mut(|all| all.push((tex.id(), None, named)));
+                }
                 let old = e.art.take();
                 e.art = done.as_ref().ok().map(|(art, _)| art.clone());
                 e.missing = done.as_ref().err().copied();
@@ -390,9 +416,11 @@ impl Cache {
         if !url.starts_with("https://") && !url.starts_with("http://") && !ours() {
             return None;
         }
+        let asked = self.frame;
         // The common case, a picture already asked for, builds no key.
         if let Some(e) = self.entry_mut(url, size) {
             e.used = Instant::now();
+            e.asked = asked;
             let waits = e.missing.map_or(Duration::ZERO, Miss::lasts);
             if e.pending || e.art.is_some() || e.at.elapsed() < waits {
                 return e.art.clone();
@@ -413,18 +441,13 @@ impl Cache {
             Entry {
                 at: Instant::now(),
                 used: Instant::now(),
+                asked,
                 art: None,
                 pending: true,
                 missing,
             },
         );
-        let source = Source {
-            http: self.http.clone(),
-            host: self.hosts[host_of(url)].slots.clone(),
-            slots: self.slots.clone(),
-            decodes: self.decodes.clone(),
-            disk: self.disk.clone(),
-        };
+        let source = self.source(self.hosts[host_of(url)].slots.clone());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         // A picture wider than the GPU's texture limit would upload as a blank or broken
         // texture (some older TVs stop at 2048), so it is scaled down to fit first.
@@ -480,6 +503,71 @@ impl Cache {
             }
             url = rest.next()?;
         }
+    }
+    fn source(&self, host: Arc<task::Semaphore>) -> Source {
+        Source {
+            http: self.http.clone(),
+            host,
+            slots: self.slots.clone(),
+            decodes: self.decodes.clone(),
+            disk: self.disk.clone(),
+        }
+    }
+    /// The poster of a title whose place is just beyond the screen: fetched to the disk, where it takes
+    /// no memory, and from where it is there in a moment once its place is seen. Only when nothing
+    /// that is on screen is still missing. Call every frame.
+    pub fn ahead(&mut self, m: &Arc<crate::backend::Media>, size: u32) {
+        // (The same title is the same place in memory for as long as its shelf stands.)
+        if self.pending > 0 || !self.early.insert((Arc::as_ptr(m) as usize, size)) {
+            return;
+        }
+        let Some(disk) = self.disk.clone() else {
+            return;
+        };
+        let url = m.shown_poster();
+        let is_known = self.entry(&url, size).is_some();
+        if is_known || !url.starts_with("http") || !(self.allowed)(&url) {
+            return;
+        }
+        let Ok(runtime) = backend::runtime() else {
+            return;
+        };
+        let url = sized_url(&url, size).into_owned();
+        // (Its own place at the server: those of the screen are waited for, and it is not.)
+        let source = self.source(Arc::new(task::Semaphore::new(1)));
+        let turn = self.early_slots.clone();
+        runtime.spawn(async move {
+            let _turn = turn.acquire().await;
+            let name = kept_as(&url, size);
+            let known = name.clone();
+            let has = task::spawn_blocking(move || disk.has(&known)).await;
+            if has.is_ok_and(|has| !has) {
+                _ = load(&source, &url, name, None, size, u32::MAX).await;
+            }
+        });
+    }
+    /// How much of its name is to be seen in the place of a poster (0..1), under what there is of it.
+    pub fn name_seen(
+        &self,
+        ctx: &Context,
+        m: &crate::backend::Media,
+        size: u32,
+        poster: Option<&TextureHandle>,
+    ) -> f32 {
+        if let Some(tex) = poster {
+            let all = RISING.with_borrow(|all| all.iter().find(|its| its.0 == tex.id()).copied());
+            return all.map_or(0., |its| its.2);
+        }
+        let coming = self.entry(&m.shown_poster(), size);
+        let Some(coming) = coming.filter(|e| e.pending && e.missing.is_none()) else {
+            return 1.;
+        };
+        let named = named_after(coming.at.elapsed());
+        if named < 1. {
+            let wait = Duration::from_millis(300).saturating_sub(coming.at.elapsed());
+            ctx.request_repaint_after(wait);
+        }
+        named
     }
     /// A picture that is here already, the largest of its sizes: nothing is asked for.
     pub fn peek(&self, url: &str) -> Option<Art> {
@@ -832,14 +920,43 @@ fn wash(picture: &Picture) -> [[u8; 3]; 24] {
         ]
     })
 }
+/// How long a picture that was waited for takes to come up in its place.
+const RISE: f64 = 0.22;
+thread_local! {
+    /// Those that come up now, since when (none: from the next time they are painted), and how much
+    /// of a name was in their place.
+    static RISING: RefCell<Vec<(TextureId, Option<f64>, f32)>> = const { RefCell::new(Vec::new()) };
+}
+/// How much of a title's name is seen where its picture has not come for so long: nothing at first,
+/// for most are there in a moment.
+fn named_after(waited: Duration) -> f32 {
+    ((waited.as_secs_f32() - 0.3) / 0.25).clamp(0., 1.)
+}
+/// How much of a picture is there yet (0..1): one whose place on screen stood empty comes up in it,
+/// every other is there at once.
+pub fn risen(p: &Painter, tex: &TextureHandle) -> f32 {
+    RISING.with_borrow_mut(|all| {
+        let Some(at) = all.iter().position(|(id, ..)| *id == tex.id()) else {
+            return 1.;
+        };
+        let now = p.ctx().input(|i| i.time);
+        let since = *all[at].1.get_or_insert(now);
+        let up = (now - since) / RISE;
+        if up >= 1. || still(p.ctx()) {
+            all.swap_remove(at);
+            return 1.;
+        }
+        p.ctx().request_repaint();
+        ease_out(up as f32)
+    })
+}
 pub fn cover(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
-    let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.5);
-    p.add(egui::epaint::RectShape::filled(r, round, C::WHITE).with_texture(tex.id(), uv));
+    cover_dim(p, r, tex, round, 0.);
 }
 /// The same with so much of its light gone (0..1): a card that steps back.
 pub fn cover_dim(p: &Painter, r: Rect, tex: &TextureHandle, round: u8, dim: f32) {
     let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.5);
-    let light = dimmed(C::WHITE, dim);
+    let light = dimmed(C::WHITE, dim).gamma_multiply(risen(p, tex));
     p.add(egui::epaint::RectShape::filled(r, round, light).with_texture(tex.id(), uv));
 }
 /// A colour as it is under black of this strength (0..1).
@@ -862,7 +979,7 @@ pub fn seat(
         spread: 0,
         color: ink,
     };
-    if picture.is_some_and(TextureHandle::is_opaque) {
+    if picture.is_some_and(|tex| tex.is_opaque() && risen(p, tex) >= 1.) {
         p.add(shadow.below(r, radius));
     } else {
         p.add(shadow.as_shape(r, radius));
@@ -872,7 +989,8 @@ pub fn seat(
 /// A portrait: the crop keeps the upper part of a tall picture, where the face is.
 pub fn face(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
     let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.18);
-    p.add(egui::epaint::RectShape::filled(r, round, C::WHITE).with_texture(tex.id(), uv));
+    let light = C::WHITE.gamma_multiply(risen(p, tex));
+    p.add(egui::epaint::RectShape::filled(r, round, light).with_texture(tex.id(), uv));
 }
 pub fn gradient(p: &Painter, r: Rect, a: C, b: C, vertical: bool) {
     let mut mesh = egui::Mesh::default();
@@ -1328,6 +1446,7 @@ mod tests {
                 Entry {
                     at: Instant::now(),
                     used: Instant::now(),
+                    asked: 0,
                     art: None,
                     pending: true,
                     missing: None,
@@ -1365,6 +1484,7 @@ mod tests {
         let entry = |pending| Entry {
             at: Instant::now(),
             used: Instant::now(),
+            asked: 0,
             art: None,
             pending,
             missing: (!pending).then_some(Miss::Gone),
@@ -1410,6 +1530,7 @@ mod tests {
                 Entry {
                     at: long_ago,
                     used: long_ago,
+                    asked: 0,
                     art: None,
                     pending: false,
                     missing: Some(Miss::Gone),
@@ -1546,6 +1667,58 @@ mod tests {
         assert_eq!(*count.lock().unwrap(), (3, 2));
     }
 
+    /// One whose place on screen stood empty comes up in it, the rest are there at once.
+    #[test]
+    fn a_picture_that_was_waited_for_comes_up_in_its_place() {
+        let ctx = Context::default();
+        let mut cache = Cache {
+            allowed: |_| true,
+            ..Default::default()
+        };
+        let picture = || {
+            let image = ColorImage::filled([2, 2], C::RED);
+            ctx.load_texture("art", image, Default::default())
+        };
+        let (seen, unseen) = ("https://a.example/seen", "https://a.example/unseen");
+        for url in [seen, unseen] {
+            let entry = Entry {
+                at: Instant::now(),
+                used: Instant::now(),
+                asked: 0,
+                art: None,
+                pending: true,
+                missing: None,
+            };
+            cache.insert(url, 300, entry);
+        }
+        for _ in 0..3 {
+            cache.collect();
+            assert!(cache.get(&ctx, seen, 300).is_none());
+        }
+        for url in [seen, unseen] {
+            let art = ((picture(), C::RED), Scene::default());
+            cache.tx.send(((url.to_owned(), 300), Ok(art))).unwrap();
+        }
+        cache.collect();
+        let [seen, unseen] = [seen, unseen].map(|url| cache.get(&ctx, url, 300).unwrap().0);
+        let much = |time: f64| {
+            let mut out = [0.; 2];
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = crate::run_headless(&ctx, input, |ui| {
+                out = [&seen, &unseen].map(|tex| risen(ui.painter(), tex));
+            });
+            out
+        };
+        assert_eq!(much(1.), [0., 1.]);
+        let half = much(1. + RISE / 2.)[0];
+        assert!(half > 0.5 && half < 1., "{half}");
+        assert_eq!(much(1.01 + RISE), [1., 1.]);
+        assert!(RISING.with_borrow(Vec::is_empty));
+    }
+
     /// Regression: every server shared five places and one queue of 28, and a saved picture
     /// waited in it too, so one server that never answered left all artwork blank for a minute.
     #[test]
@@ -1634,6 +1807,7 @@ mod tests {
         let e = |pending| Entry {
             at,
             used: at,
+            asked: 0,
             art: None,
             pending,
             missing: (!pending).then_some(Miss::Gone),
@@ -1679,6 +1853,7 @@ mod tests {
             Entry {
                 at,
                 used: at - Duration::from_secs(5),
+                asked: 0,
                 art: None,
                 pending: true,
                 missing: None,
@@ -1707,11 +1882,10 @@ mod tests {
 
     #[test]
     fn poster_size_follows_the_display() {
-        assert_eq!(poster_size(1.), 300);
-        assert_eq!(poster_size(1.25), 300);
-        assert_eq!(poster_size(2.), 440);
-        // A 156-point poster lifted by 1.048 stays sharp at 1x.
-        assert!(poster_size(1.) as f32 >= 156. * 1.048);
+        // A poster of 234 points, lifted by 1.048 under the hand.
+        let at = |pixels_per_point: f32| poster_size(234. * 1.048 * pixels_per_point);
+        assert_eq!([1., 1.25, 1.5].map(at), [300, 300, 360]);
+        assert_eq!([1.75, 2., 3.].map(at), [440, 500, 500]);
     }
 
     #[test]
@@ -1803,6 +1977,7 @@ mod tests {
             Entry {
                 at: ago,
                 used: ago,
+                asked: 0,
                 art: None,
                 pending: false,
                 missing: Some(Miss::Gone),
@@ -1819,6 +1994,7 @@ mod tests {
             Entry {
                 at: ago,
                 used: ago,
+                asked: 0,
                 art: Some((tex, C::BLUE)),
                 pending: false,
                 missing: None,
@@ -1861,6 +2037,7 @@ mod tests {
             Entry {
                 at: idle,
                 used: idle,
+                asked: 0,
                 art: Some((tex, C::RED)),
                 pending: false,
                 missing: None,

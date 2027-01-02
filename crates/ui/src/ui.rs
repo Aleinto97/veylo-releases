@@ -169,6 +169,14 @@ impl Ui {
         let number = self.next_number();
         self.own.with(number)
     }
+    /// Which name a control will have that has none of its own: the next one (0), or one after it.
+    pub fn id_ahead(&self, many: usize) -> Id {
+        self.own.with(self.next + 1 + many as u64)
+    }
+    /// So many controls are left out here: those after them keep their names.
+    pub fn skip_ids(&mut self, many: usize) {
+        self.next += many as u64;
+    }
 
     pub fn ctx(&self) -> &Context {
         self.painter.ctx()
@@ -501,6 +509,30 @@ mod tests {
     use super::*;
     use crate::input::RawInput;
     use crate::math::vec2;
+
+    #[test]
+    fn a_control_keeps_its_name_when_those_before_it_are_left_out() {
+        let ctx = Context::default();
+        let size = vec2(20., 10.);
+        let row = |from: usize| {
+            let mut out = (Vec::new(), Id::NULL);
+            let _ = ctx.run_ui(RawInput::default(), |ui| {
+                ui.horizontal(|ui| {
+                    out.1 = ui.id_ahead(5);
+                    if from > 0 {
+                        ui.allocate_space(size);
+                        ui.skip_ids(from - 1);
+                    }
+                    let its = (from..8).map(|_| ui.allocate_response(size, Sense::click()).id);
+                    out.0 = its.collect();
+                });
+            });
+            out
+        };
+        let (whole, fifth) = row(0);
+        assert_eq!(whole[3..], row(3).0);
+        assert_eq!(whole[5], fifth);
+    }
 
     /// (Shelves of films are such rows. Named alike, the last one's cards took the pointer from all the others'.)
     #[test]
