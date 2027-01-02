@@ -109,7 +109,10 @@ fn price_of(lines: &str, scene: &str) -> String {
         let mut all: Vec<f64> = ours.iter().map(|its| what(its)).collect();
         all.sort_by(f64::total_cmp);
         let worst = all.last().copied().unwrap_or(0.);
-        format!("{:.1} (worst {worst:.1})", all.get(all.len() / 2).unwrap_or(&0.))
+        format!(
+            "{:.1} (worst {worst:.1})",
+            all.get(all.len() / 2).unwrap_or(&0.)
+        )
     };
     format!(
         "{scene}: {} frames, processor {} ms, {} million instructions, asks for memory {}, corners {}",

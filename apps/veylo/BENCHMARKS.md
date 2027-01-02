@@ -73,3 +73,19 @@ twice each, both versions in turn: **2.4 s before, 1.1 s now**. With a 1080p fil
 On an LG CX the same 4K film moved 1.7 to 2.0 s after Play before, and 1.5 to 1.6 s with a part of this, of which 0.8 s
 are the set's own. Its interface came at fifty frames a second through all pages, 12 and 17 of 1,130 of them late, each
 3 to 7 ms of work.
+
+Before that Play looks for a source, and there 0.52.0 spent most of the time: once it had a file that hardly anything
+can beat it still gave the slower add-ons two and a half seconds. Since 0.53.0 only those that usually answer by then
+(`backend/pace.rs`). With real add-ons, one of which needs three to seven seconds, from the press on Play to a picture
+that moves, one film after the other in one run: "Cinema Paradiso" 4.2 s before, **1.3 s** now, the same file chosen;
+where an add-on that is still awaited may be there in time, nothing changes.
+
+## What grows
+
+| | 0.52.0 | 0.53.0 |
+|---|---|---|
+| A frame of a television's list of 2,000 sources | 11.8 M instructions, 16,500 requests for memory | **1.2 M, 500** |
+| The same on a computer, scrolled | 4.0 M instructions | **2.3 M** |
+
+Memory after 48 titles opened and left (24 on a television), in six rounds: a computer 205 MB after the first and 194
+after the last, a television 139 and 128. Nothing piles up.
