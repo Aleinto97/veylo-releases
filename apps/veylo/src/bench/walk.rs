@@ -12,6 +12,7 @@
 //! - `film=<name>*<frames>`: every frame of the next step is kept, and so many after it (as the first word: from the
 //!   start of the app on, with a `wait` after it)
 //! - `cost=<name>*<frames>`: what each frame of the next step costs, and of so many after it
+//! - `memory`: what the program has of it now
 //! - `play`: the film beside the pictures; `words`: all there is to read now
 //! - `moves=<words>`: presses what has these words on it, and waits until a film moves: when it came to what on the way
 //!
@@ -241,6 +242,10 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
                 (0..240).for_each(|_| _ = run.step(None));
             }
             "shot" => run.shoot(&folder, words),
+            "memory" => {
+                let [_, now, most] = super::count::used();
+                println!("memory {now:.1} MB, {most:.1} at most");
+            }
             "moves" => {
                 let (at, pressed) = (on(words)?, Instant::now());
                 NOTES.lock().unwrap().clear();

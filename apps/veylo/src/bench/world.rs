@@ -196,10 +196,12 @@ fn sources(base: &str, n: usize) -> Value {
             "1080p.WEBRip.H264.ITA",
             "1080p.HDTV.H264",
         ];
-        let streams = streams.iter().enumerate().map(|(i, rest)| {
+        let many = many_sources().max(streams.len());
+        let streams = streams.iter().cycle().take(many).enumerate();
+        let streams = streams.map(|(i, rest)| {
             json!({
                 "name": format!("Bench\n{i}"),
-                "title": format!("{name}.{}.{rest}\n👤 {} 💾 {size} GB", 1980 + n * 13 % 46, 90 - i),
+                "title": format!("{name}.{}.{rest}\n👤 {} 💾 {size} GB", 1980 + n * 13 % 46, 9000 - i),
                 "url": format!("{at}/{i}/film.mkv"),
                 "behaviorHints": { "videoSize": (size * 1e9) as u64, "filename": format!("{name}.{rest}.mkv") },
             })
