@@ -6,12 +6,14 @@
 //!   veylo --bench start <pictures> <form>         from nothing to Home with its pictures, and five seconds of rest
 //!   veylo --bench pages <pictures> <form> <out>   what somebody does, a line for each frame
 //!
+//!   veylo --bench guard <pictures>                fails where a frame asks for more than it may: see `bench/guard.rs`
 //!   veylo --bench walk <pictures> <form> <steps>  goes wherever it is told, to look at a screen: see `bench/walk.rs`
 //!
 //! Forms: desk, phone, tv (that one wants `VEYLO_TV=1`, too). `VEYLO_BENCH_SHOTS=<folder>`: a picture of the end of each
 //! scene; with `VEYLO_BENCH_FILM=open,back` one of each frame of these. `VEYLO_BENCH_WHO=<scene>,997`: who asks for memory in it, by every 997th time. `VEYLO_BENCH_LARGE`: what covers much of the screen at the end of each. `VEYLO_BENCH_ANEW=500`: so often are the letters of a page drawn anew, for a profile. `VEYLO_BENCH_BLIND`: nothing is drawn, for a machine whose graphics cannot be asked (a television over ssh).
 
 mod count;
+mod guard;
 mod screen;
 mod walk;
 mod world;
@@ -494,6 +496,9 @@ fn run(words: &[&str]) -> Result<(), String> {
         [what, folder, ..] => (*what, PathBuf::from(folder)),
         _ => return Err("what, and the folder of the pictures?".into()),
     };
+    if what == "guard" {
+        return guard::all(&folder);
+    }
     if std::env::var_os("VEYLO_DX_DATA").is_none() {
         return Err("a store of its own, please (VEYLO_DX_DATA)".into());
     }
@@ -522,6 +527,9 @@ fn run(words: &[&str]) -> Result<(), String> {
     let mut run = Run::new(form, folder, began)?;
     let told = Arc::new(|_: &mut egui::Ui| *MADE.lock().unwrap() = Some(Instant::now()));
     run.stage.ctx().on_end_pass("bench", told);
+    if what == "held" {
+        return guard::held(&mut run);
+    }
     if what == "walk" {
         run.stage.ctx().on_end_pass("walk", Arc::new(walk::read));
         // (Or else the first thing that is filmed is the start itself.)

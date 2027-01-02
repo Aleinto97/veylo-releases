@@ -238,6 +238,11 @@ pub fn paint(folder: &Path) {
     let _ = std::fs::create_dir_all(folder);
     let next = AtomicU64::new(0);
     let all = ADDONS * SHELVES * TITLES;
+    // (VEYLO_BENCH_SMALL: where nobody looks at them, and the program is not made to be fast.)
+    let by = match std::env::var_os("VEYLO_BENCH_SMALL") {
+        Some(_) => 5,
+        None => 1,
+    };
     let put = |name: String, make: &dyn Fn() -> Vec<u8>| {
         let path = folder.join(name);
         if !path.exists() {
@@ -249,10 +254,12 @@ pub fn paint(folder: &Path) {
             scope.spawn(|| loop {
                 let n = next.fetch_add(1, Ordering::Relaxed) as usize;
                 match n {
-                    n if n < all => put(format!("poster-{n}"), &|| drawn(n + 1, 500, 750)),
-                    n if n < all + SCENES => {
-                        put(format!("scene-{}", n - all), &|| drawn(n * 3, 1280, 720))
+                    n if n < all => {
+                        put(format!("poster-{n}"), &|| drawn(n + 1, 500 / by, 750 / by))
                     }
+                    n if n < all + SCENES => put(format!("scene-{}", n - all), &|| {
+                        drawn(n * 3, 1280 / by, 720 / by)
+                    }),
                     n if n < all + 2 * SCENES => {
                         put(format!("logo-{}", n - all - SCENES), &|| logo(n))
                     }

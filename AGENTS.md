@@ -27,7 +27,7 @@ Veylo is one all-Rust app (`apps/veylo`: a single window, no web view; the windo
 
 ## Faster, and never slower
 
-`apps/veylo/src/bench.rs` (feature `bench`, in no release) goes through the same pages with the same presses on a made-up world and says what every frame cost: `cargo build --release -p veylo --features bench`, then `tools/do.sh bench target/release/veylo --as <name>`, with nothing else running. It sets the numbers beside the best there were; `apps/veylo/BENCHMARKS.md` has those of each version, and what a round that wants to beat them should know. With `VEYLO_BENCH_SHOTS` and `VEYLO_BENCH_FILM` it keeps pictures of every scene, or of every frame of some: what is drawn another way has to look the same, and a spike in one icon was found only so.
+`apps/veylo/src/bench.rs` (feature `bench`, in no release) goes through the same pages with the same presses on a made-up world and says what every frame cost: `cargo build --release -p veylo --features bench`, then `tools/do.sh bench target/release/veylo --as <name>`, with nothing else running. It sets the numbers beside the best there were; `apps/veylo/BENCHMARKS.md` has those of each version, and what a round that wants to beat them should know. `veylo --bench guard <folder>` holds what is the same on any machine (what a frame asks for, and that nothing goes on drawing at rest) against the numbers in `bench/guard.rs`, on GitHub with every change: who makes one larger writes there and says why. With `VEYLO_BENCH_SHOTS` and `VEYLO_BENCH_FILM` it keeps pictures of every scene, or of every frame of some: what is drawn another way has to look the same, and a spike in one icon was found only so.
 
 ## Verify
 
