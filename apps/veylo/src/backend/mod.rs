@@ -51,6 +51,7 @@ mod line;
 mod local;
 mod metadata;
 mod open;
+mod pace;
 mod people;
 mod ratings;
 mod release;
