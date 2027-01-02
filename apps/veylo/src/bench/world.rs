@@ -172,9 +172,14 @@ fn whole(base: &str, n: usize, kind: &str) -> Value {
     its
 }
 /// Whether the add-ons have films to play as well (VEYLO_BENCH_SOURCES, when the store is made, too): what a title's
-/// sources look like, without anybody's.
+/// sources look like, without anybody's. `=2000`: so many of them, as some add-ons have.
 fn has_sources() -> bool {
     std::env::var_os("VEYLO_BENCH_SOURCES").is_some()
+}
+fn many_sources() -> usize {
+    let said = std::env::var("VEYLO_BENCH_SOURCES").ok();
+    let many = said.and_then(|many| many.parse().ok());
+    many.filter(|many| *many > 1).unwrap_or(6)
 }
 /// Where the films are, if it is somewhere else (VEYLO_BENCH_FILMS, as `http://127.0.0.1:18471`: the server of
 /// `examples/waits.rs`, which is far away): three that play, however many are offered, each of so many gigabytes.
@@ -210,7 +215,14 @@ fn sources(base: &str, n: usize) -> Value {
         ("720p", "HDTV.x264.AAC", 1.4),
     ];
     let name = title(n).replace(' ', ".");
-    let streams = its.iter().enumerate().map(|(i, (size, rest, gigabytes))| {
+    let all = its.iter().cycle().take(many_sources()).enumerate();
+    let streams = all.map(|(i, (size, rest, gigabytes))| {
+        let gigabytes = (gigabytes * (1. + (i / 6) as f64 / 400.) * 10.).round() / 10.;
+        let group = [b'A' + (i / 6 % 26) as u8, b'A' + (i / 156 % 26) as u8];
+        let rest = match i / 6 {
+            0 => (*rest).to_owned(),
+            _ => format!("{rest}-{}", String::from_utf8_lossy(&group)),
+        };
         json!({
             "name": format!("Bench\n{size}"),
             "title": format!("{name}.{}.{size}.{rest}\n👤 {} 💾 {gigabytes} GB", 1980 + n * 13 % 46, 210 / (i + 1)),

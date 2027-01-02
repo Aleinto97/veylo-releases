@@ -345,6 +345,8 @@ pub(in crate::app) struct TvPanel {
     pub since: Option<f64>,
     /// Waiting for its rows ("Checking your providers…").
     pub waiting: bool,
+    /// Of which list its rows were made, where that may have thousands.
+    pub of: u64,
 }
 /// What a panel was asked this frame.
 #[derive(Debug, PartialEq)]
@@ -364,6 +366,7 @@ impl TvPanel {
             at: 0,
             since: None,
             waiting: false,
+            of: 0,
         }
     }
     /// Starts on the row that is ticked, if any.
