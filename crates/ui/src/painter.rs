@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use crate::color::Color32;
 use crate::context::Context;
-use crate::layers::{GraphicLayers, PaintList, ShapeIdx};
+use crate::layers::{fade, GraphicLayers, PaintList, ShapeIdx};
 use crate::math::{Align2, Pos2, Rangef, Rect};
 use crate::names::LayerId;
 use crate::picture::TextureId;
-use crate::shape::{shape_transform, ClippedShape, CornerRadius, Ends, Shape, Stroke, StrokeKind};
+use crate::shape::{ClippedShape, CornerRadius, Ends, Shape, Stroke, StrokeKind};
 use crate::text::{FontId, Galley, LayoutJob};
 
 #[derive(Clone)]
@@ -199,17 +199,5 @@ impl Painter {
             let text = crate::shape::TextShape::new(at, galley, color);
             self.add(text.with_override_text_color(color));
         }
-    }
-}
-/// So much of a shape. A text keeps its letters shared: only how much of it is seen is written.
-fn fade(shape: &mut Shape, much: f32) {
-    match shape {
-        Shape::Text(its) => its.opacity_factor *= much,
-        Shape::Vec(all) => all.iter_mut().for_each(|its| fade(its, much)),
-        its => shape_transform::adjust_colors(its, |color| {
-            if *color != Color32::PLACEHOLDER {
-                *color = color.gamma_multiply(much);
-            }
-        }),
     }
 }

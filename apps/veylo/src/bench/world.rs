@@ -171,6 +171,31 @@ fn whole(base: &str, n: usize, kind: &str) -> Value {
     }
     its
 }
+/// Whether the add-ons have films to play as well (VEYLO_BENCH_SOURCES, when the store is made, too): what a title's
+/// sources look like, without anybody's.
+fn has_sources() -> bool {
+    std::env::var_os("VEYLO_BENCH_SOURCES").is_some()
+}
+fn sources(base: &str, n: usize) -> Value {
+    let its = [
+        ("2160p", "BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1.Atmos", 68.2),
+        ("2160p", "WEB-DL.DV.HDR.H265.DDP5.1.Atmos.ITA.ENG", 24.1),
+        ("1080p", "BluRay.x264.DTS-HD.MA.5.1", 14.7),
+        ("1080p", "WEB-DL.H264.DDP5.1.ITA", 8.3),
+        ("1080p", "WEBRip.x265.10bit.AAC5.1", 2.9),
+        ("720p", "HDTV.x264.AAC", 1.4),
+    ];
+    let name = title(n).replace(' ', ".");
+    let streams = its.iter().enumerate().map(|(i, (size, rest, gigabytes))| {
+        json!({
+            "name": format!("Bench\n{size}"),
+            "title": format!("{name}.{}.{size}.{rest}\n👤 {} 💾 {gigabytes} GB", 1980 + n * 13 % 46, 210 / (i + 1)),
+            "url": format!("{base}/film/{i}.mkv"),
+            "behaviorHints": { "videoSize": (gigabytes * 1e9) as u64, "filename": format!("{name}.{size}.{rest}.mkv") },
+        })
+    });
+    json!({ "streams": streams.collect::<Vec<_>>() })
+}
 fn manifest(addon: usize) -> Value {
     let catalogs = (0..SHELVES).map(|shelf| {
         json!({
@@ -184,7 +209,7 @@ fn manifest(addon: usize) -> Value {
         "version": "1.0.0",
         "name": format!("Bench {addon}"),
         "description": "A made-up world",
-        "resources": ["catalog", "meta"],
+        "resources": if has_sources() { json!(["catalog", "meta", "stream"]) } else { json!(["catalog", "meta"]) },
         "types": ["movie", "series"],
         "idPrefixes": ["tt9"],
         "catalogs": catalogs.collect::<Vec<_>>(),
@@ -290,6 +315,11 @@ fn answer(path: &str, folder: &Path) -> Option<(&'static str, Vec<u8>)> {
         [_, "meta", kind, id] => {
             let n = of(id.strip_prefix("tt9")?)?;
             said(json!({ "meta": whole(&base, n, kind) }))
+        }
+        ["film", _] => Some(("video/x-matroska", file("film.mkv".into())?)),
+        ["0", "stream", _, id] => {
+            let n = of(id.strip_prefix("tt9")?.split(':').next()?)?;
+            said(sources(&base, n))
         }
         _ => None,
     }

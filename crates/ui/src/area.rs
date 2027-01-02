@@ -202,6 +202,9 @@ impl Area {
         let inner = contents(&mut ui);
         let size = ui.min_rect().size();
         drop(ui);
+        if !is_first && matches!(layer.order, Order::Foreground | Order::Tooltip) {
+            ctx.now(|now| now.over.push(layer));
+        }
         // (Held where it is held, it can become larger to any side.)
         let state = AreaState {
             at: pivot.anchor_size(pivot.pos_in_rect(&rect), size).min,

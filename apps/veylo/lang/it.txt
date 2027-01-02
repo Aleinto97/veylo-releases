@@ -2378,9 +2378,9 @@ What {name} made
 
 # Television, the sources drawer
 {count} source
-= {count} sorgente
+= {count} fonte
 {count} sources
-= {count} sorgenti
+= {count} fonti
 
 # Android's updater
 The update wasn't installed: {why}
