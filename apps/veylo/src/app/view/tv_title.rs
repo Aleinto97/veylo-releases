@@ -1025,6 +1025,21 @@ pub(super) fn person_card(
         soft: false,
     }
 }
+/// A source in the TV drawer.
+fn source_row(s: &backend::Source) -> super::tv_kit::Row {
+    let file = s.filename.rsplit(['/', '\\']).next().unwrap_or_default();
+    let file = file.trim();
+    let mut chips: Vec<String> = s.quality.iter().map(|q| q.to_string()).collect();
+    chips.extend(s.hdr.map(str::to_owned));
+    if s.label.contains("Atmos") {
+        chips.push("Atmos".into());
+    }
+    // Only the file's name and traits: an add-on's label, URL and headers can carry secrets and
+    // never reach the screen.
+    super::tv_kit::Row::new(if file.is_empty() { tr!("Stream") } else { file })
+        .sub(super::details::source_facts(s).join(" · "))
+        .chips(chips)
+}
 /// What a portrait's crop keeps: the upper part, where the face is (`art::face`).
 pub(super) const FACE: Vec2 = vec2(0.5, 0.18);
 impl App {
@@ -1044,29 +1059,7 @@ impl App {
             .as_ref()
             .and_then(|t| t.episodes.iter().find(|e| &e.id == video))
             .map(|e| e.label());
-        let mut rows: Vec<super::tv_kit::Row> = items
-            .iter()
-            .flatten()
-            .map(|s| {
-                let file = s
-                    .filename
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default()
-                    .trim();
-                let mut chips: Vec<String> = s.quality.iter().map(|q| q.to_string()).collect();
-                chips.extend(s.hdr.map(str::to_owned));
-                if s.label.contains("Atmos") {
-                    chips.push("Atmos".into());
-                }
-                // Only the file's name and traits: an add-on's label, URL and headers can
-                // carry secrets and never reach the screen.
-                super::tv_kit::Row::new(if file.is_empty() { tr!("Stream") } else { file })
-                    .sub(super::details::source_facts(s).join(" · "))
-                    .chips(chips)
-            })
-            .collect();
-        let count = rows.len();
+        let count = items.as_ref().map_or(0, Vec::len);
         let waiting = items.is_none();
         let title = match &episode {
             Some(tag) => format!("{} · {tag}", media.title()),
@@ -1088,20 +1081,24 @@ impl App {
             let more = more.map(str::to_owned).or_else(|| self.silence());
             count + &more.map_or(String::new(), |s| format!(" \u{b7} {s}"))
         };
-        // Nothing found is no dead end.
-        if !waiting && count == 0 {
-            rows = [tr!("Try again"), tr!("Open Providers")]
-                .map(super::tv_kit::Row::new)
-                .into();
-        }
         let panel = self
             .tv
             .sources
             .get_or_insert_with(|| super::tv_kit::TvPanel::new("", vec![]));
         panel.title = title;
         panel.note = note;
-        panel.rows = rows;
         panel.waiting = waiting;
+        // (Some films have two thousand of them: they are written down once.)
+        if panel.of != self.sources_listed {
+            panel.of = self.sources_listed;
+            panel.rows = match items {
+                // Nothing found is no dead end.
+                Some(none) if none.is_empty() => [tr!("Try again"), tr!("Open Providers")]
+                    .map(super::tv_kit::Row::new)
+                    .into(),
+                _ => items.iter().flatten().map(source_row).collect(),
+            };
+        }
         let keys = self.tv.keys.take(ctx);
         self.tv.keys.claim();
         let out = panel.show(ctx, Id::unique("tv-sources"), &keys, self.accent);

@@ -11,6 +11,8 @@
 //! - `wait=<frames>`, `rest` (until nothing is on its way), `shot=<name>`
 //! - `film=<name>*<frames>`: every frame of the next step is kept, and so many after it (as the first word: from the
 //!   start of the app on, with a `wait` after it)
+//! - `cost=<name>*<frames>`: what each frame of the next step costs, and of so many after it
+//! - `memory`: what the program has of it now
 //! - `play`: the film beside the pictures; `words`: all there is to read now
 //! - `moves=<words>`: presses what has these words on it, and waits until a film moves: when it came to what on the way
 //!
@@ -95,6 +97,32 @@ fn times(words: &str) -> Result<(&str, usize), String> {
         None => Ok((words, 1)),
     }
 }
+/// What the frames of `scene` cost, in the middle and the worst of them.
+fn price_of(lines: &str, scene: &str) -> String {
+    let ours = lines.lines().filter_map(|line| {
+        let (name, rest) = line.split_once('\t')?;
+        let numbers = rest.split('\t').filter_map(|n| n.parse::<f64>().ok());
+        (name == scene).then(|| numbers.collect::<Vec<f64>>())
+    });
+    let ours: Vec<Vec<f64>> = ours.filter(|its| its.len() >= 9).collect();
+    let of = |what: &dyn Fn(&[f64]) -> f64| {
+        let mut all: Vec<f64> = ours.iter().map(|its| what(its)).collect();
+        all.sort_by(f64::total_cmp);
+        let worst = all.last().copied().unwrap_or(0.);
+        format!(
+            "{:.1} (worst {worst:.1})",
+            all.get(all.len() / 2).unwrap_or(&0.)
+        )
+    };
+    format!(
+        "{scene}: {} frames, processor {} ms, {} million instructions, asks for memory {}, corners {}",
+        ours.len(),
+        of(&|its| (its[0] + its[1]) / 1e3),
+        of(&|its| its[4] / 1e3),
+        of(&|its| its[5]),
+        of(&|its| its[8]),
+    )
+}
 pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
     let folder = run
         .shots
@@ -103,17 +131,23 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
     let form = run.form;
     // What the next step is filmed as, and for how long after it.
     let filmed = std::cell::RefCell::new(None::<(String, usize)>);
+    // The same of what it costs.
+    let priced = std::cell::RefCell::new(None::<(String, usize)>);
     let act = |run: &mut Run, frames: usize, mut hand: Hand| {
-        let film = filmed.take();
-        let after = film.as_ref().map_or(0, |(_, after)| *after);
+        let (film, price) = (filmed.take(), priced.take());
+        let after = film.as_ref().or(price.as_ref()).map_or(0, |its| its.1);
+        let scene = price.as_ref().map(|(name, _)| name.as_str());
         for frame in 0..frames + after {
             let (_, own) = run.size;
             run.input.set_scale(own * run.stage.ctx().zoom_factor());
             hand(frame, &mut run.input);
-            run.step(None);
+            run.step(scene);
             if let Some((name, _)) = &film {
                 run.shoot(&folder.join("film"), &format!("{name}-{frame:03}"));
             }
+        }
+        if let Some(scene) = scene {
+            println!("{}", price_of(&run.lines, scene));
         }
         if film.is_none() {
             run.settle(2.5);
@@ -211,6 +245,10 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
                 (0..240).for_each(|_| _ = run.step(None));
             }
             "shot" => run.shoot(&folder, words),
+            "memory" => {
+                let [_, now, most] = super::count::used();
+                println!("memory {now:.1} MB, {most:.1} at most");
+            }
             "moves" => {
                 let (at, pressed) = (on(words)?, Instant::now());
                 NOTES.lock().unwrap().clear();
@@ -242,6 +280,10 @@ pub fn go(run: &mut Run, steps: &[&str]) -> Result<(), String> {
             "film" => {
                 let (name, many) = times(words)?;
                 filmed.replace(Some((name.to_owned(), many)));
+            }
+            "cost" => {
+                let (name, many) = times(words)?;
+                priced.replace(Some((name.to_owned(), many)));
             }
             "words" => {
                 for (text, place) in WRITTEN.lock().unwrap().iter() {

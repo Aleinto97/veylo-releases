@@ -942,7 +942,17 @@ pub(super) async fn ask_addons(
             } else {
                 ADDON_GRACE
             };
-            let deadline = first_answer.zip(grace).map(|(at, g)| at + g.min(wait));
+            let mut deadline = first_answer.zip(grace).map(|(at, g)| at + g.min(wait));
+            if let Some(until) = deadline.as_mut() {
+                // Only who may still be there by then is waited for; and with a good file in hand
+                // only for as long as it is expected.
+                let most = until.saturating_duration_since(asked);
+                let of = waiting.iter().map(|i| pace::patience(&urls[*i], most));
+                let longest = of.max().unwrap_or(most);
+                if settled || longest.is_zero() {
+                    *until = asked + longest;
+                }
+            }
             let next = task::first_of! {
                 next = jobs.join_next() => next,
                 _ = async { found.as_ref().unwrap().notified().await }, if found.is_some() && !settled => {
@@ -961,6 +971,9 @@ pub(super) async fn ask_addons(
             waiting.remove(&i);
             // (One that failed after so long would have kept Play waiting all the same.)
             note_addon(&urls[i], answer.is_ok() || asked.elapsed() < ADDON_GRACE);
+            if answer.is_ok() {
+                pace::took(&urls[i], asked.elapsed());
+            }
             let Ok(answer) = answer else {
                 offers.push(Offer {
                     place: i,
@@ -996,12 +1009,21 @@ pub(super) async fn ask_addons(
         // Add-ons still answering are left out. They may go on for a little longer: one that is
         // only slow is not down, and the core keeps its answer for the next time.
         if !complete {
+            let (left, ms) = (waiting.len(), asked.elapsed().as_millis());
+            dev_log(&format!("sources: {left} add-ons left out after {ms} ms"));
             for i in &waiting {
-                note_addon(&urls[*i], false);
+                // (Who was not waited for to the end may be as good as ever.)
+                let waited = asked.elapsed() >= ADDON_GRACE_SETTLED;
+                if waited {
+                    note_addon(&urls[*i], false);
+                }
             }
-            task::spawn(task::timeout(ADDON_GRACE, async move {
-                while let Some(done) = jobs.join_next().await {
+            let until = task::Instant::now() + ADDON_GRACE;
+            task::spawn(async move {
+                while let Ok(Some(done)) = task::timeout_at(until, jobs.join_next()).await {
                     let Ok((i, _, Ok(v))) = done else { continue };
+                    waiting.remove(&i);
+                    pace::took(&urls[i], asked.elapsed());
                     let failed = v["groups"]
                         .as_array()
                         .is_none_or(|g| g.iter().any(|g| g.get("error").is_some()));
@@ -1009,7 +1031,11 @@ pub(super) async fn ask_addons(
                         note_addon(&urls[i], true);
                     }
                 }
-            }));
+                // (That is how long it takes at least.)
+                for i in waiting {
+                    pace::took(&urls[i], asked.elapsed());
+                }
+            });
         }
         offers.sort_by_key(|o| o.place);
         (offers, complete)
@@ -1789,6 +1815,8 @@ pub async fn autoplay_for(kind: &str, video_id: &str, mut ctx: AutoplayContext) 
                         let line = ctx.line.clone().filter(|_| measures_the_line(&s));
                         let found = probe_one(s.clone(), line).await;
                         if found.is_some_and(|f| settles_the_search(s, &f, &ctx)) {
+                            let ms = started.elapsed().as_millis();
+                            dev_log(&format!("autoplay: one that is good enough after {ms} ms"));
                             settled.notify_one();
                         }
                     });
@@ -5674,6 +5702,26 @@ mod play_tests {
             let (took, found) = ask("probe-top", "one", Some(Early { sources, settled })).await;
             assert_eq!(found, 1);
             assert!(took < Duration::from_secs(5), "{took:?}");
+            // One that always takes four seconds is not waited for at all once there is such a file,
+            // and without one as before.
+            let slow = addon("probe-late", Duration::from_secs(4));
+            install(&addon("probe-late", Duration::ZERO)).await;
+            install(&slow).await;
+            (0..3).for_each(|_| pace::took(&slow, Duration::from_secs(4)));
+            let (sources, _keep) = channel::unbounded();
+            let settled = std::sync::Arc::new(task::Notify::new());
+            settled.notify_one();
+            let (took, found) = ask("probe-late", "one", Some(Early { sources, settled })).await;
+            assert_eq!(found, 1);
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            let (took, found) = ask("probe-late", "two", None).await;
+            assert_eq!(found, 2);
+            assert!(took >= Duration::from_secs(4), "{took:?}");
+            // And one that never comes in six is not waited for either way.
+            (0..5).for_each(|_| pace::took(&slow, Duration::from_secs(12)));
+            let (took, found) = ask("probe-late", "three", None).await;
+            assert_eq!(found, 1);
+            assert!(took < Duration::from_secs(2), "{took:?}");
         });
         let port = server();
         let settles = |lang: &str, name: &str| {

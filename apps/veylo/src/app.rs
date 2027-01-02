@@ -819,6 +819,8 @@ pub struct App {
     open_ticket: OpenTicket,
     source_id: u64,
     sources: Option<(String, Option<Vec<backend::Source>>)>,
+    /// One more each time that list is another.
+    sources_listed: u64,
     /// Some add-ons have yet to answer.
     more_sources: bool,
     /// Who did not answer when those were asked for (none named: nobody could be asked).
@@ -999,6 +1001,7 @@ impl App {
             open_ticket: OpenTicket::default(),
             source_id: 0,
             sources: None,
+            sources_listed: 0,
             more_sources: false,
             silent: None,
             play_id: 0,
@@ -2004,6 +2007,7 @@ impl App {
         self.source_id += 1;
         let id = self.source_id;
         self.sources = Some((video.clone(), None));
+        self.sources_listed += 1;
         (self.silent, self.more_sources) = (None, true);
         let jobs = self.jobs.clone();
         self.jobs.run(async move {
@@ -2033,6 +2037,7 @@ impl App {
             panel.at = at.unwrap_or(panel.at);
         }
         *items = Some(list);
+        self.sources_listed += 1;
     }
     fn local(&mut self, path: &std::path::Path) {
         if backend::is_history(path) && path.is_file() {

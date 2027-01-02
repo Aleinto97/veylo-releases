@@ -384,8 +384,14 @@ fn a_track_of_pictures_that_ends_early_leaves_the_sound_its_time() {
     run_for(w, Duration::from_millis(1500));
     let held = w.audio_out.as_ref().unwrap().buffered_secs();
     assert!(held > 0.5 && held < 9.0, "{held} s decoded ahead");
-    // A picture that stands is no stall. (A busy machine may bring one for a moment.)
-    pump_until(w, "the sound alone", |w| !w.buffering && w.position() > 1.2);
+    // A picture that stands is no stall. (A busy machine may bring one for a moment, and a sound
+    // device that was asleep takes its time to begin: what counts is that it gets there.)
+    let until = Instant::now() + Duration::from_secs(20);
+    while w.buffering || w.position() <= 1.2 {
+        let at = w.position();
+        assert!(Instant::now() < until, "the sound alone stands at {at} s");
+        run_for(w, Duration::from_millis(50));
+    }
 }
 
 /// Regression: a channel that had stopped repeated its last seconds without end.

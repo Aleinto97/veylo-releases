@@ -2193,17 +2193,22 @@ impl App {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add_space(14.);
+                        // Rows out of view keep their place and are not laid out (the first one is:
+                        // a remote starts on it). There may be two thousand of them: what lies
+                        // between is one space.
+                        let (mut y, mut between) = (ui.cursor().top(), 0.);
+                        let seen = ui.clip_rect().y_range();
                         for (n, item) in items.iter().enumerate() {
-                            if n > 0 {
-                                ui.add_space(8.);
-                            }
-                            let (slot, _) =
-                                ui.allocate_exact_size(vec2(w, high(item)), Sense::hover());
-                            // Rows out of view keep their place and are not laid out (the first
-                            // one is: a remote starts on it).
-                            if n > 0 && !ui.is_rect_visible(slot.expand(high(item))) {
+                            let high = high(item);
+                            let top = y;
+                            y += high + 8.;
+                            if n > 0 && (top - high > seen.max || y + high < seen.min) {
+                                between += high + 8.;
                                 continue;
                             }
+                            ui.add_space(std::mem::take(&mut between));
+                            let (slot, _) = ui.allocate_exact_size(vec2(w, high), Sense::hover());
+                            ui.add_space(8.);
                             let row = SourceRow {
                                 rect: slot.shrink2(vec2(16., 0.)),
                                 item,
@@ -2217,6 +2222,7 @@ impl App {
                                 chosen = Some((item.clone(), save));
                             }
                         }
+                        ui.add_space(between - 8.);
                         if more_come {
                             ui.add_space(20.);
                             ui.horizontal(|ui| {
