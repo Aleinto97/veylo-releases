@@ -372,11 +372,11 @@ fn year(m: &Media) -> Option<i32> {
         .parse()
         .ok()
 }
-fn film_count(n: usize) -> String {
+fn title_count(n: usize) -> String {
     if n == 1 {
-        tr!("{n} film")
+        tr!("{n} title")
     } else {
-        tr!("{n} films")
+        tr!("{n} titles")
     }
 }
 /// Counts from the viewer's own library: liked, watched, saved, and their leading genre.
@@ -923,34 +923,13 @@ impl App {
         action_label: &str,
         armed: &mut Option<String>,
     ) -> Option<Film> {
-        let w = ui.available_width();
-        let gap = 16.;
-        let width = poster_width(ui);
-        let n = (((w + gap) / (width + gap)).floor() as usize).max(2);
-        let row_height = card_height(width) + GRID_LEAD;
         let mut act: Option<Film> = None;
-        for (i, row) in items.chunks(n).enumerate() {
-            let outer = Rect::from_min_size(ui.next_widget_position(), vec2(w, row_height));
-            if !ui.is_rect_visible(outer.expand(row_height)) {
-                ui.allocate_space(outer.size());
-                continue;
+        poster_grid(ui, prefix, items, |ui, f, width| {
+            let cid = format!("{prefix}-{}", f.key());
+            if self.poster_with_remove(ui, f, width, &cid, action_label, armed) {
+                act = Some(f.clone());
             }
-            ui.push_id((prefix, i), |ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(w, row_height),
-                    Layout::left_to_right(Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for f in row {
-                            let cid = format!("{prefix}-{}", f.key());
-                            if self.poster_with_remove(ui, f, width, &cid, action_label, armed) {
-                                act = Some(f.clone());
-                            }
-                        }
-                    },
-                )
-            });
-        }
+        });
         act
     }
     pub(super) fn library_view(&mut self, ui: &mut Ui) {
@@ -1453,7 +1432,7 @@ impl App {
                 tr!("No finished titles yet"),
                 tr!(
                     "You have {} saved. Finish one or mark it watched and it lands here.",
-                    film_count(saved)
+                    title_count(saved)
                 ),
                 tr!("Find a film in Discover"),
                 Page::Home,
@@ -1468,7 +1447,7 @@ impl App {
                 tr!("Nothing saved yet"),
                 tr!(
                     "You liked {}. Save the ones you want to return to.",
-                    film_count(liked)
+                    title_count(liked)
                 ),
                 tr!("Open your picks"),
                 Page::Picks,

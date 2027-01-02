@@ -486,10 +486,10 @@ By release year, newest first
 = Per anno di uscita, dal più nuovo
 By release year, oldest first
 = Per anno di uscita, dal più vecchio
-{n} film
-= {n} film
-{n} films
-= {n} film
+{n} title
+= {n} titolo
+{n} titles
+= {n} titoli
 {wm} film watched
 = {wm} film visto
 {wm} films watched

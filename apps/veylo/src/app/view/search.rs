@@ -851,7 +851,7 @@ impl App {
         }
         ui.push_id(name, |ui| {
             named(ui, icon, name, Some(items.len()));
-            self.tiles(ui, items);
+            self.grid(ui, items);
             ui.add_space(2.);
         });
     }
@@ -899,10 +899,7 @@ impl App {
         }
         let art_rect = Rect::from_min_size(r.min + Vec2::splat(pad), poster);
         p.rect_filled(art_rect, POSTER_RADIUS, white(0.06));
-        if let Some((tex, _)) =
-            self.art
-                .poster(ui.ctx(), f, art::poster_size(ui.ctx().pixels_per_point()))
-        {
+        if let Some((tex, _)) = self.art.poster(ui.ctx(), f, poster_side(ui.ctx())) {
             art::cover(&p, art_rect, &tex, POSTER_RADIUS as u8);
         }
         p.rect_stroke(
@@ -1008,37 +1005,7 @@ impl App {
             self.jump_episodes = play;
         }
     }
-    /// Posters with their facts, in as many columns as fit; only the rows on screen are built.
-    fn tiles(&mut self, ui: &mut Ui, items: &[Film]) {
-        let w = ui.available_width();
-        let (gap, lead) = (16., GRID_LEAD);
-        let width = poster_width(ui);
-        let n = (((w + gap) / (width + gap)).floor() as usize).max(2);
-        let row = card_height(width) + lead;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            for (i, films) in items.chunks(n).enumerate() {
-                let outer = Rect::from_min_size(ui.next_widget_position(), vec2(w, row));
-                if !ui.is_rect_visible(outer.expand(row)) {
-                    ui.allocate_space(outer.size());
-                    continue;
-                }
-                ui.push_id(i, |ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(w, row - lead),
-                        Layout::left_to_right(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for f in films {
-                                self.poster(ui, f, width);
-                            }
-                        },
-                    );
-                });
-                ui.add_space(lead);
-            }
-        });
-    }
+
     /// A named row of posters with their facts, scrolled sideways.
     fn strip(&mut self, ui: &mut Ui, icon: &'static icons::Icon, name: &str, items: &[Film]) {
         if items.is_empty() {
@@ -1046,15 +1013,7 @@ impl App {
         }
         ui.add_space(12.);
         named(ui, icon, name, None);
-        let width = poster_width(ui);
-        shelf_scroll(ui, ("search-strip", name), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.;
-                for f in items {
-                    self.poster(ui, f, width);
-                }
-            });
-        });
+        shelf_scroll(ui, ("search-strip", name), |ui| self.poster_row(ui, items));
     }
     /// The titles opened from search lately, newest first. Kept between frames: the
     /// history holds whole catalog entries, too heavy to copy on every pass.
@@ -1173,9 +1132,7 @@ impl App {
             };
             if room < 520. {
                 // A phone keeps them on one line that is pushed sideways.
-                scroller(ui, ScrollArea::horizontal())
-                    .id_salt("search-recent-queries")
-                    .show(ui, |ui| ui.horizontal(chips));
+                shelf_scroll(ui, "search-recent-queries", |ui| ui.horizontal(chips));
             } else {
                 ui.horizontal_wrapped(chips);
             }
@@ -1199,6 +1156,7 @@ impl App {
             self.meet_people();
             self.idle_genres(ui);
             if !self.faces.1.is_empty() {
+                ui.add_space(12.);
                 named(ui, &icons::USERS, tr!("Actors and directors"), None);
                 let people = self.faces.1.clone();
                 self.faces_strip(ui, "idle", &people);

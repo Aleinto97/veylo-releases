@@ -913,10 +913,7 @@ impl App {
                     .map(|m| m.poster.as_str())
                     .filter(|p| !p.is_empty())
                 {
-                    if let Some((tex, _)) =
-                        self.art
-                            .get(&ctx, poster, art::poster_size(ctx.pixels_per_point()))
-                    {
+                    if let Some((tex, _)) = self.art.get(&ctx, poster, poster_side(&ctx)) {
                         self.wash = Some((self.art.scene(&tex).wash, 1.));
                     }
                 }
@@ -1124,7 +1121,7 @@ impl App {
             if !self.tv.hinted {
                 self.tv.hinted = true;
                 if tv_pointer::hint_due() {
-                    self.notify(tv_pointer::HINT);
+                    self.notify(say(tv_pointer::HINT));
                     tv_pointer::hint_shown();
                 }
             }
@@ -1407,8 +1404,20 @@ impl App {
                 .map(|(_, m)| m.as_str())
         };
         if let Some(msg) = toast {
-            let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("notice")));
-            // A television's sits in the safe area at the lower left, at ten-foot size.
+            let mut p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("notice")));
+            // It comes up into its place and goes as it came.
+            let said = self.toast.as_ref().filter(|_| !self.opening);
+            let seen = said.filter(|_| !still(&ctx)).map_or(1., |(at, text)| {
+                let (gone, lasts) = (at.elapsed().as_secs_f32(), toast_lasts(text).as_secs_f32());
+                let seen = (gone / 0.2).min((lasts - gone) / 0.25).clamp(0., 1.);
+                if seen < 1. {
+                    ctx.request_repaint();
+                }
+                ease_out(seen)
+            });
+            p.multiply_opacity(seen);
+            // A television's stands at the lower right, at ten-foot size: on the left are the card
+            // in the light and the next shelf's name.
             let u = tv_home::unit(&ctx);
             let (font, wrap) = if tv {
                 (strong(26. * u), 1100. * u)
@@ -1418,11 +1427,11 @@ impl App {
             let galley = p.layout(msg.into(), font, WHITE, wrap);
             let (r, pad) = if tv {
                 let pad = vec2(32. * u, 20. * u);
-                let min = pos2(
-                    screen.left() + tv_home::LEFT * u + pad.x,
-                    screen.bottom() - tv_home::SAFE_Y * u - pad.y - galley.size().y,
+                let max = pos2(
+                    screen.right() - tv_home::SAFE_X * u - pad.x,
+                    screen.bottom() - 36. * u - pad.y,
                 );
-                (Rect::from_min_size(min, galley.size()), pad)
+                (Rect::from_min_max(max - galley.size(), max), pad)
             } else {
                 let r = Rect::from_center_size(
                     body.center_bottom() - vec2(0., 49. + foot),
@@ -1430,6 +1439,7 @@ impl App {
                 );
                 (r, vec2(22., 14.))
             };
+            let r = r.translate(vec2(0., 10. * (1. - seen)));
             let bg = r.expand2(pad);
             let radius = (bg.height() / 2.).min(24.);
             shadow(&p, bg, radius, C::from_black_alpha(120), 28, 10);
@@ -1442,7 +1452,10 @@ impl App {
                     self.cancel_open();
                 }
             } else if let Some((at, text)) = &self.toast {
-                ctx.request_repaint_after(toast_lasts(text).saturating_sub(at.elapsed()));
+                // (A quarter of a second before its end it begins to go.)
+                let left = toast_lasts(text).saturating_sub(at.elapsed());
+                let then = left.saturating_sub(Duration::from_millis(250));
+                ctx.request_repaint_after(if then.is_zero() { left } else { then });
             }
         } else if !theatre
             && !self.shortcuts_open

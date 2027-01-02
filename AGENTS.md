@@ -31,7 +31,7 @@ Veylo is one all-Rust app (`apps/veylo`: a single window, no web view; the windo
 
 ## Verify
 
-`cargo test --workspace` and `cargo clippy --workspace --all-targets` in the root: one workspace (one `Cargo.lock`, one `target/`) holds the app, the player and the core crates. Look at real pixels before calling UI work done: `. apps/veylo/tools/review-env.sh` (private display, isolated store). For device work, select a serial through `VEYLO_ADB_SERIAL`; do not hardcode a wireless-debugging address.
+`cargo test --workspace` and `cargo clippy --workspace --all-targets` in the root: one workspace (one `Cargo.lock`, one `target/`) holds the app, the player and the core crates. Look at real pixels before calling UI work done: `. apps/veylo/tools/review-env.sh` (private display, isolated store), or, without any display, `veylo --bench walk` (feature `bench`, `apps/veylo/src/bench/walk.rs`): it goes where a few words say through the made-up world, on a computer, a phone or a television, keeps pictures of what it finds or of every frame of a movement, and names every line that was English in Italian. For device work, select a serial through `VEYLO_ADB_SERIAL`; do not hardcode a wireless-debugging address.
 
 ## Host filesystem caveat
 

@@ -80,9 +80,9 @@ pub mod epaint {
         TextureOptions, TextureWrapMode, TexturesDelta,
     };
     pub use crate::shape::{
-        shape_transform, Call, CircleShape, ClippedShape, CornerRadius, Does, Drawing, Margin,
-        Mesh, PaintCallback, PaintCallbackInfo, PathShape, RectShape, Shadow, Shape, Sheet, Stamp,
-        StampShape, Stroke, StrokeKind, TextShape, Vertex, ViewportInPixels, WHITE_UV,
+        shape_transform, Call, CircleShape, ClippedShape, CornerRadius, Does, Drawing, Ends,
+        Margin, Mesh, PaintCallback, PaintCallbackInfo, PathShape, RectShape, Shadow, Shape, Sheet,
+        Stamp, StampShape, Stroke, StrokeKind, TextShape, Vertex, ViewportInPixels, WHITE_UV,
     };
     pub use crate::text;
 }

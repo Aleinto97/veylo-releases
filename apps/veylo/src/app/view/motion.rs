@@ -88,6 +88,7 @@ pub(super) fn fade(shape: &mut Shape, a: f32) {
     match shape {
         Shape::Text(t) => t.opacity_factor *= a,
         Shape::Vec(all) => all.iter_mut().for_each(|s| fade(s, a)),
+        Shape::Ending(its) => fade(&mut its.0, a),
         s => egui::epaint::shape_transform::adjust_colors(s, move |c| {
             if *c != C::PLACEHOLDER {
                 *c = c.gamma_multiply(a);
@@ -100,6 +101,10 @@ fn shift(shape: &mut Shape, to: TSTransform) {
     match shape {
         Shape::Text(t) => t.pos = to * t.pos,
         Shape::Vec(all) => all.iter_mut().for_each(|s| shift(s, to)),
+        Shape::Ending(its) => {
+            shift(&mut its.0, to);
+            its.1.transform(to);
+        }
         s => s.transform(to),
     }
 }

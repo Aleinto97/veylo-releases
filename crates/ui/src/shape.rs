@@ -603,6 +603,35 @@ pub enum Shape {
     Callback(PaintCallback),
     /// Whatever is there goes, and what lies behind the window is seen.
     Clear(Rect),
+    /// Something that goes away towards an edge it is cut off at.
+    Ending(Box<(Self, Ends)>),
+}
+/// Two edges, to the left and to the right, where what goes on beyond them goes away bit by bit instead of ending all
+/// at once. (Whatever lies behind it is seen, be it a colour or a picture.)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Ends {
+    pub at: [f32; 2],
+    /// How long before the edge it begins to.
+    pub wide: f32,
+    /// How much of it is gone at each edge (0..1).
+    pub gone: [f32; 2],
+}
+impl Ends {
+    /// Whether anything of this place is where it goes away.
+    pub fn touches(&self, place: Rect) -> bool {
+        let [left, right] = self.gone.map(|gone| gone > 0.);
+        (left && place.min.x < self.at[0] + self.wide)
+            || (right && place.max.x > self.at[1] - self.wide)
+    }
+    /// How much is left at one of the two edges, for a place this far along.
+    pub(crate) fn left(&self, end: usize, x: f32) -> f32 {
+        let far = (x - self.at[end]).abs() / self.wide;
+        1. - self.gone[end] * (1. - far.min(1.))
+    }
+    pub fn transform(&mut self, to: TSTransform) {
+        self.at = self.at.map(|x| to.scaling * x + to.translation.x);
+        self.wide *= to.scaling;
+    }
 }
 macro_rules! shapes {
     ($($of:ident $from:ty)*) => { $(
@@ -722,6 +751,7 @@ impl Shape {
             Self::Stamp(its) => its.to * its.stamp.bounds,
             Self::Callback(its) => its.rect,
             Self::Clear(rect) => *rect,
+            Self::Ending(its) => its.0.visual_bounding_rect(),
         }
     }
     /// Of which picture its triangles are.
@@ -730,6 +760,7 @@ impl Shape {
             Self::Mesh(its) => its.texture_id,
             Self::Sheet(its) => its.picture.map(|(id, _)| id).unwrap_or_default(),
             Self::Rect(its) => its.brush.map(|(id, _)| id).unwrap_or_default(),
+            Self::Ending(its) => its.0.texture_id(),
             _ => TextureId::default(),
         }
     }
@@ -773,6 +804,11 @@ impl Shape {
             Self::Stamp(its) => its.to = to * its.to,
             Self::Callback(its) => its.rect = to * its.rect,
             Self::Clear(rect) => *rect = to * *rect,
+            Self::Ending(its) => {
+                let (shape, ends) = &mut **its;
+                shape.transform(to);
+                ends.transform(to);
+            }
         }
     }
 }
@@ -808,6 +844,7 @@ pub mod shape_transform {
                 .for_each(|v| how(&mut v.color)),
             Shape::Sheet(its) => Arc::make_mut(its).colors.iter_mut().for_each(how),
             Shape::Stamp(its) => how(&mut its.color),
+            Shape::Ending(its) => adjust_colors(&mut its.0, how),
         }
     }
 }

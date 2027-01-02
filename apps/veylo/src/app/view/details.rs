@@ -7,6 +7,10 @@ use super::*;
 /// split into main and side columns at `TWO_COL_MIN_SCREEN`.
 const COLUMN: f32 = 760.;
 const TWO_COL_MIN_SCREEN: f32 = 1100.;
+/// Whether a title's second row of actions stands below its picture instead of on it.
+fn actions_below(screen: f32) -> bool {
+    screen < 980.
+}
 /// Column widths `(main_w, side_w, gap)` for a wide body of `avail` points,
 /// or `None` when the window should stay single-column.
 fn body_columns(screen: f32, avail: f32, has_side: bool) -> Option<(f32, f32, f32)> {
@@ -985,12 +989,14 @@ impl App {
             } else {
                 GREY.lerp_to_gamma(WHITE, hot)
             };
-            p.galley_with_override_text_color(pos2(r.left(), pic.bottom() + 6.), label, ink);
+            // (The names of all stand on one line.)
+            let under = pic.bottom() + up + 6.;
+            p.galley_with_override_text_color(pos2(r.left(), under), label, ink);
             if count.total > 0 {
                 let sub = season_episode_label(count.total);
                 let episodes = limited(p, &sub, FontId::proportional(12.5), GREY, w, 1);
                 p.galley_with_override_text_color(
-                    pos2(r.left(), pic.bottom() + 6. + label_h + 2.),
+                    pos2(r.left(), under + label_h + 2.),
                     episodes,
                     GREY,
                 );
@@ -1560,12 +1566,7 @@ impl App {
     }
     /// A shelf of posters under a group name (the shared poster card, no heading of its own).
     fn posters(&mut self, ui: &mut Ui, salt: &str, items: &[Film]) {
-        let width = poster_width(ui);
-        strip(ui, salt, 16., |ui| {
-            for f in items {
-                self.poster(ui, f, width);
-            }
-        });
+        shelf_scroll(ui, salt, |ui| self.poster_row(ui, items));
         // Room for the posters' shadow before the next group.
         ui.add_space(22.);
     }
@@ -1606,7 +1607,7 @@ impl App {
         let bars = system_insets(ui.ctx());
         let screen = ui.ctx().content_rect().width() - bars.left - bars.right;
         // Secondary actions move below the hero where a single row would overflow.
-        if single_column && screen < 980. {
+        if single_column && actions_below(screen) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.y = 10.;
                 self.detail_actions(ui, f)
@@ -1934,7 +1935,6 @@ impl App {
             || loading;
         // Every gap on this page is written out, as the Flutter page writes them.
         ui.spacing_mut().item_spacing.y = 0.;
-        ui.add_space(12.);
         let mut asked: Option<String> = None;
         // A remote walks the page from top to bottom with Down, so a television keeps the
         // single column, where that walk visits every section in reading order.
@@ -1943,6 +1943,10 @@ impl App {
         } else {
             body_columns(screen, avail, has_side)
         };
+        // (Actions that go on below the picture belong to those on it.)
+        if columns.is_some() || !actions_below(screen) {
+            ui.add_space(12.);
+        }
         if let Some((main_w, side_w, col_gap)) = columns {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = col_gap;

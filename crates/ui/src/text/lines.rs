@@ -8,7 +8,7 @@ use veylo_type::signs;
 use crate::draw;
 use crate::math::{pos2, vec2, Align, GuiRounding, Pos2, Rect, Vec2};
 use crate::shape::{Mesh, Stroke};
-use crate::text::faces::{Fonts, Height};
+use crate::text::faces::{is_emoji, Fonts, Height};
 use crate::text::laid::{Galley, Glyph, PlacedRow, Row};
 use crate::text::letters::Drawn;
 use crate::text::{LayoutJob, LayoutSection};
@@ -146,10 +146,12 @@ impl Writer<'_> {
         let family = &self.its.format.font_id.family;
         let mut runs: Vec<(Option<u32>, Range<usize>)> = Vec::new();
         for cluster in signs::clusters(text) {
-            let first = text[cluster.clone()].chars().next().unwrap_or_default();
-            let face = self
-                .fonts
-                .face_of(family, first)
+            let its = &text[cluster.clone()];
+            let first = its.chars().next().unwrap_or_default();
+            let face = is_emoji(its)
+                .then(|| self.fonts.coloured(first))
+                .flatten()
+                .or_else(|| self.fonts.face_of(family, first))
                 .or_else(|| self.fonts.first_face(family));
             match runs.last_mut() {
                 Some((last, range)) if *last == face => range.end = cluster.end,
