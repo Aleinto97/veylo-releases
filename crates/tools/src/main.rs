@@ -4,6 +4,7 @@
 
 mod android_names;
 mod atlas;
+mod bench;
 mod bytes;
 mod clips;
 mod dice;
@@ -47,6 +48,7 @@ const ALL: &[(&str, &str, Does)] = &[
     ("rules", rules::HOW, rules::test),
     ("fake-release", serve::RELEASE, serve::release),
     ("endless-film", serve::FILM, serve::film),
+    ("bench", bench::HOW, bench::run),
     (
         "android-names",
         "<api-versions.xml> <folder>…   every part of Android the sources name is there, and since when they say",

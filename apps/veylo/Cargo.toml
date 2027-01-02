@@ -22,6 +22,9 @@ webos = ["veylo-player/webos"]
 # Test builds of it only: a folder on the television takes key presses and gives screenshots.
 webos-dev = ["webos"]
 
+# For measuring alone, and in no release: `veylo --bench` (src/bench.rs, tools/do.sh bench).
+bench = []
+
 [dependencies]
 # What the screens are made of (they call it egui, as what was in its place before).
 egui = { package = "veylo-ui", path = "../../crates/ui" }
