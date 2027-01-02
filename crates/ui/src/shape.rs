@@ -1,6 +1,7 @@
 //! What can be drawn: rectangles, circles, lines, pictures, text, and what somebody else draws in between.
 
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::color::Color32;
@@ -158,6 +159,13 @@ impl Shadow {
         RectShape::filled(rect.expand(spread), corners, self.color)
             .with_blur_width(self.blur.into())
     }
+    /// The same under something of this size that nobody sees through: what that hides of it is not painted.
+    pub fn below(&self, of: Rect, corners: impl Into<CornerRadius>) -> RectShape {
+        let mut its = self.as_shape(of, corners);
+        // (Within its soft edge it is as round as what it is of, and has to lie behind that.)
+        its.is_hollow = of.contains_rect(its.rect.shrink(0.5 * f32::from(self.blur)));
+        its
+    }
 }
 
 /// A corner of a triangle: where it is, where in its picture, and its colour.
@@ -272,6 +280,8 @@ pub struct RectShape {
     pub brush: Option<(TextureId, Rect)>,
     /// Turned around its middle, with the clock.
     pub angle: f32,
+    /// Only its soft edge is drawn: something that nobody sees through lies over the rest.
+    pub is_hollow: bool,
 }
 impl RectShape {
     pub fn new(
@@ -290,6 +300,7 @@ impl RectShape {
             blur_width: 0.,
             brush: None,
             angle: 0.,
+            is_hollow: false,
         }
     }
     pub fn filled(rect: Rect, corners: impl Into<CornerRadius>, fill: impl Into<Color32>) -> Self {
@@ -425,6 +436,98 @@ impl TextShape {
     }
 }
 
+/// Light, shade or a picture over a rectangle, whose strength goes from stop to stop: how a picture goes over into the
+/// page, and what makes words on it readable. Black ones that lie right over another one of the same place are worked
+/// into that, so that the place is painted only once.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Sheet {
+    pub rect: Rect,
+    /// A picture, and which part of it.
+    pub picture: Option<(TextureId, Rect)>,
+    /// Nothing is seen through the picture itself.
+    pub is_opaque: bool,
+    /// The stops, from 0 to 1, across and down; and the colour where they cross, line by line.
+    pub across: Vec<f32>,
+    pub down: Vec<f32>,
+    pub colors: Vec<Color32>,
+}
+impl Sheet {
+    /// For each of these places, between which two stops it lies (the first of them) and how far from that one.
+    /// (Beside them all: nowhere.)
+    pub(crate) fn between(stops: &[f32], places: &[f32]) -> Vec<Option<(usize, f32)>> {
+        let last = stops.len().saturating_sub(2);
+        let place = |at: f32| {
+            if at < *stops.first()? || at > *stops.last()? {
+                return None;
+            }
+            let i = stops[1..=last].partition_point(|stop| *stop <= at);
+            let wide = stops[i + 1] - stops[i];
+            Some((
+                i,
+                if wide > 0. {
+                    (at - stops[i]) / wide
+                } else {
+                    0.
+                },
+            ))
+        };
+        places.iter().map(|at| place(*at)).collect()
+    }
+    /// One part of the colour (0 to 3: red, green, blue, how much of it there is) between four stops.
+    pub(crate) fn part(
+        &self,
+        part: usize,
+        x: Option<(usize, f32)>,
+        y: Option<(usize, f32)>,
+    ) -> f32 {
+        let (Some((i, right)), Some((j, lower))) = (x, y) else {
+            return 0.;
+        };
+        let wide = self.across.len();
+        let (above, below) = (&self.colors[j * wide..], &self.colors[(j + 1) * wide..]);
+        let of = |line: &[Color32]| {
+            let [from, to] = [i, i + 1].map(|i| f32::from(line[i].to_array()[part]));
+            from + (to - from) * right
+        };
+        let (above, below) = (of(above), of(below));
+        above + (below - above) * lower
+    }
+    /// Where it ends within its rectangle nothing of it is left.
+    fn has_no_edge(&self) -> bool {
+        let wide = self.across.len();
+        let is_gone = |line: &[Color32]| line.iter().all(|its| *its == Color32::TRANSPARENT);
+        let lines = || self.colors.chunks_exact(wide);
+        let [is_first, is_last] = [0, wide - 1].map(|i| lines().all(|line| is_gone(&line[i..=i])));
+        (is_first || self.across[0] == 0.)
+            && (is_last || self.across[wide - 1] == 1.)
+            && (self.down[0] == 0. || lines().next().is_some_and(is_gone))
+            && (self.down.last() == Some(&1.) || lines().next_back().is_some_and(is_gone))
+    }
+    /// It only makes darker what is there.
+    pub(crate) fn is_shade(&self) -> bool {
+        let is_black = |color: &Color32| color.to_array()[..3] == [0; 3];
+        self.picture.is_none() && self.colors.iter().all(is_black) && self.has_no_edge()
+    }
+    /// A shade that lies over it can be worked into it.
+    pub(crate) fn takes_shade(&self) -> bool {
+        (self.is_opaque || self.picture.is_none()) && self.has_no_edge()
+    }
+}
+
+/// Something that is drawn often, as triangles once and for all: white, and in a colour when it is laid down.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Stamp {
+    pub(crate) mesh: Mesh,
+    pub(crate) bounds: Rect,
+}
+/// A stamp laid down somewhere.
+#[derive(Clone, PartialEq, Debug)]
+pub struct StampShape {
+    pub stamp: Arc<Stamp>,
+    pub to: TSTransform,
+    pub color: Color32,
+}
+
 /// A place that somebody else draws in: whoever draws the interface finds out who, and lets them.
 #[derive(Clone)]
 pub struct PaintCallback {
@@ -495,6 +598,8 @@ pub enum Shape {
     Rect(RectShape),
     Text(TextShape),
     Mesh(Arc<Mesh>),
+    Sheet(Arc<Sheet>),
+    Stamp(StampShape),
     Callback(PaintCallback),
     /// Whatever is there goes, and what lies behind the window is seen.
     Clear(Rect),
@@ -509,7 +614,8 @@ macro_rules! shapes {
     )* };
 }
 shapes!(Vec Vec<Shape>  Circle CircleShape  Path PathShape  Rect RectShape  Text TextShape
-    Mesh Mesh  Mesh Arc<Mesh>  Callback PaintCallback);
+    Mesh Mesh  Mesh Arc<Mesh>  Sheet Sheet  Stamp StampShape
+    Callback PaintCallback);
 impl Shape {
     pub fn line_segment(points: [Pos2; 2], stroke: impl Into<Stroke>) -> Self {
         let stroke = stroke.into();
@@ -600,9 +706,10 @@ impl Shape {
             Self::Circle(its) if its.fill == Color32::TRANSPARENT && its.stroke.is_empty() => {
                 Rect::NOTHING
             }
-            Self::Circle(its) => {
-                Rect::from_center_size(its.center, Vec2::splat(its.radius * 2. + its.stroke.width))
-            }
+            Self::Circle(its) => Rect::from_center_size(
+                its.center,
+                Vec2::splat(2. * (its.radius + its.stroke.width)),
+            ),
             Self::LineSegment { stroke, .. } if stroke.is_empty() => Rect::NOTHING,
             Self::LineSegment { points, stroke } => {
                 Rect::from_two_pos(points[0], points[1]).expand(stroke.width * 0.5)
@@ -611,6 +718,8 @@ impl Shape {
             Self::Rect(its) => its.visual_bounding_rect(),
             Self::Text(its) => its.visual_bounding_rect(),
             Self::Mesh(its) => its.calc_bounds(),
+            Self::Sheet(its) => its.rect,
+            Self::Stamp(its) => its.to * its.stamp.bounds,
             Self::Callback(its) => its.rect,
             Self::Clear(rect) => *rect,
         }
@@ -619,6 +728,7 @@ impl Shape {
     pub fn texture_id(&self) -> TextureId {
         match self {
             Self::Mesh(its) => its.texture_id,
+            Self::Sheet(its) => its.picture.map(|(id, _)| id).unwrap_or_default(),
             Self::Rect(its) => its.brush.map(|(id, _)| id).unwrap_or_default(),
             _ => TextureId::default(),
         }
@@ -656,6 +766,11 @@ impl Shape {
             }
             Self::Text(its) => its.transform(to),
             Self::Mesh(its) => Arc::make_mut(its).transform(to),
+            Self::Sheet(its) => {
+                let its = Arc::make_mut(its);
+                its.rect = to * its.rect;
+            }
+            Self::Stamp(its) => its.to = to * its.to,
             Self::Callback(its) => its.rect = to * its.rect,
             Self::Clear(rect) => *rect = to * *rect,
         }
@@ -691,6 +806,8 @@ pub mod shape_transform {
                 .vertices
                 .iter_mut()
                 .for_each(|v| how(&mut v.color)),
+            Shape::Sheet(its) => Arc::make_mut(its).colors.iter_mut().for_each(how),
+            Shape::Stamp(its) => how(&mut its.color),
         }
     }
 }
@@ -707,17 +824,36 @@ impl ClippedShape {
         self.shape.transform(to);
     }
 }
-/// What whoever draws is given.
-#[derive(Clone, Debug)]
-pub struct ClippedPrimitive {
-    pub clip_rect: Rect,
-    pub primitive: Primitive,
+/// A frame as whoever draws it is given it: all corners side by side, the order they are drawn in, and what is done
+/// with which of them. (It is kept from one frame to the next, so that its room is there already.)
+#[derive(Clone, Default, Debug)]
+pub struct Drawing {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub calls: Vec<Call>,
+    /// What the whole screen is painted in before anything else: whoever clears it clears it to this.
+    pub ground: Option<Color32>,
 }
 #[derive(Clone, Debug)]
-pub enum Primitive {
-    Mesh(Mesh),
+pub struct Call {
+    /// Nothing is seen outside of it.
+    pub clip_rect: Rect,
+    pub does: Does,
+}
+#[derive(Clone, Debug)]
+pub enum Does {
+    /// These of the indices, three to a triangle, with this picture.
+    Triangles(TextureId, Range<usize>),
     Callback(PaintCallback),
     Clear(Rect),
+}
+impl Drawing {
+    pub(crate) fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+        self.calls.clear();
+        self.ground = None;
+    }
 }
 
 #[cfg(test)]

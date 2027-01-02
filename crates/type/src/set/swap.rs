@@ -2,12 +2,12 @@
 
 use crate::file::Numbers;
 use crate::set::row::{is, BASE, LIGATED, LIGATURE, MARK, MULTIPLIED};
-use crate::set::rules::{Found, Work};
+use crate::set::rules::{Found, Part, Work};
 use crate::set::tables::covered;
 
-pub fn apply(work: &mut Work, kind: u16, part: &[u8]) -> Option<()> {
+pub fn apply(work: &mut Work, kind: u16, part: &[u8], its: &Part) -> Option<()> {
     let glyph = work.piece().glyph;
-    let at = covered(part.to16(2)?, glyph)?;
+    let at = its.place(part, glyph)?;
     match kind {
         1 => {
             let glyph = match part.u16(0)? {
@@ -30,9 +30,14 @@ pub fn apply(work: &mut Work, kind: u16, part: &[u8]) -> Option<()> {
         }
         4 => {
             let set = part.to16(6 + 2 * at)?;
+            // There can be hundreds of them for a letter, and most ask for another one next to it than is there.
+            let second = work.second();
             return (0..usize::from(set.u16(0)?)).find_map(|i| {
                 let rule = set.to16(2 + 2 * i)?;
                 let many = usize::from(rule.u16(2)?);
+                if many > 1 && second.is_some_and(|glyph| rule.u16(4) != Some(glyph)) {
+                    return None;
+                }
                 if many == 1 {
                     work.become_glyph(rule.u16(0)?, 0, 0);
                     work.at += 1;

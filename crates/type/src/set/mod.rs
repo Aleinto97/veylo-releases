@@ -41,7 +41,21 @@ pub struct Set {
 pub struct Kept {
     lookups: [OnceLock<Lookups>; 2],
     plans: Mutex<HashMap<(Script, bool), Arc<Way>>>,
+    /// What each glyph is to the rules, and the glyphs of the letters that are written most.
+    props: OnceLock<Box<[u16]>>,
+    quick: OnceLock<Box<[Option<u16>; QUICK]>>,
 }
+impl Kept {
+    pub(crate) fn quick(&self, look: impl Fn(char) -> Option<u16>) -> &[Option<u16>; QUICK] {
+        self.quick.get_or_init(|| {
+            Box::new(std::array::from_fn(|c| {
+                char::from_u32(c as u32).and_then(&look)
+            }))
+        })
+    }
+}
+/// Latin, with what the languages of Europe add to it.
+const QUICK: usize = 0x180;
 /// How a script is set in this typeface.
 struct Way {
     plan: Plan,
@@ -70,11 +84,10 @@ impl Face {
     /// The glyphs of a text of one script, from left to right as they stand. `is_first`, `is_last`: whether it
     /// begins or ends a text.
     pub fn set(&self, text: &str, is_first: bool) -> Vec<Set> {
+        let mut pieces = Vec::with_capacity(text.len());
+        pieces.extend(text.char_indices().map(|(at, c)| Piece::new(c, at as u32)));
         let mut row = Row {
-            pieces: text
-                .char_indices()
-                .map(|(at, c)| Piece::new(c, at as u32))
-                .collect(),
+            pieces,
             work: 16384.max(64 * text.len() as i64) * 16,
             most: 1024.max(64 * text.len()),
             ..Row::default()
@@ -197,7 +210,14 @@ impl Face {
         let table = self.table(if is_place { b"GPOS" } else { b"GSUB" })?;
         let lookups =
             self.kept.lookups[usize::from(is_place)].get_or_init(|| rules::lookups(Some(table)));
-        Some(Rules::new(table, is_place, lookups))
+        Some(Rules::new(table, is_place, lookups, self.many()))
+    }
+    /// See [`Sorts::props`]. (Of a typeface of very many glyphs few are ever used: there they are looked up.)
+    fn props(&self, sorts: Sorts<'_>) -> &[u16] {
+        self.kept.props.get_or_init(|| {
+            let many = if self.many() <= 8192 { self.many() } else { 0 };
+            (0..many).map(|glyph| sorts.props(glyph)).collect()
+        })
     }
     fn swap(&self, row: &mut Row, way: &Way) {
         way.manner.before(row, self, &way.plan);
@@ -221,10 +241,14 @@ impl Face {
         fractions(row, &way.plan);
         way.manner.masks(row, &way.plan);
         let sorts = Sorts::read(self.table(b"GDEF"));
+        let props = self.props(sorts);
         for piece in &mut row.pieces {
             // Where the typeface does not say what is a mark, Unicode does.
             piece.props = match sorts.are_known() {
-                true => sorts.props(piece.glyph),
+                true => match props.get(usize::from(piece.glyph)) {
+                    Some(props) => *props,
+                    None => sorts.props(piece.glyph),
+                },
                 false if piece.has(is::MARK_ON) && !piece.has(is::UNSEEN) => MARK,
                 false => BASE,
             };

@@ -786,22 +786,16 @@ impl App {
         );
         let r = outer;
         let p = ui.painter();
-        shadow(
-            p,
-            r,
-            14.,
-            C::from_black_alpha((84. + 64. * hot) as u8),
-            20,
-            8,
-        );
-        p.rect_filled(r, 14., SEAT);
         let pic = if f.backdrop().is_empty() {
             &f.poster
         } else {
             f.backdrop()
         };
-        if let Some((tex, _)) = self.art.get(ui.ctx(), pic, 640) {
-            art::cover(p, r, &tex, 14);
+        let pic = self.art.get(ui.ctx(), pic, 640).map(|(tex, _)| tex);
+        let ink = C::from_black_alpha((84. + 64. * hot) as u8);
+        art::seat(p, r, 14., (ink, 20, 8), pic.as_ref());
+        if let Some(tex) = &pic {
+            art::cover(p, r, tex, 14);
         }
         let veil = Rect::from_min_max(pos2(r.left(), r.top() + r.height() * 0.30), r.max);
         art::gradient(

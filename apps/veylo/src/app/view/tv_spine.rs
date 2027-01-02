@@ -124,6 +124,7 @@ impl App {
             return;
         }
         let mut rest = vec![];
+        let mut pressed_any = false;
         for e in std::mem::take(&mut raw.events) {
             let key = match e {
                 Event::Key {
@@ -142,6 +143,7 @@ impl App {
                     continue;
                 }
             };
+            pressed_any = true;
             if !self.tv.spine.open {
                 // Closed by the press before: this one is the page's, which reads the remote again
                 // from the next frame on.
@@ -153,7 +155,10 @@ impl App {
             }
         }
         self.tv.remote.wait(rest);
-        ctx.request_repaint();
+        // (Open and left alone it draws nothing: it is a menu, and may stay there for long.)
+        if pressed_any {
+            ctx.request_repaint();
+        }
     }
     fn tv_spine_press(&mut self, ctx: &Context, key: Key) {
         match key {

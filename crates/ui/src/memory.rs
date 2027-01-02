@@ -287,6 +287,9 @@ pub struct Options {
     /// Everything so many times as large as the system has it.
     pub zoom_factor: f32,
     pub input_options: InputOptions,
+    /// So much of the pictures that come gently ([`crate::Context::load_texture_gently`]) goes to the graphics with
+    /// each frame.
+    pub picture_bytes_a_frame: usize,
     pub(crate) style: std::sync::Arc<Style>,
 }
 #[derive(Clone, Copy, Default, Debug)]
@@ -310,6 +313,7 @@ impl Default for Memory {
             options: Options {
                 zoom_factor: 1.,
                 input_options: InputOptions::default(),
+                picture_bytes_a_frame: 3 << 20,
                 style: std::sync::Arc::default(),
             },
             data: IdTypeMap::default(),

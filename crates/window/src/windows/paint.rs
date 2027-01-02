@@ -6,12 +6,12 @@ use std::mem::offset_of;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 
-use egui::epaint::{ClippedPrimitive, ImageData, ImageDelta, Mesh, Primitive, Vertex};
+use egui::epaint::{Does, Drawing, ImageData, ImageDelta, Vertex};
 use egui::{ColorImage, TextureFilter, TextureId, TextureOptions, TextureWrapMode, TexturesDelta};
 use veylo_base::com::{check, Failed, Object};
 use veylo_base::graphics::{
-    self as is, Blend, BlendOne, BufferLook, Bytes, Context1, Cube, Mapped, Part, Place, Raster,
-    Sampler, Texture, TextureLook, Viewport,
+    self as is, Blend, BlendOne, BufferLook, Context1, Cube, Mapped, Part, Place, Raster, Sampler,
+    Texture, TextureLook, Viewport,
 };
 use veylo_base::log;
 
@@ -35,11 +35,17 @@ Corner lay(float2 place : POSITION, float2 at : TEXCOORD, float4 color : COLOR) 
     corner.at = at;
     return corner;
 }
-float4 fill(Corner corner) : SV_TARGET {
-    float4 color = corner.color * picture.Sample(how, corner.at);
+float4 smooth(Corner corner, float4 color) {
     float noise = frac(52.9829189 * frac(0.06711056 * corner.place.x + 0.00583715 * corner.place.y));
     color.rgb += (noise - 0.5) * 0.95 / 255.0;
     return color;
+}
+float4 fill(Corner corner) : SV_TARGET {
+    return smooth(corner, corner.color * picture.Sample(how, corner.at));
+}
+// (Of a picture that only says how much of each point there is.)
+float4 fill_cover(Corner corner) : SV_TARGET {
+    return smooth(corner, corner.color * picture.Sample(how, corner.at).r);
 }
 ";
 
@@ -50,6 +56,7 @@ struct Picture {
     sampler: Object,
     size: [usize; 2],
     has_smaller: bool,
+    is_cover: bool,
 }
 /// Room for the corners of a frame, or for the order in which they are drawn.
 struct Room {
@@ -62,7 +69,8 @@ struct Room {
 pub struct Painter {
     canvas: Rc<Canvas>,
     vertex_shader: Object,
-    pixel_shader: Object,
+    /// For pictures with colours, and for those without.
+    pixel_shaders: [Object; 2],
     layout: Object,
     blend: Object,
     raster: Object,
@@ -83,7 +91,10 @@ impl Painter {
             code.map_err(|why| format!("a shader: {why}"))
         };
         let vertex = shader(c"lay", c"vs_4_0")?;
-        let pixel = shader(c"fill", c"ps_4_0")?;
+        let pixels = [
+            shader(c"fill", c"ps_4_0")?,
+            shader(c"fill_cover", c"ps_4_0")?,
+        ];
         let part = |name: &'static std::ffi::CStr, format, at: usize| Part {
             name: name.as_ptr(),
             index: 0,
@@ -147,7 +158,8 @@ impl Painter {
             let (at, long) = (vertex.as_ptr().cast(), vertex.len());
             let layout = make(&|made| device.layout(parts.as_ptr(), 3, at, long, made))?;
             let vertex_shader = device.new_vertex_shader(&vertex).map_err(failed)?;
-            let pixel_shader = device.new_pixel_shader(&pixel).map_err(failed)?;
+            let pixel_shader = |code| device.new_pixel_shader(code).map_err(failed);
+            let pixel_shaders = [pixel_shader(&pixels[0])?, pixel_shader(&pixels[1])?];
             let blend = make(&|made| device.blend(&blend, made))?;
             let raster = device.new_raster(&raster).map_err(failed)?;
             let constants = device.new_buffer(&constants).map_err(failed)?;
@@ -158,7 +170,7 @@ impl Painter {
             };
             Ok(Self {
                 vertex_shader,
-                pixel_shader,
+                pixel_shaders,
                 layout,
                 blend,
                 raster,
@@ -207,32 +219,22 @@ impl Painter {
             context.shapes(4);
             context.vertex_shader(self.vertex_shader.raw(), null(), 0);
             context.vertex_constants(0, 1, &self.constants.raw());
-            context.pixel_shader(self.pixel_shader.raw(), null(), 0);
         }
     }
     /// All corners of a frame go there at once.
-    fn fill(&mut self, all: &[ClippedPrimitive]) -> Result<(), Failed> {
-        fn meshes(all: &[ClippedPrimitive]) -> impl Iterator<Item = &Mesh> {
-            all.iter().filter_map(|one| match &one.primitive {
-                Primitive::Mesh(mesh) => Some(mesh),
-                _ => None,
-            })
-        }
+    fn fill(&mut self, all: &Drawing) -> Result<(), Failed> {
         let graphics = &self.canvas.graphics;
-        let vertices: usize = meshes(all).map(|mesh| mesh.vertices.len()).sum();
-        let indices: usize = meshes(all).map(|mesh| mesh.indices.len()).sum();
+        let (corners, order) = (&all.vertices[..], &all.indices[..]);
         // SAFETY: both are plain numbers, which are copied as they are.
         unsafe {
-            let parts = meshes(all).map(|mesh| bytes(&mesh.vertices));
-            (self.vertices).fill(graphics, vertices * size_of::<Vertex>(), parts)?;
-            let parts = meshes(all).map(|mesh| bytes(&mesh.indices));
-            (self.indices).fill(graphics, indices * size_of::<u32>(), parts)
+            self.vertices.fill(graphics, bytes(corners))?;
+            self.indices.fill(graphics, bytes(order))
         }
     }
     /// A picture that is new, or a part of one that is there.
     fn set(&mut self, id: TextureId, change: &ImageDelta) -> Result<(), Failed> {
-        let ImageData::Color(image) = &change.image;
-        let size @ [wide, high] = image.resolution();
+        let is_cover = matches!(change.image, ImageData::Cover(_));
+        let whole @ [wide, high] = change.whole;
         let most = self.canvas.graphics.most();
         if wide.max(high) > most || wide * high == 0 {
             log::warn!("a picture of {wide} x {high}: the graphics take none larger than {most}");
@@ -241,33 +243,20 @@ impl Painter {
         let has_smaller = change.options.mipmap_mode.is_some();
         let sampler = self.sampler(&change.options)?;
         let graphics = &self.canvas.graphics;
-        let from = image.pixels().as_ptr().cast::<c_void>();
-        let line = wide as u32 * 4;
+        let from = change.bytes().as_ptr().cast::<c_void>();
+        let size = change.size();
+        let line = (size[0] * change.image.each()) as u32;
         let known = self.pictures.get_mut(&id);
         let known = known.filter(|known| {
-            change.pos.is_some() || known.size == size && known.has_smaller == has_smaller
+            change.pos.is_some()
+                || known.size == whole
+                    && known.has_smaller == has_smaller
+                    && known.is_cover == is_cover
         });
-        // SAFETY: as many bytes as the size says, four to a point; a part lies within its picture (looked at first).
+        // SAFETY: as many bytes as the size says; a part lies within its picture (looked at first).
         unsafe {
             let picture = match known {
-                Some(known) => {
-                    let [x, y] = change.pos.unwrap_or([0, 0]);
-                    if x + wide > known.size[0] || y + high > known.size[1] {
-                        return Ok(());
-                    }
-                    let place = Cube {
-                        left: x as u32,
-                        top: y as u32,
-                        front: 0,
-                        right: (x + wide) as u32,
-                        bottom: (y + high) as u32,
-                        back: 1,
-                    };
-                    let raw = known.texture.raw();
-                    graphics.context.update(raw, 0, &place, from, line, 0);
-                    known.sampler = sampler;
-                    known
-                }
+                Some(known) => known,
                 None if change.pos.is_some() => return Ok(()),
                 None => {
                     let (levels, bind, more) = match has_smaller {
@@ -280,7 +269,7 @@ impl Painter {
                         high: high as u32,
                         levels,
                         layers: 1,
-                        format: is::RGBA8,
+                        format: if is_cover { is::R8 } else { is::RGBA8 },
                         samples: 1,
                         quality: 0,
                         usage: 0,
@@ -288,26 +277,15 @@ impl Painter {
                         reach: 0,
                         more,
                     };
-                    let with = Bytes {
-                        from,
-                        line,
-                        layer: 0,
-                    };
-                    let first = if has_smaller { null() } else { &raw const with };
-                    let mut texture = null_mut();
-                    let said = graphics.device.texture(&look, first, &mut texture);
-                    let texture = Texture::made(said, texture)?;
+                    let texture = graphics.device.new_texture(&look)?;
                     let view = graphics.device.new_view(&texture, None)?;
-                    if has_smaller {
-                        let raw = texture.raw();
-                        graphics.context.update(raw, 0, null(), from, line, 0);
-                    }
                     let picture = Picture {
                         texture,
                         view,
-                        sampler,
-                        size,
+                        sampler: sampler.clone(),
+                        size: whole,
                         has_smaller,
+                        is_cover,
                     };
                     self.pictures.insert(id, picture);
                     let Some(picture) = self.pictures.get_mut(&id) else {
@@ -316,6 +294,21 @@ impl Painter {
                     picture
                 }
             };
+            let [x, y] = change.pos.unwrap_or([0, 0]);
+            let [right, bottom] = [x + size[0], y + size[1]];
+            if right > picture.size[0] || bottom > picture.size[1] {
+                return Ok(());
+            }
+            let place = Cube {
+                left: x as u32,
+                top: y as u32,
+                front: 0,
+                right: right as u32,
+                bottom: bottom as u32,
+                back: 1,
+            };
+            (graphics.context).update(picture.texture.raw(), 0, &place, from, line, 0);
+            picture.sampler = sampler;
             if picture.has_smaller {
                 graphics.context.smaller_ones(picture.view.raw());
             }
@@ -330,7 +323,7 @@ impl Painter {
         self.samplers.insert(*options, sampler.clone());
         Ok(sampler)
     }
-    fn draw(&mut self, size: [u32; 2], scale: f32, all: &[ClippedPrimitive]) -> Result<(), Failed> {
+    fn draw(&mut self, size: [u32; 2], scale: f32, all: &Drawing) -> Result<(), Failed> {
         self.fill(all)?;
         let (_, view) = self.canvas.target()?;
         self.begin(&view, size, size.map(|side| side as f32 / scale));
@@ -344,15 +337,11 @@ impl Painter {
                 bottom: bottom.max(top),
             }
         };
-        let (mut index, mut vertex) = (0_usize, 0_usize);
-        for one in all {
-            match &one.primitive {
-                Primitive::Mesh(mesh) => {
-                    debug_assert!(mesh.is_valid());
-                    let (first, corner) = (index, vertex);
-                    index += mesh.indices.len();
-                    vertex += mesh.vertices.len();
-                    let Some(picture) = self.pictures.get(&mesh.texture_id) else {
+        let mut shader = None;
+        for one in &all.calls {
+            match &one.does {
+                Does::Triangles(id, its) => {
+                    let Some(picture) = self.pictures.get(id) else {
                         continue;
                     };
                     let place = part(one.clip_rect);
@@ -360,15 +349,19 @@ impl Painter {
                         continue;
                     }
                     // SAFETY: these corners were put there, and every index is one of them (that is what the
-                    // interface makes a mesh of).
+                    // interface makes triangles of).
                     unsafe {
                         context.scissors(1, &place);
+                        if shader.replace(picture.is_cover) != Some(picture.is_cover) {
+                            let its = &self.pixel_shaders[usize::from(picture.is_cover)];
+                            context.pixel_shader(its.raw(), null(), 0);
+                        }
                         context.pixel_views(0, 1, &picture.view.raw());
                         context.pixel_samplers(0, 1, &picture.sampler.raw());
-                        context.draw(mesh.indices.len() as u32, first as u32, corner as i32);
+                        context.draw(its.len() as u32, its.start as u32, 0);
                     }
                 }
-                Primitive::Clear(rect) => {
+                Does::Clear(rect) => {
                     let place = part(one.clip_rect.intersect(*rect));
                     if let (Some(parts), false) = (&self.parts, place.size().contains(&0)) {
                         // SAFETY: four numbers and one place.
@@ -376,7 +369,7 @@ impl Painter {
                     }
                 }
                 // (Nobody draws in between here: a film has a layer of its own.)
-                Primitive::Callback(_) => {}
+                Does::Callback(_) => {}
             }
         }
         Ok(())
@@ -439,7 +432,7 @@ impl Paint for Painter {
         &mut self,
         size: [u32; 2],
         pixels_per_point: f32,
-        all: &[ClippedPrimitive],
+        all: &Drawing,
         pictures: &mut TexturesDelta,
     ) {
         for (id, changes) in pictures.set.drain() {
@@ -470,14 +463,8 @@ impl Paint for Painter {
     }
 }
 impl Room {
-    /// # Safety
-    /// The parts are together as long as `long`.
-    unsafe fn fill<'a>(
-        &mut self,
-        graphics: &Graphics,
-        long: usize,
-        parts: impl Iterator<Item = &'a [u8]>,
-    ) -> Result<(), Failed> {
+    fn fill(&mut self, graphics: &Graphics, all: &[u8]) -> Result<(), Failed> {
+        let long = all.len();
         if long == 0 {
             return Ok(());
         }
@@ -504,18 +491,12 @@ impl Room {
             line: 0,
             layer: 0,
         };
-        // SAFETY: there is room for all of them, says the caller, and nobody else looks at it meanwhile. (What was in
+        // SAFETY: there is room for all of it, and nobody else looks at it meanwhile. (What was in
         // it is not kept: the graphics may still draw with that.)
         unsafe {
             let context = &graphics.context;
             check(context.map(buffer.raw(), 0, is::TO_WRITE_ANEW, 0, &mut there))?;
-            let mut at = 0;
-            for part in parts {
-                let to = there.there.cast::<u8>().add(at);
-                std::ptr::copy_nonoverlapping(part.as_ptr(), to, part.len());
-                at += part.len();
-            }
-            debug_assert_eq!(at, long);
+            std::ptr::copy_nonoverlapping(all.as_ptr(), there.there.cast(), long);
             context.unmap(buffer.raw(), 0);
         }
         Ok(())

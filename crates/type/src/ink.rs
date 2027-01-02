@@ -89,6 +89,18 @@ impl Field {
         if from[1] == to[1] {
             return;
         }
+        // Most are so short that they stay in one pixel: what is to the right of it there, and all of the next ones.
+        let (column, row) = (from[0] as usize, from[1] as usize);
+        if column == to[0] as usize && row == to[1] as usize && column < self.wide {
+            let start = row * (self.wide + 2) + column;
+            if let Some([here, next]) = self.more.get_mut(start..start + 2) {
+                let high = to[1] - from[1];
+                let inside = 1. - ((from[0] + to[0]) / 2. - column as f32);
+                *here += high * inside;
+                *next += high * (1. - inside);
+            }
+            return;
+        }
         // Always downwards; upwards takes away what downwards gives.
         let (sign, [x0, y0], [x1, y1]) = match from[1] < to[1] {
             true => (1., from, to),

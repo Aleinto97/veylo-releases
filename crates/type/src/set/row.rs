@@ -256,14 +256,13 @@ impl Row {
     }
     /// The first letters of what is one letter to the reader, and where each ends.
     pub fn letters(&self) -> Vec<[usize; 2]> {
-        let starts = |i: &usize| *i == 0 || !self.pieces[*i].has(is::CONTINUED);
-        let starts: Vec<usize> = (0..self.len()).filter(starts).collect();
-        let ends = starts.iter().skip(1).copied().chain([self.len()]);
-        starts
-            .iter()
-            .copied()
-            .zip(ends)
-            .map(|(from, to)| [from, to])
-            .collect()
+        let mut all: Vec<[usize; 2]> = Vec::with_capacity(self.len());
+        for (i, piece) in self.pieces.iter().enumerate() {
+            match all.last_mut() {
+                Some(last) if piece.has(is::CONTINUED) => last[1] = i + 1,
+                _ => all.push([i, i + 1]),
+            }
+        }
+        all
     }
 }

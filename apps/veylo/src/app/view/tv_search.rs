@@ -1139,13 +1139,21 @@ pub(super) fn genre_tile(
 ) -> Pane {
     let r = grown(r, 1. + (TILE_GROWN - 1.) * ease_out(lift));
     let radius = TILE_CORNER * u;
-    shadow(p, r, radius, C::from_black_alpha(110), 18, 6);
-    p.rect_filled(r, radius, SEAT);
-    if let Some(tex) = &picture {
-        art::cover(p, r, tex, radius.round() as u8);
-    }
+    art::seat(
+        p,
+        r,
+        radius,
+        (C::from_black_alpha(110), 18, 6),
+        picture.as_ref(),
+    );
     // Dark enough for white type on any frame; the lit one shows more of its picture.
-    p.rect_filled(r, radius, C::from_black_alpha((118. - 60. * lift) as u8));
+    let dark = 118. - 60. * lift;
+    match &picture {
+        Some(tex) => art::cover_dim(p, r, tex, radius.round() as u8, dark / 255.),
+        None => {
+            p.rect_filled(r, radius, C::from_black_alpha(dark as u8));
+        }
+    }
     let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
     foot_shade(&clip, r, 0.4, C::from_black_alpha(150), radius);
     let g = limited(p, name, head(29. * u), WHITE, r.width() - 40. * u, 2);

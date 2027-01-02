@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::file::Numbers;
 use crate::set::row::{is, Piece, Row, LIGATED, MARK, SWAPPED};
-use crate::set::tables::{covered, sort, Glance, Sorts};
+use crate::set::tables::{covered, sort, sorts, Bits, Glance, Sorts};
 use crate::set::{place, swap};
 
 /// How deep rules may call others, and how many glyphs one may ask for.
@@ -18,12 +18,34 @@ pub struct Lookup {
     pub kind: u16,
     /// What is passed over; the upper half is the set of marks that are not.
     pub flags: u32,
-    /// Where its parts begin, each with the kind it is.
-    parts: Vec<usize>,
+    parts: Vec<Part>,
     pub glance: Glance,
 }
+/// A part of a lookup.
+#[derive(Debug, Default)]
+pub struct Part {
+    /// Where it begins.
+    at: usize,
+    /// The glyphs it is for, where that is not too much to keep.
+    first: Option<Bits>,
+    /// For pairs by the sorts of both glyphs: these.
+    pub sorts: Option<[Box<[u16]>; 2]>,
+}
+impl Part {
+    /// The place of this glyph among those that it is for.
+    pub fn place(&self, part: &[u8], glyph: u16) -> Option<usize> {
+        match &self.first {
+            Some(first) => first.place(glyph),
+            None => covered(part.to16(2)?, glyph),
+        }
+    }
+    fn may_have(&self, glyph: u16) -> bool {
+        let is_in = |first: &Bits| first.place(glyph).is_some();
+        self.first.as_ref().is_none_or(is_in)
+    }
+}
 impl Lookup {
-    fn read(list: &[u8], base: usize, index: u16, is_place: bool) -> Option<Self> {
+    fn read(list: &[u8], base: usize, index: u16, is_place: bool, glyphs: u16) -> Option<Self> {
         let at = usize::from(list.u16(2 + 2 * usize::from(index))?);
         let table = list.from(at)?;
         let many = usize::from(table.u16(4)?);
@@ -47,7 +69,10 @@ impl Lookup {
                 kind = real.u16(2)?;
                 part += real.u32(4)? as usize;
             }
-            parts.push(base + at + part);
+            parts.push(Part {
+                at: base + at + part,
+                ..Part::default()
+            });
         }
         let mut lookup = Self {
             kind,
@@ -55,22 +80,34 @@ impl Lookup {
             parts,
             glance: Glance::default(),
         };
-        for part in 0..lookup.parts.len() {
-            if lookup.glance == Glance::ALL {
-                break;
-            }
-            let of = list.from(lookup.parts[part] - base);
-            let added = of.and_then(|part| {
+        for its in &mut lookup.parts {
+            let Some(part) = list.from(its.at - base) else {
+                continue;
+            };
+            let first = || {
                 // (By sets alone: the set of the first glyph comes after what stands before it.)
                 let first = match (part.u16(0)?, kind, is_place) {
                     (3, 5, false) | (3, 7, true) => 6,
                     (3, 6, false) | (3, 8, true) => 2 * usize::from(part.u16(2)?) + 6,
                     _ => 2,
                 };
-                lookup.glance.add(part.to16(first)?, &mut left)
-            });
-            if added.is_none() && of.is_some() {
+                part.to16(first)
+            };
+            let Some(first) = first() else {
                 lookup.glance = Glance::ALL;
+                continue;
+            };
+            let is_any = lookup.glance == Glance::ALL;
+            if !is_any && lookup.glance.add(first, &mut left).is_none() {
+                lookup.glance = Glance::ALL;
+            }
+            // (So much for the parts that a typeface has; what is there beyond that is looked up each time.)
+            if some <= 64 {
+                its.first = Bits::of(first);
+                if is_place && kind == 2 && part.u16(0) == Some(2) && glyphs <= 8192 {
+                    let of = |at| part.to16(at).map(|table| sorts(table, glyphs));
+                    its.sorts = of(8).zip(of(10)).map(<[_; 2]>::from);
+                }
             }
         }
         Some(lookup)
@@ -87,6 +124,8 @@ pub struct Rules<'a> {
     pub table: &'a [u8],
     pub is_place: bool,
     lookups: &'a [OnceLock<Option<Lookup>>],
+    /// How many glyphs the typeface has.
+    glyphs: u16,
 }
 /// Lookups are read when they are first needed.
 pub type Lookups = Box<[OnceLock<Option<Lookup>>]>;
@@ -95,17 +134,19 @@ pub fn lookups(table: Option<&[u8]>) -> Lookups {
     (0..many).map(|_| OnceLock::new()).collect()
 }
 impl<'a> Rules<'a> {
-    pub fn new(table: &'a [u8], is_place: bool, lookups: &'a Lookups) -> Self {
+    pub fn new(table: &'a [u8], is_place: bool, lookups: &'a Lookups, glyphs: u16) -> Self {
         Self {
             table,
             is_place,
             lookups,
+            glyphs,
         }
     }
     pub fn lookup(&self, index: u16) -> Option<&'a Lookup> {
         let read = || {
             let list = usize::from(self.table.u16(8)?);
-            Lookup::read(self.table.from(list)?, list, index, self.is_place)
+            let table = self.table.from(list)?;
+            Lookup::read(table, list, index, self.is_place, self.glyphs)
         };
         self.lookups
             .get(usize::from(index))?
@@ -124,7 +165,7 @@ impl Rules<'_> {
         let parts = lookup
             .parts
             .iter()
-            .filter_map(|part| self.table.from(*part));
+            .filter_map(|part| self.table.from(part.at));
         lookup.glance.may_have(glyphs[0])
             && parts
                 .into_iter()
@@ -278,15 +319,19 @@ impl<'a> Work<'_, 'a> {
     }
     /// Does what one of its parts says; whether any did.
     fn one(&mut self, lookup: &Lookup) -> bool {
-        lookup.parts.iter().any(|part| {
-            let Some(part) = self.go_on().and_then(|()| self.rules.table.from(*part)) else {
+        let glyph = self.piece().glyph;
+        lookup.parts.iter().any(|its| {
+            if !its.may_have(glyph) {
+                return false;
+            }
+            let Some(part) = self.go_on().and_then(|()| self.rules.table.from(its.at)) else {
                 return false;
             };
             let done = match (self.rules.is_place, lookup.kind) {
                 (false, 5) | (true, 7) => self.around(part),
                 (false, 6) | (true, 8) => self.chained(part),
-                (false, kind) => swap::apply(self, kind, part),
-                (true, kind) => place::apply(self, kind, part),
+                (false, kind) => swap::apply(self, kind, part, its),
+                (true, kind) => place::apply(self, kind, part, its),
             };
             done.is_some()
         })
@@ -365,6 +410,11 @@ impl<'a> Work<'_, 'a> {
                 return None;
             }
         }
+    }
+    /// The glyph that comes next, if nothing about it may be passed over.
+    pub fn second(&self) -> Option<u16> {
+        let piece = self.row.pieces.get(self.at + 1)?;
+        (self.counts(piece, self.flags) && !piece.is_unseen()).then_some(piece.glyph)
     }
     fn syllable(&self) -> u8 {
         let its = self.how.in_syllable && !self.rules.is_place;

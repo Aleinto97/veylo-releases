@@ -170,16 +170,15 @@ impl Writer<'_> {
         let face = self.fonts.face(key).clone();
         let space = face.glyph(' ').map_or(0., |glyph| face.advance(glyph)) * unit;
         let set = face.set(text, is_first);
+        to.letters.reserve(text.len());
+        to.pieces.reserve(set.len());
         let mut starts: Vec<usize> = set.iter().map(|glyph| glyph.cluster).collect();
         starts.sort_unstable();
         starts.dedup();
         for glyphs in set.chunk_by(|a, b| a.cluster == b.cluster) {
             let start = glyphs[0].cluster;
-            let end = starts
-                .iter()
-                .copied()
-                .find(|its| *its > start)
-                .unwrap_or(text.len());
+            let next = starts.partition_point(|its| *its <= start);
+            let end = starts.get(next).copied().unwrap_or(text.len());
             let mut letters = text.get(start..end).unwrap_or_default().chars();
             let Some(c) = letters.next() else {
                 continue;
@@ -520,6 +519,8 @@ fn row(line: &Line, job: &LayoutJob, high: f32, ppp: f32) -> Row {
     let mut mesh = Mesh::default();
     let mut coloured: Vec<Range<usize>> = Vec::new();
     let mut glyphs = Vec::with_capacity(line.letters.len());
+    mesh.vertices.reserve(4 * line.pieces.len());
+    mesh.indices.reserve(6 * line.pieces.len());
     for letter in &line.letters {
         let format = &job.sections[letter.section].format;
         let Height { up, all } = letter.height;

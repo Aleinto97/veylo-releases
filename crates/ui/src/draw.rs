@@ -2,16 +2,17 @@
 //! along it, each row so far out from the edge and of its colour, and between two rows the colours go over into each
 //! other.
 
-use std::sync::OnceLock;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use crate::color::Color32;
 use crate::math::{pos2, remap, vec2, GuiRounding, Pos2, Rect, Rot2, Vec2};
 use crate::picture::TextureId;
 use crate::shape::{
-    CircleShape, ClippedPrimitive, ClippedShape, CornerRadius, Mesh, PathShape, Primitive,
-    RectShape, Shape, Stroke, StrokeKind, TextShape, Vertex, WHITE_UV,
+    Call, CircleShape, ClippedShape, CornerRadius, Does, Drawing, Mesh, PathShape, RectShape,
+    Shape, Sheet, Stamp, StampShape, Stroke, StrokeKind, TextShape, Vertex, WHITE_UV,
 };
-use crate::text::Disc;
+use crate::text::{Disc, Fonts};
 
 const CLEAR: Color32 = Color32::TRANSPARENT;
 
@@ -126,15 +127,22 @@ fn turn(mut before: Vec2, mut after: Vec2) -> (Vec2, Vec2) {
     }
     (between(before, after).0, after)
 }
-/// Which way is out along a line from one point to the next.
+/// Which way is out along a line from one point to the next. (Two that are as good as in one place, as where a bend
+/// ends and comes back to where it began, have no line between them: it would go anywhere.)
 fn beside(from: Pos2, to: Pos2) -> Vec2 {
-    (to - from).normalized().rot90()
+    const NONE: f32 = 1e-3;
+    let way = to - from;
+    match way.length_sq() < NONE * NONE {
+        true => Vec2::ZERO,
+        false => way.normalized().rot90(),
+    }
 }
-/// Which way is out at a corner between two lines.
+/// Which way is out at a corner between two lines. (A tip goes four times as far out as its sides at most.)
 fn between(a: Vec2, b: Vec2) -> (Vec2, f32) {
+    const LEAST: f32 = 1. / 16.;
     let middle = (a + b) * 0.5;
     let sharp = middle.length_sq();
-    (middle / sharp, sharp)
+    (middle / sharp.max(LEAST), sharp)
 }
 /// The corners of a line that comes back to where it began. Out is out, whichever way it goes.
 fn closed(corners: &mut Vec<Corner>, points: &[Pos2]) {
@@ -343,91 +351,372 @@ pub(crate) fn sharp(middle: f32, wide: f32, pixels_per_point: f32) -> f32 {
     }
 }
 
-/// Makes triangles for a screen.
+/// All of these stops, and some between them where they are far apart: what several sheets make of each other goes in a
+/// curve from one to the next.
+fn stops<'a>(all: impl Iterator<Item = &'a [f32]>, long: f32) -> Vec<f32> {
+    /// So far apart at most, in points.
+    const FAR: f32 = 48.;
+    let mut its: Vec<f32> = all.flatten().copied().chain([0., 1.]).collect();
+    its.sort_by(f32::total_cmp);
+    its.dedup_by(|a, b| *a - *b < 1e-4);
+    let mut out = Vec::with_capacity(its.len() + (long / FAR) as usize + 2);
+    for two in its.windows(2) {
+        let many = ((two[1] - two[0]) * long / FAR).ceil().clamp(1., 64.);
+        out.extend((0..many as usize).map(|i| two[0] + (two[1] - two[0]) * i as f32 / many));
+    }
+    out.extend(its.last());
+    out
+}
+/// Sheets that lie over each other, the first with this part of its picture, as one.
+fn as_one(sheets: &[Arc<Sheet>], part: Rect) -> Mesh {
+    let rect = sheets[0].rect;
+    let across = stops(sheets.iter().map(|its| &its.across[..]), rect.width());
+    let down = stops(sheets.iter().map(|its| &its.down[..]), rect.height());
+    let places = |its: &Arc<Sheet>| {
+        (
+            Sheet::between(&its.across, &across),
+            Sheet::between(&its.down, &down),
+        )
+    };
+    let places: Vec<_> = sheets.iter().map(places).collect();
+    let color = |i: usize, j: usize| {
+        let (xs, ys) = &places[0];
+        let first = |part| (sheets[0].part(part, xs[i], ys[j]) / 255.).clamp(0., 1.);
+        let [mut r, mut g, mut b, mut a] = [0, 1, 2, 3].map(first);
+        for (shade, (xs, ys)) in sheets[1..].iter().zip(&places[1..]) {
+            let left = 1. - shade.part(3, xs[i], ys[j]) / 255.;
+            (r, g, b) = (r * left, g * left, b * left);
+            a = 1. - (1. - a) * left;
+        }
+        let [r, g, b, a] = [r, g, b, a].map(|part| (part * 255. + 0.5) as u8);
+        Color32::from_rgba_premultiplied(r, g, b, a)
+    };
+    let mut mesh = Mesh::default();
+    lay(&mut mesh, rect, part, [&across, &down], color);
+    mesh
+}
+/// A grid of colours over a rectangle, and a part of a picture under it. The colours are asked for by the numbers of
+/// their stops.
+fn lay(
+    mesh: &mut Mesh,
+    rect: Rect,
+    part: Rect,
+    [across, down]: [&[f32]; 2],
+    color: impl Fn(usize, usize) -> Color32,
+) {
+    let (first, wide) = (mesh.vertices.len() as u32, across.len() as u32);
+    let at = |rect: Rect, x: f32, y: f32| rect.min + vec2(rect.width() * x, rect.height() * y);
+    for (j, &y) in down.iter().enumerate() {
+        for (i, &x) in across.iter().enumerate() {
+            let (pos, uv, color) = (at(rect, x, y), at(part, x, y), color(i, j));
+            mesh.vertices.push(Vertex { pos, uv, color });
+        }
+    }
+    for j in 0..down.len() as u32 - 1 {
+        for i in 0..wide - 1 {
+            let a = first + j * wide + i;
+            let b = a + wide;
+            mesh.indices.extend([a, a + 1, b + 1, a, b + 1, b]);
+        }
+    }
+}
+
+/// Makes triangles for a screen. (It is kept from one frame to the next, with all its room.)
 pub(crate) struct Drawer {
     pixels_per_point: f32,
     /// One pixel, in points.
     soft: f32,
+    /// All there is to be seen.
+    screen: Rect,
     clip: Rect,
-    /// One point of the picture of the letters.
+    /// One point of the picture of the letters, and of that of those which have colours of their own.
     letter: Vec2,
+    coloured: Vec2,
     discs: Vec<Disc>,
     edge: Vec<Corner>,
+    /// All corners of the frame, and their order.
+    mesh: Mesh,
+    /// Where the triangles of the last call lie, and whether it cuts something off them.
+    last: (Rect, bool),
+    /// Sheets that lie right over each other, and the part of the screen they are seen in: they wait for another one.
+    sheets: Vec<Arc<Sheet>>,
+    sheets_clip: Rect,
+    /// What became of those that were laid down as one in the last frame: most are the same in the next.
+    laid: Vec<Laid>,
 }
-impl Drawer {
-    pub fn new(pixels_per_point: f32, letters: [usize; 2], discs: Vec<Disc>) -> Self {
+struct Laid {
+    sheets: Vec<Arc<Sheet>>,
+    mesh: Mesh,
+    is_used: bool,
+}
+impl Default for Drawer {
+    fn default() -> Self {
         Self {
-            pixels_per_point,
-            soft: 1. / pixels_per_point,
+            pixels_per_point: 1.,
+            soft: 1.,
+            screen: Rect::NOTHING,
             clip: Rect::EVERYTHING,
-            letter: vec2(1. / letters[0] as f32, 1. / letters[1] as f32),
-            discs,
+            letter: Vec2::ZERO,
+            coloured: Vec2::ZERO,
+            discs: Vec::new(),
             edge: Vec::new(),
+            mesh: Mesh::default(),
+            last: (Rect::NOTHING, false),
+            sheets: Vec::new(),
+            sheets_clip: Rect::NOTHING,
+            laid: Vec::new(),
         }
     }
-    pub fn all(&mut self, shapes: Vec<ClippedShape>) -> Vec<ClippedPrimitive> {
-        let mut made = Vec::new();
+}
+impl Drawer {
+    pub fn all(
+        &mut self,
+        fonts: &Fonts,
+        screen: Rect,
+        shapes: Vec<ClippedShape>,
+        to: &mut Drawing,
+    ) {
+        self.pixels_per_point = fonts.pixels_per_point;
+        self.soft = 1. / fonts.pixels_per_point;
+        self.screen = screen;
+        let one = |[wide, high]: [usize; 2]| vec2(1. / wide as f32, 1. / high as f32);
+        [self.letter, self.coloured] = fonts.sizes().map(one);
+        self.discs.clear();
+        self.discs.extend_from_slice(fonts.discs());
+        to.clear();
+        // (Its room is lent to what the triangles are put into.)
+        self.mesh.vertices = std::mem::take(&mut to.vertices);
+        self.mesh.indices = std::mem::take(&mut to.indices);
         for ClippedShape { clip_rect, shape } in shapes {
             if clip_rect.is_positive() {
                 self.clip = clip_rect;
-                self.one(shape, &mut made);
+                self.one(shape, to);
             }
         }
-        made.retain(|its| match &its.primitive {
-            Primitive::Mesh(mesh) => !mesh.indices.is_empty(),
-            Primitive::Callback(_) => true,
-            Primitive::Clear(rect) => rect.intersects(its.clip_rect),
-        });
-        made
+        self.lay(to);
+        (self.laid).retain_mut(|its| std::mem::take(&mut its.is_used));
+        to.vertices = std::mem::take(&mut self.mesh.vertices);
+        to.indices = std::mem::take(&mut self.mesh.indices);
     }
-    fn one(&mut self, shape: Shape, made: &mut Vec<ClippedPrimitive>) {
+    /// Shapes of lines and areas as a stamp, where a point has so many pixels.
+    pub fn stamp(&mut self, pixels_per_point: f32, shapes: Vec<Shape>) -> Stamp {
+        let before = (self.pixels_per_point, self.soft, self.clip);
+        (self.pixels_per_point, self.soft) = (pixels_per_point, 1. / pixels_per_point);
+        self.clip = Rect::EVERYTHING;
+        let frame = std::mem::take(&mut self.mesh);
+        for shape in shapes {
+            debug_assert!(
+                matches!(shape, Shape::Path(_) | Shape::Mesh(_)),
+                "only these are the same wherever they lie"
+            );
+            self.triangles(shape, TextureId::default());
+        }
+        let mesh = std::mem::replace(&mut self.mesh, frame);
+        (self.pixels_per_point, self.soft, self.clip) = before;
+        let bounds = mesh.calc_bounds();
+        Stamp { mesh, bounds }
+    }
+    fn one(&mut self, shape: Shape, to: &mut Drawing) {
         let clip_rect = self.clip;
-        let mut other = |primitive| {
-            made.push(ClippedPrimitive {
-                clip_rect,
-                primitive,
-            })
-        };
         match shape {
             Shape::Noop => {}
-            Shape::Vec(all) => all.into_iter().for_each(|its| self.one(its, made)),
-            Shape::Callback(its) => other(Primitive::Callback(its)),
-            Shape::Clear(rect) => other(Primitive::Clear(rect)),
-            shape => {
-                let id = shape.texture_id();
-                // Triangles of the same picture in the same part of the screen are drawn at once.
-                let is_same = made.last().is_some_and(|last| {
-                    last.clip_rect == clip_rect
-                        && matches!(&last.primitive, Primitive::Mesh(mesh) if mesh.texture_id == id)
-                });
-                if !is_same {
-                    let primitive = Primitive::Mesh(Mesh::with_texture(id));
-                    made.push(ClippedPrimitive {
-                        clip_rect,
-                        primitive,
-                    });
+            Shape::Vec(all) => all.into_iter().for_each(|its| self.one(its, to)),
+            Shape::Callback(its) => {
+                self.lay(to);
+                let does = Does::Callback(its);
+                to.calls.push(Call { clip_rect, does });
+            }
+            Shape::Sheet(its) => {
+                let is_seen = its.rect.intersects(clip_rect)
+                    && its.colors.len() == its.across.len() * its.down.len()
+                    && its.across.len().min(its.down.len()) > 1;
+                if is_seen {
+                    let takes = |first: &Arc<Sheet>| first.rect == its.rect && first.takes_shade();
+                    let is_over = self.sheets_clip == clip_rect
+                        && self.sheets.first().is_some_and(takes)
+                        && its.is_shade();
+                    if !is_over {
+                        self.lay(to);
+                    }
+                    self.sheets_clip = clip_rect;
+                    self.sheets.push(its);
                 }
-                if let Some(Primitive::Mesh(mesh)) = made.last_mut().map(|last| &mut last.primitive)
-                {
-                    self.triangles(shape, mesh);
+            }
+            Shape::Clear(rect) => {
+                if rect.intersects(clip_rect) {
+                    self.lay(to);
+                    let does = Does::Clear(rect);
+                    to.calls.push(Call { clip_rect, does });
+                }
+            }
+            shape => {
+                if let Some(color) = self.covers_all(&shape) {
+                    // Nothing of what is below it is seen.
+                    let is_ours = |call: &Call| matches!(call.does, Does::Triangles(..));
+                    if to.calls.iter().all(is_ours) {
+                        self.sheets.clear();
+                        to.clear();
+                        self.mesh.vertices.clear();
+                        self.mesh.indices.clear();
+                        to.ground = Some(color);
+                        return;
+                    }
+                }
+                let id = shape.texture_id();
+                let place = match &shape {
+                    Shape::Mesh(its) => its.calc_bounds(),
+                    its => its.visual_bounding_rect(),
+                };
+                if !place.intersects(clip_rect) {
+                    return;
+                }
+                self.lay(to);
+                // (Its edge goes half a pixel further, and the part that is seen ends at a whole one.)
+                let place = place.expand(self.soft);
+                let from = self.mesh.indices.len();
+                let coloured = match &shape {
+                    Shape::Text(its) if its.galley.has_colours() => Some(its.clone()),
+                    _ => None,
+                };
+                self.triangles(shape, id);
+                let end = self.mesh.indices.len();
+                if end > from {
+                    self.call(id, place, from..end, to);
+                }
+                if let Some(its) = coloured {
+                    let mut mesh = std::mem::take(&mut self.mesh);
+                    self.text(&its, true, &mut mesh);
+                    let last = mesh.indices.len();
+                    self.mesh = mesh;
+                    if last > end {
+                        self.call(TextureId::COLOURED, place, end..last, to);
+                    }
                 }
             }
         }
     }
-    fn triangles(&mut self, shape: Shape, mesh: &mut Mesh) {
+    /// Draws the sheets that waited, as one: what is seen through all the shades over the first is so much of it, and
+    /// so much less of what lies below.
+    fn lay(&mut self, to: &mut Drawing) {
+        let Some(first) = self.sheets.first() else {
+            return;
+        };
+        let rect = first.rect;
+        let (id, part) = first.picture.unwrap_or((TextureId::default(), Rect::ZERO));
+        let clip = std::mem::replace(&mut self.clip, self.sheets_clip);
+        let sheets = std::mem::take(&mut self.sheets);
+        let from = self.mesh.indices.len();
+        match &sheets[..] {
+            [_, _, ..] => {
+                let known = self.laid.iter_mut().find(|its| its.sheets == sheets);
+                if let Some(known) = known {
+                    known.is_used = true;
+                    self.mesh.add(&known.mesh);
+                } else {
+                    let mesh = as_one(&sheets, part);
+                    self.mesh.add(&mesh);
+                    self.laid.push(Laid {
+                        sheets: sheets.clone(),
+                        mesh,
+                        is_used: true,
+                    });
+                }
+            }
+            all => {
+                for its in all {
+                    let color = |i: usize, j: usize| its.colors[j * its.across.len() + i];
+                    lay(&mut self.mesh, rect, part, [&its.across, &its.down], color);
+                }
+            }
+        }
+        let end = self.mesh.indices.len();
+        self.call(id, rect.expand(self.soft), from..end, to);
+        self.clip = clip;
+        // (Its room stays for the next ones.)
+        self.sheets = sheets;
+        self.sheets.clear();
+    }
+    /// Whether this is one colour all over the screen, and nothing is seen through it.
+    fn covers_all(&self, shape: &Shape) -> Option<Color32> {
+        let Shape::Rect(its) = shape else { return None };
+        let is_plain = its.corner_radius == CornerRadius::ZERO
+            && its.stroke.is_empty()
+            && its.blur_width == 0.
+            && its.brush.is_none()
+            && its.angle == 0.;
+        // (Places are rounded: a part of a pixel is none.)
+        let all = self.screen.shrink(0.25 * self.soft);
+        let is_over = its.rect.contains_rect(all) && self.clip.contains_rect(all);
+        (is_plain && is_over && its.fill.is_opaque()).then_some(its.fill)
+    }
+    /// Triangles of the same picture are drawn at once, as far as that is the same: where the part of the screen they
+    /// are seen in is another one, neither of both may cut anything off the other's.
+    fn call(&mut self, id: TextureId, place: Rect, its: Range<usize>, to: &mut Drawing) {
+        let clip = self.clip;
+        let is_cut = !clip.contains_rect(place);
+        if let Some(Call {
+            clip_rect,
+            does: Does::Triangles(last_id, range),
+        }) = to.calls.last_mut()
+        {
+            let (last, was_cut) = self.last;
+            let both = match (was_cut, is_cut) {
+                _ if *clip_rect == clip => Some(clip),
+                (false, false) => Some(clip_rect.union(clip)),
+                (false, true) if clip.contains_rect(last) => Some(clip),
+                (true, false) if clip_rect.contains_rect(place) => Some(*clip_rect),
+                _ => None,
+            };
+            if let Some(both) = both.filter(|_| *last_id == id) {
+                *clip_rect = both;
+                range.end = its.end;
+                self.last = (last.union(place), was_cut || is_cut);
+                return;
+            }
+        }
+        self.last = (place, is_cut);
+        to.calls.push(Call {
+            clip_rect: clip,
+            does: Does::Triangles(id, its),
+        });
+    }
+    fn triangles(&mut self, shape: Shape, id: TextureId) {
+        // (Nobody else needs it meanwhile.)
+        let mut mesh = std::mem::take(&mut self.mesh);
         match shape {
-            Shape::Circle(its) => self.circle(its, mesh),
-            Shape::LineSegment { points, stroke } => self.segment(points, stroke, mesh),
-            Shape::Path(its) => self.path(&its, mesh),
-            Shape::Rect(its) => self.rect(its, mesh),
-            Shape::Text(its) => self.text(&its, mesh),
+            Shape::Circle(its) => self.circle(its, &mut mesh),
+            Shape::LineSegment { points, stroke } => self.segment(points, stroke, &mut mesh),
+            Shape::Path(its) => self.path(&its, &mut mesh),
+            Shape::Rect(its) => self.rect(its, id, &mut mesh),
+            Shape::Text(its) => self.text(&its, false, &mut mesh),
             Shape::Mesh(its) => {
-                if self.clip.intersects(its.calc_bounds()) && its.is_valid() {
+                if its.is_valid() {
                     mesh.add(&its);
                 }
             }
-            Shape::Noop | Shape::Vec(_) | Shape::Callback(_) | Shape::Clear(_) => {}
+            Shape::Stamp(StampShape { stamp, to, color }) => {
+                let first = mesh.vertices.len() as u32;
+                let indices = stamp.mesh.indices.iter().map(|i| first + i);
+                mesh.indices.extend(indices);
+                let point = |its: &Vertex| Vertex {
+                    pos: to * its.pos,
+                    uv: WHITE_UV,
+                    color: match its.color.a() {
+                        255 => color,
+                        0 => CLEAR,
+                        much => color.gamma_multiply_u8(much),
+                    },
+                };
+                mesh.vertices.extend(stamp.mesh.vertices.iter().map(point));
+            }
+            // (These are seen to elsewhere.)
+            Shape::Noop
+            | Shape::Vec(_)
+            | Shape::Sheet(_)
+            | Shape::Callback(_)
+            | Shape::Clear(_) => {}
         }
+        self.mesh = mesh;
     }
     fn circle(&mut self, its: CircleShape, mesh: &mut Mesh) {
         let CircleShape {
@@ -531,7 +820,7 @@ impl Drawer {
             area,
         );
     }
-    fn rect(&mut self, its: RectShape, mesh: &mut Mesh) {
+    fn rect(&mut self, its: RectShape, id: TextureId, mesh: &mut Mesh) {
         if !its.visual_bounding_rect().intersects(self.clip) {
             return;
         }
@@ -555,7 +844,7 @@ impl Drawer {
                 (rect, area, stroke) = (all, stroke.color, Stroke::NONE);
             }
         }
-        if its.angle == 0. && stroke.is_empty() && mesh.texture_id == TextureId::default() {
+        if its.angle == 0. && stroke.is_empty() && id == TextureId::default() {
             // A thin one is a line.
             if rect.width() <= 2. * self.soft {
                 let ends = [rect.center_top(), rect.center_bottom()];
@@ -595,6 +884,11 @@ impl Drawer {
                 corner.out = turn * corner.out;
             }
         }
+        if its.is_hollow {
+            let rows_of = [(-0.5 * soft, area), (0.5 * soft, CLEAR)];
+            rows(mesh, &self.edge, true, &rows_of);
+            return;
+        }
         let Some((_, uv)) = its.brush else {
             return line(
                 mesh,
@@ -628,7 +922,8 @@ impl Drawer {
             );
         }
     }
-    fn text(&mut self, its: &TextShape, mesh: &mut Mesh) {
+    /// `coloured`: those of its letters that have colours of their own; else all the others.
+    fn text(&mut self, its: &TextShape, coloured: bool, mesh: &mut Mesh) {
         if its.opacity_factor <= 0. {
             return;
         }
@@ -651,7 +946,7 @@ impl Drawer {
             color
         };
         for row in &its.galley.rows {
-            if row.mesh.is_empty() {
+            if row.mesh.is_empty() || coloured && row.coloured.is_empty() {
                 continue;
             }
             let at = pos + turned(row.pos.to_vec2());
@@ -663,16 +958,24 @@ impl Drawer {
                 continue;
             }
             let first = mesh.vertices.len() as u32;
-            mesh.indices
-                .extend(row.mesh.indices.iter().map(|i| first + i));
+            if row.coloured.is_empty() {
+                let indices = row.mesh.indices.iter().map(|i| first + i);
+                mesh.indices.extend(indices);
+            } else {
+                // (All its corners go there, though only some are used: this is for the few lines with such letters.)
+                let is_of = |i: u32| row.coloured.iter().any(|its| its.contains(&(i as usize)));
+                let three = row.mesh.indices.chunks_exact(3);
+                let those = three.filter(|three| is_of(three[0]) == coloured);
+                mesh.indices.extend(those.flatten().map(|i| first + i));
+            }
+            let point = if coloured { self.coloured } else { self.letter };
             mesh.vertices
                 .extend(row.mesh.vertices.iter().enumerate().map(|(i, vertex)| {
                     let is_letter = row.letters.contains(&i);
-                    let is_coloured = is_letter && row.coloured.iter().any(|its| its.contains(&i));
                     Vertex {
                         pos: at + turned(vertex.pos.to_vec2()),
-                        uv: (vertex.uv.to_vec2() * self.letter).to_pos2(),
-                        color: color(vertex.color, is_letter, is_coloured),
+                        uv: (vertex.uv.to_vec2() * point).to_pos2(),
+                        color: color(vertex.color, is_letter, coloured),
                     }
                 }));
         }
@@ -682,17 +985,27 @@ impl Drawer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::FontDefinitions;
 
+    fn all(shapes: &[(Rect, Shape)]) -> Drawing {
+        let mut fonts = Fonts::new(1024, FontDefinitions::empty());
+        fonts.begin(1024, 2.);
+        let shapes = shapes.iter().map(|(clip_rect, shape)| ClippedShape {
+            clip_rect: *clip_rect,
+            shape: shape.clone(),
+        });
+        let mut to = Drawing::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200., 100.));
+        Drawer::default().all(&fonts, screen, shapes.collect(), &mut to);
+        to
+    }
     fn drawn(shape: Shape) -> Mesh {
-        let discs = Vec::new();
-        let shape = ClippedShape {
-            clip_rect: Rect::EVERYTHING,
-            shape,
-        };
-        let all = Drawer::new(2., [1, 1], discs).all(vec![shape]);
-        match all.into_iter().next().map(|its| its.primitive) {
-            Some(Primitive::Mesh(mesh)) => mesh,
-            other => panic!("{other:?}"),
+        let its = all(&[(Rect::EVERYTHING, shape)]);
+        assert_eq!(its.calls.len(), 1, "{:?}", its.calls);
+        Mesh {
+            indices: its.indices,
+            vertices: its.vertices,
+            texture_id: TextureId::default(),
         }
     }
     /// How much of a place the triangles cover, by their colours.
@@ -743,6 +1056,39 @@ mod tests {
         }
     }
     #[test]
+    fn a_shadow_below_something_is_drawn_only_around_it() {
+        let rect = Rect::from_min_size(pos2(50., 20.), vec2(60., 50.));
+        let shadow = crate::epaint::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::BLACK,
+        };
+        let (whole, hollow) = (shadow.as_shape(rect, 8.), shadow.below(rect, 8.));
+        let (whole, hollow) = (drawn(whole.into()), drawn(hollow.into()));
+        assert_eq!(cover(&hollow, rect.center() + vec2(0.1, 0.2)), 0.);
+        // All of it that is not hidden is as it was.
+        for (x, y) in [
+            (80.2, 76.3),
+            (80.1, 70.4),
+            (46.3, 45.1),
+            (51.2, 71.),
+            (113., 30.2),
+        ] {
+            let at = pos2(x, y);
+            assert!(
+                (cover(&whole, at) - cover(&hollow, at)).abs() < 1e-3,
+                "{at:?}"
+            );
+        }
+        // One that hangs out further than it is soft is painted whole.
+        let far = crate::epaint::Shadow {
+            offset: [0, 30],
+            ..shadow
+        };
+        assert!(!far.below(rect, 8.).is_hollow);
+    }
+    #[test]
     fn a_sharp_bend_does_not_reach_far_out() {
         let points = vec![pos2(0., 0.), pos2(100., 1.), pos2(0., 2.)];
         let mesh = drawn(Shape::line(points, (4., Color32::WHITE)));
@@ -750,8 +1096,166 @@ mod tests {
         assert!((cover(&mesh, pos2(50.1, -0.9)) - 1.).abs() < 0.02);
     }
     #[test]
+    fn what_is_seen_is_drawn_at_once_where_that_changes_nothing() {
+        let square = |x: f32| {
+            let rect = Rect::from_min_size(pos2(x, 10.), vec2(20., 20.));
+            Shape::rect_filled(rect, 0., Color32::WHITE)
+        };
+        let part = |x: f32, wide: f32| Rect::from_min_size(pos2(x, 0.), vec2(wide, 50.));
+        let calls = |its: &[(Rect, Shape)]| {
+            let its = all(its);
+            let of = |call: &Call| match &call.does {
+                Does::Triangles(_, range) => (call.clip_rect, range.len()),
+                other => panic!("{other:?}"),
+            };
+            let all = its.calls.iter().map(of).collect::<Vec<_>>();
+            assert_eq!(
+                its.indices.len(),
+                all.iter().map(|(_, many)| many).sum::<usize>()
+            );
+            all.into_iter().map(|(clip, _)| clip).collect::<Vec<_>>()
+        };
+        // Two that are seen as a whole, each in a part of its own.
+        let both = calls(&[(part(0., 40.), square(5.)), (part(50., 40.), square(55.))]);
+        assert_eq!(both, [part(0., 90.)]);
+        // One that is cut off, and then one that is not, but would be.
+        let apart = [(part(0., 10.), square(5.)), (part(50., 40.), square(55.))];
+        assert_eq!(calls(&apart), [part(0., 10.), part(50., 40.)]);
+        // One that is cut off in a part where the one before is seen as a whole; and the other way round.
+        let wide = [(part(0., 40.), square(5.)), (part(0., 60.), square(50.))];
+        assert_eq!(calls(&wide), [part(0., 60.)]);
+        let narrow = [(part(0., 60.), square(50.)), (part(0., 40.), square(5.))];
+        assert_eq!(calls(&narrow), [part(0., 60.)]);
+        let nothing = [(part(0., 10.), square(50.))];
+        assert!(calls(&nothing).is_empty());
+    }
+    #[test]
+    fn shades_over_a_picture_are_worked_into_it() {
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(200., 100.));
+        let sheet = |picture, across: &[f32], down: &[f32], alphas: &[u8]| Sheet {
+            rect,
+            picture,
+            is_opaque: true,
+            across: across.to_vec(),
+            down: down.to_vec(),
+            colors: (alphas.iter())
+                .map(|a| match picture {
+                    Some(_) => Color32::from_white_alpha(*a),
+                    None => Color32::from_black_alpha(*a),
+                })
+                .collect(),
+        };
+        let picture = (
+            TextureId::Managed(7),
+            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+        );
+        let base = sheet(
+            Some(picture),
+            &[0., 1.],
+            &[0., 0.5, 1.],
+            &[255, 255, 255, 255, 0, 0],
+        );
+        let side = sheet(
+            None,
+            &[0., 0.5, 0.8],
+            &[0., 1.],
+            &[200, 100, 0, 200, 100, 0],
+        );
+        let foot = sheet(None, &[0., 1.], &[0., 0.3, 1.], &[0, 0, 50, 50, 230, 230]);
+        let its = all(&[
+            (Rect::EVERYTHING, base.clone().into()),
+            (Rect::EVERYTHING, side.clone().into()),
+            (Rect::EVERYTHING, foot.clone().into()),
+        ]);
+        assert_eq!(its.calls.len(), 1, "{:?}", its.calls);
+        for v in &its.vertices {
+            // As if one had been laid over the other: on white, and with what is below seen through.
+            let (x, y) = (v.pos.x / 200., v.pos.y / 100.);
+            let (mut light, mut below) = (0., 1.);
+            for its in [&base, &side, &foot] {
+                let (x, y) = (
+                    Sheet::between(&its.across, &[x]),
+                    Sheet::between(&its.down, &[y]),
+                );
+                let [r, a] = [0, 3].map(|part| its.part(part, x[0], y[0]) / 255.);
+                (light, below) = (r + light * (1. - a), below * (1. - a));
+            }
+            let [r, g, _, a] = v.color.to_array().map(|part| f32::from(part) / 255.);
+            assert!(
+                (r - light).abs() < 0.004 && r == g,
+                "{r} {light} at {x} {y}"
+            );
+            assert!((1. - a - below).abs() < 0.004, "{a} {below} at {x} {y}");
+            assert!((v.uv.x - x).abs() < 1e-5 && (v.uv.y - y).abs() < 1e-5);
+        }
+        // One that ends in the midst with something left of it, or lies elsewhere, is laid over the others by itself.
+        let edge = sheet(None, &[0., 0.5], &[0., 1.], &[200, 100, 200, 100]);
+        let mut beside = foot.clone();
+        beside.rect = rect.expand(1.);
+        for other in [edge, beside] {
+            let its = all(&[
+                (Rect::EVERYTHING, base.clone().into()),
+                (Rect::EVERYTHING, other.into()),
+            ]);
+            assert_eq!((its.calls.len(), its.vertices.len() < 20), (2, true));
+        }
+    }
+    #[test]
+    fn nothing_is_drawn_below_what_covers_everything() {
+        let rect = |x: f32, color| {
+            Shape::rect_filled(
+                Rect::from_min_size(pos2(x, 0.), vec2(200., 100.)),
+                0.,
+                color,
+            )
+        };
+        let every = |shape| (Rect::EVERYTHING, shape);
+        let small = Shape::circle_filled(pos2(20., 20.), 9., Color32::RED);
+        let its = all(&[
+            every(small.clone()),
+            every(rect(0., Color32::BLACK)),
+            every(small.clone()),
+        ]);
+        assert_eq!((its.ground, its.calls.len()), (Some(Color32::BLACK), 1));
+        assert!(its.vertices.iter().all(|v| v.color.r() == v.color.a()));
+        for not in [
+            rect(1., Color32::BLACK),
+            rect(0., Color32::from_black_alpha(254)),
+        ] {
+            let its = all(&[every(small.clone()), every(not)]);
+            assert_eq!(its.ground, None);
+        }
+        // Somebody else drew there, who is to be asked all the same.
+        let callback = crate::PaintCallback {
+            rect: Rect::EVERYTHING,
+            callback: std::sync::Arc::new(()),
+        };
+        let its = all(&[every(callback.into()), every(rect(0., Color32::BLACK))]);
+        assert_eq!((its.ground, its.calls.len()), (None, 2));
+    }
+    #[test]
+    fn points_as_good_as_in_one_place_make_no_tip() {
+        // (The end of a thumb, as the sums of its bends come out.)
+        let points = [
+            (4., 4.),
+            (20., 4.),
+            (20., 20.),
+            (12.000_002, 20.),
+            (12., 20.000_002),
+        ];
+        let points = points.map(|(x, y)| pos2(x, y)).to_vec();
+        for shape in [
+            Shape::closed_line(points.clone(), (2., Color32::WHITE)),
+            Shape::line(points, (2., Color32::WHITE)),
+        ] {
+            let all = drawn(shape).calc_bounds();
+            let most = Rect::from_min_max(pos2(4., 4.), pos2(20., 20.)).expand(4.);
+            assert!(most.contains_rect(all), "{all:?}");
+        }
+    }
+    #[test]
     fn a_circle_has_its_size() {
-        for radius in [1., 4., 12., 40., 300.] {
+        for radius in [12., 40., 300.] {
             let mesh = drawn(Shape::circle_filled(
                 pos2(0.03, 0.04),
                 radius,
@@ -759,6 +1263,12 @@ mod tests {
             ));
             let wide = mesh.calc_bounds().width();
             assert!((wide - 2. * radius - 0.5).abs() < 0.01, "{radius}: {wide}");
+        }
+        // A small one is a picture in a square, a little larger than itself.
+        for radius in [1., 3.] {
+            let mesh = drawn(Shape::circle_filled(Pos2::ZERO, radius, Color32::WHITE));
+            let wide = mesh.calc_bounds().width();
+            assert!(mesh.vertices.len() == 4 && wide > 2. * radius && wide < 2. * radius + 2.);
         }
     }
 }

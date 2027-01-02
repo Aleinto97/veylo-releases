@@ -112,6 +112,10 @@ impl Galley {
     pub fn size(&self) -> Vec2 {
         self.rect.size()
     }
+    /// Letters with colours of their own are in it: emoji, for one.
+    pub(crate) fn has_colours(&self) -> bool {
+        self.rows.iter().any(|row| !row.coloured.is_empty())
+    }
     pub(crate) fn scale(&mut self, by: f32) {
         self.rect = self.rect * by;
         self.mesh_bounds = self.mesh_bounds * by;

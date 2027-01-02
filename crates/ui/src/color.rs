@@ -7,6 +7,11 @@ use crate::math::lerp;
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Color32([u8; 4]);
 
+/// The bytes of these, one colour after the other.
+pub(crate) fn bytes(all: &[Color32]) -> &[u8] {
+    // SAFETY: a colour is four bytes and nothing else.
+    unsafe { std::slice::from_raw_parts(all.as_ptr().cast(), size_of_val(all)) }
+}
 /// To the nearest byte.
 fn byte(v: f32) -> u8 {
     (v + 0.5) as u8

@@ -180,30 +180,31 @@ fn plain(data: &[u8], lines: usize, outline: &mut Outline) -> Option<()> {
     while flags.len() < many {
         let flag = rest.next()?;
         let again = if flag & AGAIN != 0 { rest.next()? } else { 0 };
-        flags.extend(std::iter::repeat_n(flag, usize::from(again) + 1));
+        let times = (usize::from(again) + 1).min(many - flags.len());
+        flags.extend(std::iter::repeat_n(flag, times));
     }
-    flags.truncate(many);
-    let mut places = |short: u8, same: u8| {
+    outline.points.extend(flags.iter().map(|flag| {
+        let kind = match flag & ON != 0 {
+            true => Kind::On,
+            false => Kind::Bend,
+        };
+        Point::new(0., 0., kind)
+    }));
+    // All across first, and then all up: each from the one before.
+    let mut places = |short: u8, same: u8, to: fn(&mut Point) -> &mut f32| {
         let mut place = 0_i32;
-        let one = |flag: &u8| {
+        for (flag, point) in flags.iter().zip(&mut outline.points[from..]) {
             place += match (flag & short != 0, flag & same != 0) {
                 (true, true) => i32::from(rest.next()?),
                 (true, false) => -i32::from(rest.next()?),
                 (false, true) => 0,
                 (false, false) => i16::from_be_bytes([rest.next()?, rest.next()?]).into(),
             };
-            Some(place as f32)
-        };
-        flags.iter().map(one).collect::<Option<Vec<_>>>()
+            *to(point) = place as f32;
+        }
+        Some(())
     };
-    let (xs, ys) = (places(SHORT_X, SAME_X)?, places(SHORT_Y, SAME_Y)?);
-    let kinds = flags.iter().map(|flag| match flag & ON != 0 {
-        true => Kind::On,
-        false => Kind::Bend,
-    });
-    let points = xs.iter().zip(&ys).zip(kinds);
-    outline
-        .points
-        .extend(points.map(|((x, y), kind)| Point::new(*x, *y, kind)));
+    places(SHORT_X, SAME_X, |point| &mut point.x)?;
+    places(SHORT_Y, SAME_Y, |point| &mut point.y)?;
     Some(())
 }

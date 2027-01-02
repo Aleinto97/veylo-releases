@@ -571,10 +571,10 @@ impl Word {
                 for (line, from) in (v..end_v).enumerate() {
                     for (at, from_u) in (u..end_u).enumerate() {
                         let (to_x, to_y) = (x + at, y + line);
-                        let cover = letters.pixels().get(from * atlas + from_u);
+                        let cover = letters.points().get(from * atlas + from_u);
                         if let (true, Some(cover)) = (to_x < wide && to_y < high, cover) {
                             let point = &mut word.cover[to_y * wide + to_x];
-                            *point = (*point).max(cover.a());
+                            *point = (*point).max(*cover);
                         }
                     }
                 }

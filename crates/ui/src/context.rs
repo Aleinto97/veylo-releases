@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGua
 use std::time::Duration;
 
 use crate::controls::{Control, Controls, Doing, Hits};
+use crate::draw::Drawer;
 use crate::input::{Key, Modifiers, RawInput};
 use crate::layers::GraphicLayers;
 use crate::math::{remap_clamp, Align, Pos2, Rangef, Rect, Vec2};
@@ -18,7 +19,7 @@ use crate::painter::Painter;
 use crate::picture::{ImageData, TextureHandle, TextureId, TextureManager, TextureOptions};
 use crate::quick::Map;
 use crate::response::{Flags, Response};
-use crate::shape::{ClippedPrimitive, ClippedShape};
+use crate::shape::{ClippedShape, Drawing, Shape, Stamp};
 use crate::state::InputState;
 use crate::style::{ScrollAnimation, Style};
 use crate::text::{FontDefinitions, Fonts, Others};
@@ -106,6 +107,9 @@ struct Inner {
     definitions: FontDefinitions,
     others: Option<Others>,
     fonts: Option<Fonts>,
+    drawer: Drawer,
+    /// By name and how many pixels a point has; and the last frame somebody asked for it.
+    stamps: Map<(Id, u32), (Arc<Stamp>, u64)>,
     textures: Arc<Mutex<TextureManager>>,
     /// Of this frame, and of the last one.
     controls: [Controls; 2],
@@ -154,6 +158,10 @@ impl Inner {
         self.input.begin(input, self.next.follows, scale, options);
         self.controls[0].clear();
         self.now = Now::default();
+        let most = self.memory.options.picture_bytes_a_frame;
+        if self.textures().go_on(most) {
+            self.next.ask(Duration::ZERO);
+        }
 
         let areas = self.memory.areas();
         let takes_pointer =
@@ -200,10 +208,15 @@ impl Inner {
         self.textures.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn end(&mut self) -> FullOutput {
+        let now = self.passes;
+        self.stamps.retain(|_, (_, last)| *last == now);
         self.passes += 1;
         self.memory.end(&self.controls[0]);
-        if let Some(change) = self.fonts.as_mut().and_then(Fonts::take_change) {
-            self.textures().set(TextureId::default(), change);
+        let changes = self.fonts.as_mut().map(Fonts::take_changes);
+        for (id, change) in changes.into_iter().flatten() {
+            if let Some(change) = change {
+                self.textures().set(id, change);
+            }
         }
         let textures_delta = self.textures().take_delta();
         let mut platform_output = std::mem::take(&mut self.output);
@@ -432,6 +445,14 @@ impl Context {
         its.definitions = definitions;
         its.fonts = None;
     }
+    /// Every text is set anew, and every letter drawn. (For measuring how long that takes.)
+    pub fn forget_letters(&self) {
+        let mut its = self.change();
+        let known = its.fonts().letters_drawn();
+        its.fonts = None;
+        // (Which ones there were is known all the same.)
+        drop(its.fonts().letters_ahead(&known));
+    }
     /// The typefaces of the system, for letters that these do not have.
     pub fn set_other_fonts(&self, others: Others) {
         let mut its = self.change();
@@ -505,13 +526,38 @@ impl Context {
         self.change().at_end.push(look);
     }
 
+    /// A picture, which is there with the next frame.
     pub fn load_texture(
         &self,
         name: impl Into<String>,
         image: impl Into<ImageData>,
         options: TextureOptions,
     ) -> TextureHandle {
-        let (name, image) = (name.into(), image.into());
+        self.load(name.into(), image.into(), options, TextureManager::add)
+    }
+    /// A picture that goes to the graphics bit by bit, so much with each frame ([`Options::picture_bytes_a_frame`]):
+    /// nothing stands still while a large one comes, or many at once. It is not to be shown before it
+    /// [is there](TextureHandle::is_here).
+    pub fn load_texture_gently(
+        &self,
+        name: impl Into<String>,
+        image: impl Into<ImageData>,
+        options: TextureOptions,
+    ) -> TextureHandle {
+        self.load(
+            name.into(),
+            image.into(),
+            options,
+            TextureManager::add_gently,
+        )
+    }
+    fn load(
+        &self,
+        name: String,
+        image: ImageData,
+        options: TextureOptions,
+        add: fn(&mut TextureManager, String, ImageData, TextureOptions, bool) -> TextureId,
+    ) -> TextureHandle {
         let (all, most) = {
             let its = self.look();
             (its.textures.clone(), its.input.max_texture_side)
@@ -521,21 +567,49 @@ impl Context {
             wide.max(high) <= most,
             "{name}: {wide} x {high} is larger than {most}"
         );
-        let id = all
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .alloc(name, image, options);
+        let is_opaque = image.is_opaque();
+        let id = {
+            let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+            add(&mut all, name, image, options, is_opaque)
+        };
         TextureHandle::new(all, id)
     }
     pub fn tex_manager(&self) -> Arc<Mutex<TextureManager>> {
         self.look().textures.clone()
     }
-    pub fn tessellate(
-        &self,
-        shapes: Vec<ClippedShape>,
-        _pixels_per_point: f32,
-    ) -> Vec<ClippedPrimitive> {
-        crate::triangles(self.change().fonts(), shapes)
+    /// What these shapes (lines and areas, white) look like, kept under this name for as long as it is asked for in
+    /// every frame.
+    pub fn stamp(&self, name: Id, shapes: impl FnOnce() -> Vec<Shape>) -> Arc<Stamp> {
+        let (ppp, passes) = {
+            let its = &mut *self.change();
+            let (ppp, passes) = (its.input.pixels_per_point, its.passes);
+            if let Some((stamp, last)) = its.stamps.get_mut(&(name, ppp.to_bits())) {
+                *last = passes;
+                return Arc::clone(stamp);
+            }
+            (ppp, passes)
+        };
+        let shapes = shapes();
+        let mut its = self.change();
+        let stamp = Arc::new(its.drawer.stamp(ppp, shapes));
+        let known = (Arc::clone(&stamp), passes);
+        its.stamps.insert((name, ppp.to_bits()), known);
+        stamp
+    }
+    /// What whoever draws is given for a screen of these shapes, in place of what is in `to`. (Its letters are in
+    /// their picture by then.)
+    pub fn draw(&self, shapes: Vec<ClippedShape>, to: &mut Drawing) {
+        let mut its = self.change();
+        its.fonts();
+        let Inner {
+            drawer,
+            fonts,
+            input,
+            ..
+        } = &mut *its;
+        if let Some(fonts) = fonts {
+            drawer.all(fonts, input.viewport_rect(), shapes, to);
+        }
     }
 
     pub fn send_viewport_cmd(&self, command: ViewportCommand) {
@@ -794,6 +868,48 @@ mod tests {
             seen.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-3),
             "{seen:?}"
         );
+    }
+    #[test]
+    fn a_stamp_is_made_once_and_looks_like_what_it_is_made_of() {
+        let ctx = Context::default();
+        let line =
+            |color| Shape::line(vec![pos2(1., 2.), pos2(9., 7.), pos2(3., 8.)], (1.5, color));
+        let at = crate::emath::TSTransform::from_translation(vec2(30., 40.));
+        let blue = crate::Color32::from_rgba_premultiplied(0, 20, 100, 200);
+        let mut made = 0;
+        let mut drawn = [crate::epaint::Drawing::default(), Default::default()];
+        for i in 0..4 {
+            let out = frame(&ctx, i as f64, vec![], |ui| {
+                if i == 2 {
+                    return;
+                }
+                let stamp = ui.ctx().stamp(Id::unique("line"), || {
+                    made += 1;
+                    vec![line(crate::Color32::WHITE)]
+                });
+                let color = blue;
+                ui.painter().add(crate::epaint::StampShape {
+                    stamp,
+                    to: at,
+                    color,
+                });
+            });
+            if i == 1 {
+                ctx.draw(out.shapes, &mut drawn[0]);
+            }
+        }
+        assert_eq!(made, 2, "again, once nobody had asked for it");
+        let mut whole = line(blue);
+        whole.transform(at);
+        let out = frame(&ctx, 9., vec![], |ui| {
+            ui.painter().add(whole.clone());
+        });
+        ctx.draw(out.shapes, &mut drawn[1]);
+        let [stamped, whole] = drawn;
+        assert_eq!(stamped.indices, whole.indices);
+        for (a, b) in stamped.vertices.iter().zip(&whole.vertices) {
+            assert!((a.pos - b.pos).length() < 1e-3 && a.color == b.color);
+        }
     }
     #[test]
     fn everything_grows_by_a_key() {

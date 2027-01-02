@@ -10,8 +10,9 @@ use veylo_type::Face;
 
 use crate::color::Color32;
 use crate::math::GuiRounding;
-use crate::picture::{ColorImage, ImageDelta};
+use crate::picture::{CoverImage, ImageDelta, TextureId};
 use crate::quick::{Map, Quick};
+use crate::text::ahead::Ahead;
 use crate::text::letters::{Disc, Drawn, Letters};
 use crate::text::{lines, FontDefinitions, FontFamily, FontId, Galley, LayoutJob};
 
@@ -58,6 +59,7 @@ pub struct Fonts {
     by_place: Map<Place, u32>,
     families: Map<FontFamily, Family>,
     letters: Letters,
+    ahead: Ahead,
     kept: Map<u64, Kept>,
     frame: u64,
 }
@@ -89,6 +91,7 @@ impl Fonts {
             by_place: Map::default(),
             families: Map::default(),
             letters: Letters::new(side),
+            ahead: Ahead::default(),
             kept: Map::default(),
             frame: 0,
         }
@@ -109,18 +112,22 @@ impl Fonts {
         self.kept.retain(|_, its| its.last == last);
         self.frame += 1;
     }
-    pub(crate) fn take_change(&mut self) -> Option<ImageDelta> {
-        self.letters.take_change()
+    pub(crate) fn take_changes(&mut self) -> [(TextureId, Option<ImageDelta>); 2] {
+        self.letters.take_changes()
     }
-    pub(crate) fn discs(&self) -> Vec<Disc> {
-        self.letters.discs().to_vec()
+    pub(crate) fn discs(&self) -> &[Disc] {
+        self.letters.discs()
     }
-    /// The picture of all letters.
-    pub fn image(&self) -> ColorImage {
-        self.letters.image().clone()
+    /// The picture of all letters but those that have colours of their own.
+    pub fn image(&self) -> CoverImage {
+        self.letters.image()
     }
     pub fn font_image_resolution(&self) -> [usize; 2] {
-        self.letters.image().resolution()
+        self.letters.sizes()[0]
+    }
+    /// How large the pictures of the letters are: of all, and of those that have colours of their own.
+    pub(crate) fn sizes(&self) -> [[usize; 2]; 2] {
+        self.letters.sizes()
     }
     /// How much of the largest picture of letters there can be is taken.
     pub fn font_atlas_fill_ratio(&self) -> f32 {
@@ -128,6 +135,7 @@ impl Fonts {
     }
 
     fn family(&mut self, name: &FontFamily) -> &mut Family {
+        // (Asked for with every letter of a new text.)
         if !self.families.contains_key(name) {
             let mut family = Family::default();
             let names = self
@@ -141,7 +149,7 @@ impl Fonts {
             }
             self.families.insert(name.clone(), family);
         }
-        self.families.entry(name.clone()).or_default()
+        self.families.get_mut(name).expect("it was put there")
     }
     fn open_by_name(&mut self, name: &str) -> Option<u32> {
         if let Some(key) = self.by_name.get(name) {
@@ -169,7 +177,7 @@ impl Fonts {
     }
     /// Which typeface draws a letter: the first of the family that has it, or one of the system's.
     pub(super) fn face_of(&mut self, name: &FontFamily, c: char) -> Option<u32> {
-        if let Some(known) = self.family(name).of.get(&c) {
+        if let Some(known) = self.families.get(name).and_then(|its| its.of.get(&c)) {
             return *known;
         }
         let c_or_space = if matches!(c, '\t' | '\u{2009}' | '\u{202f}') {
@@ -247,7 +255,29 @@ impl Fonts {
         let size = size * its.scale * self.pixels_per_point;
         let read = self.others.as_ref().map(|others| others.read_png);
         self.letters
-            .glyph((key, &its.face), glyph, letter, size, at, read)
+            .glyph((key, &its.face), glyph, letter, size, at, read, &self.ahead)
+    }
+    /// Which letters of the app's own typefaces were drawn until now, for [`Self::letters_ahead`] of the next start.
+    pub fn letters_drawn(&self) -> String {
+        let name = |key: u32| {
+            let its = self.by_name.iter().find(|(_, known)| **known == key);
+            its.map(|(name, _)| name.clone())
+        };
+        self.ahead.written(self.letters.order(), name)
+    }
+    /// How many that are.
+    pub fn letters_many(&self) -> usize {
+        self.letters.order().len()
+    }
+    /// What draws the letters of the last time, before anybody asks for them: on a thread of its own.
+    pub fn letters_ahead(&mut self, said: &str) -> Box<dyn FnOnce() + Send> {
+        let mut ahead = std::mem::take(&mut self.ahead);
+        let job = ahead.begin(said, |name| {
+            let key = self.open_by_name(name)?;
+            Some((key, Arc::clone(&self.open[key as usize].face)))
+        });
+        self.ahead = ahead;
+        job
     }
 
     pub fn row_height(&mut self, font: &FontId) -> f32 {

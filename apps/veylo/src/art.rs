@@ -176,6 +176,8 @@ pub struct Cache {
     scenes: HashMap<TextureId, Scene>,
     tx: veylo_base::channel::Sender<Done>,
     rx: veylo_base::channel::Receiver<Done>,
+    /// Those that came, and whose picture the graphics do not have as a whole yet.
+    landing: Vec<Done>,
     http: veylo_http::Client,
     slots: Arc<task::Semaphore>,
     decodes: Arc<task::Semaphore>,
@@ -202,6 +204,7 @@ impl Default for Cache {
             scenes: HashMap::new(),
             tx,
             rx,
+            landing: vec![],
             // The metadata's own client: their services and the pictures' are the same few, and
             // a connection already open is used again instead of opened anew.
             http: backend::http().unwrap_or_else(|| Client::builder().build()),
@@ -292,10 +295,16 @@ impl Cache {
         self.count
     }
     pub fn collect(&mut self) {
-        if self.rx.is_empty() && !self.over && self.count <= MAX_ENTRIES {
+        let none = self.rx.is_empty() && self.landing.is_empty();
+        if none && !self.over && self.count <= MAX_ENTRIES {
             return;
         }
-        while let Ok(((url, size), done)) = self.rx.try_recv() {
+        while let Ok(done) = self.rx.try_recv() {
+            self.landing.push(done);
+        }
+        let is_here = |done: &Done| done.1.as_ref().map_or(true, |((tex, _), _)| tex.is_here());
+        let here: Vec<Done> = self.landing.extract_if(.., |done| is_here(done)).collect();
+        for ((url, size), done) in here {
             if let Some(e) = self.entry_mut(&url, size) {
                 let old = e.art.take();
                 e.art = done.as_ref().ok().map(|(art, _)| art.clone());
@@ -440,7 +449,8 @@ impl Cache {
             };
             let show = |art: Result<Decoded, Miss>| {
                 let art = art.map(|(img, c, scene)| {
-                    ((ctx.load_texture("art", img, Default::default()), c), scene)
+                    let its = ctx.load_texture_gently("art", img, Default::default());
+                    ((its, c), scene)
                 });
                 let _ = tx.send((key.clone(), art));
                 ctx.request_repaint();
@@ -746,6 +756,7 @@ fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
             picture = picture.in_size(to);
         }
     }
+    let is_opaque = picture.parts == 3;
     let mut picture = picture.with_four();
     let all = picture.points();
     let some = all.iter().step_by((picture.bytes.len() / 4000).max(1));
@@ -767,7 +778,10 @@ fn decode(bytes: &[u8], size: u32, max_side: u32) -> Option<Decoded> {
         scene.wash = wash(&picture);
     }
     scene.logo_ok = alpha && judge_logo(&mut picture);
-    let picture = shown(picture);
+    let picture = match is_opaque {
+        true => ColorImage::from_rgba_premultiplied([picture.wide, picture.high], &picture.bytes),
+        false => shown(picture),
+    };
     release(decoded);
     Some((picture, accent, scene))
 }
@@ -822,6 +836,39 @@ pub fn cover(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
     let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.5);
     p.add(egui::epaint::RectShape::filled(r, round, C::WHITE).with_texture(tex.id(), uv));
 }
+/// The same with so much of its light gone (0..1): a card that steps back.
+pub fn cover_dim(p: &Painter, r: Rect, tex: &TextureHandle, round: u8, dim: f32) {
+    let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.5);
+    let light = dimmed(C::WHITE, dim);
+    p.add(egui::epaint::RectShape::filled(r, round, light).with_texture(tex.id(), uv));
+}
+/// A colour as it is under black of this strength (0..1).
+pub fn dimmed(c: C, dim: f32) -> C {
+    let left = |part: u8| (f32::from(part) * (1. - dim.clamp(0., 1.))).round() as u8;
+    C::from_rgba_premultiplied(left(c.r()), left(c.g()), left(c.b()), c.a())
+}
+/// What a card stands on: a soft shadow under it, `blur` wide and `drop` lower, and its seat, seen
+/// until there is a picture. Where the picture hides them they are not painted.
+pub fn seat(
+    p: &Painter,
+    r: Rect,
+    radius: f32,
+    (ink, blur, drop): (C, u8, i8),
+    picture: Option<&TextureHandle>,
+) {
+    let shadow = egui::epaint::Shadow {
+        offset: [0, drop],
+        blur,
+        spread: 0,
+        color: ink,
+    };
+    if picture.is_some_and(TextureHandle::is_opaque) {
+        p.add(shadow.below(r, radius));
+    } else {
+        p.add(shadow.as_shape(r, radius));
+        p.rect_filled(r, radius, crate::glass::SEAT);
+    }
+}
 /// A portrait: the crop keeps the upper part of a tall picture, where the face is.
 pub fn face(p: &Painter, r: Rect, tex: &TextureHandle, round: u8) {
     let uv = cover_uv(tex.aspect_ratio(), r.aspect_ratio(), 0.5, 0.18);
@@ -842,42 +889,26 @@ pub fn gradient(p: &Painter, r: Rect, a: C, b: C, vertical: bool) {
     p.add(mesh);
 }
 /// A sheet of light or shade whose strength varies across `r`: `xs` and `ys` are stops
-/// (0..1) and `colour` gives the premultiplied colour at each crossing. With a texture
-/// this is how a picture dissolves into the room instead of ending at an edge.
+/// (0..1) and `colour` gives the premultiplied colour at each crossing. With a picture (and the part
+/// of it) this is how that dissolves into the room instead of ending at an edge. Shades laid right
+/// over such a one cost nothing: both are painted as one.
 pub fn sheet(
     p: &Painter,
     r: Rect,
     xs: &[f32],
     ys: &[f32],
-    texture: Option<(egui::TextureId, Rect)>,
+    picture: Option<(&TextureHandle, Rect)>,
     colour: impl Fn(f32, f32) -> C,
 ) {
-    let mut mesh = egui::Mesh::default();
-    if let Some((id, _)) = texture {
-        mesh.texture_id = id;
-    }
-    let uv = texture.map_or(
-        Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
-        |(_, uv)| uv,
-    );
-    for &y in ys {
-        for &x in xs {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(r.left() + r.width() * x, r.top() + r.height() * y),
-                uv: pos2(uv.left() + uv.width() * x, uv.top() + uv.height() * y),
-                color: colour(x, y),
-            });
-        }
-    }
-    let n = xs.len() as u32;
-    for j in 0..ys.len().saturating_sub(1) as u32 {
-        for i in 0..n.saturating_sub(1) {
-            let a = j * n + i;
-            mesh.add_triangle(a, a + 1, a + n + 1);
-            mesh.add_triangle(a, a + n + 1, a + n);
-        }
-    }
-    p.add(mesh);
+    let all = ys.iter().flat_map(|y| xs.iter().map(move |x| (*x, *y)));
+    p.add(egui::epaint::Sheet {
+        rect: r,
+        picture: picture.map(|(tex, uv)| (tex.id(), uv)),
+        is_opaque: picture.is_none_or(|(tex, _)| tex.is_opaque()),
+        across: xs.to_vec(),
+        down: ys.to_vec(),
+        colors: all.map(|(x, y)| colour(x, y)).collect(),
+    });
 }
 /// The texture window that covers an area of `rect_aspect`. Across, it is centred on
 /// `subject` (0 left .. 1 right) as far as the picture allows; down, `rise` of the spare
@@ -1541,6 +1572,7 @@ mod tests {
         let started = Instant::now();
         loop {
             // A frame of the page: asks for everything it shows.
+            let _ = ctx.run_ui(Default::default(), |_| {});
             cache.collect();
             let shown = wanted
                 .iter()
